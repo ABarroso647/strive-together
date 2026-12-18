@@ -1,9 +1,10 @@
 use crate::db::gym::queries;
+use crate::tasks::gym::votes::{VOTE_HOURS, Vote, add_vote_reactions, close_vote, mention_all};
 use crate::util::loa;
 use crate::util::time::{format_datetime, format_utc_short, parse_datetime};
 use crate::{Data, Error};
 use chrono::{Duration, NaiveDate, TimeZone, Utc};
-use poise::serenity_prelude::{self as serenity, ChannelId, Role};
+use poise::serenity_prelude::{self as serenity, ChannelId};
 
 type Context<'a> = poise::Context<'a, Data, Error>;
 
@@ -44,12 +45,7 @@ async fn followup_ephemeral(
 
 /// Request a leave of absence — server votes to approve or deny within 24 hours
 #[poise::command(slash_command, guild_only, rename = "request")]
-pub async fn loa_request(
-    ctx: poise::ApplicationContext<'_, Data, Error>,
-    #[description = "Role to @mention in the vote post (e.g. @Gym Crew)"] mention_role: Option<
-        Role,
-    >,
-) -> Result<(), Error> {
+pub async fn loa_request(ctx: poise::ApplicationContext<'_, Data, Error>) -> Result<(), Error> {
     let modal_data = match poise::execute_modal(ctx, None::<LoaModal>, None).await? {
         Some(data) => data,
         None => {
@@ -84,12 +80,12 @@ pub async fn loa_request(
         .ok_or("Must be used in a guild")?
         .get();
     let user_id = ctx.interaction.user.id.get();
-    let mention_role_id = mention_role.as_ref().map(|r| r.id.get());
 
     // --- DB validation + fetch period (all before any await) ---
     struct DbResult {
         channel_id: u64,
         period_start: chrono::DateTime<Utc>,
+        voters: Vec<u64>,
     }
 
     enum DbOutcome {
@@ -124,6 +120,7 @@ pub async fn loa_request(
             Ok(DbOutcome::Ok(DbResult {
                 channel_id: config.channel_id,
                 period_start,
+                voters: queries::get_eligible_voters(&conn, guild_id, &[user_id])?,
             }))
         })();
         match result {
@@ -201,15 +198,6 @@ pub async fn loa_request(
             .collect::<Vec<_>>()
     };
 
-    let mention_str = mention_role
-        .as_ref()
-        .map(|r| format!("<@&{}>", r.id.get()))
-        .unwrap_or_default();
-    let notify_line = if mention_str.is_empty() {
-        String::new()
-    } else {
-        format!("Notifying {}\n", mention_str)
-    };
     let weeks_label = |n: i32| {
         if n == 1 {
             "1 week".to_string()
@@ -222,10 +210,9 @@ pub async fn loa_request(
     let (confirm_content, buttons) = match rollover_day {
         None => (
             format!(
-                "**{} LOA** — this will pause your goal tracking for:\n{}\n{}Post vote to <#{}>?",
+                "**{} LOA** — this will pause your goal tracking for:\n{}\nPost vote to <#{}>?",
                 weeks_label(weeks),
                 preview(weeks).join("\n"),
-                notify_line,
                 db_result.channel_id,
             ),
             vec![
@@ -244,10 +231,9 @@ pub async fn loa_request(
             }
             (
                 format!(
-                    "📅 **{} is the weekly rollover**, so your start date falls in two weeks.\n{}\n{}Post vote to <#{}>?",
+                    "📅 **{} is the weekly rollover**, so your start date falls in two weeks.\n{}\nPost vote to <#{}>?",
                     format_utc_short(&loa::week_end(loa_start)),
                     lines.join("\n"),
-                    notify_line,
                     db_result.channel_id,
                 ),
                 vec![
@@ -325,27 +311,25 @@ pub async fn loa_request(
 
     // --- Post vote message ---
     let now = Utc::now();
-    let vote_ends_at = now + Duration::hours(24);
+    let vote_ends_at = now + Duration::hours(VOTE_HOURS);
     let vote_ends_str = format_datetime(&vote_ends_at);
     let vote_ends_unix = vote_ends_at.timestamp();
 
     let vote_content = format!(
-        "{}🏖️ **Leave of Absence Request**\n<@{}> is requesting a \
+        "{}\n🏖️ **Leave of Absence Request**\n<@{}> is requesting a \
         leave **from {} to {}**.\
         \nThis covers {} periods as follows:\
         \n{}\
         \nThey can still log workouts, but missed-goal weeks won't count against them.\
-        \n\nReact ✅ to **approve** or ❌ to **deny** — voting closes <t:{}:R>.",
-        if mention_str.is_empty() {
-            String::new()
-        } else {
-            format!("{} ", mention_str)
-        },
+        \n\nReact ✅ to **approve** or ❌ to **deny** — closes when a majority of the \
+        {} eligible member(s) agree, or <t:{}:R>.",
+        mention_all(&db_result.voters),
         user_id,
         format_utc_short(&loa_start),
         format_utc_short(&loa_end),
         weeks,
         periods_preview,
+        db_result.voters.len(),
         vote_ends_unix
     );
 
@@ -357,18 +341,7 @@ pub async fn loa_request(
         )
         .await?;
 
-    vote_msg
-        .react(
-            ctx.serenity_context,
-            serenity::ReactionType::Unicode("✅".to_string()),
-        )
-        .await?;
-    vote_msg
-        .react(
-            ctx.serenity_context,
-            serenity::ReactionType::Unicode("❌".to_string()),
-        )
-        .await?;
+    add_vote_reactions(ctx.serenity_context, &vote_msg).await?;
 
     // --- Persist ---
     let loa_start_str = format_datetime(&loa_start);
@@ -386,7 +359,6 @@ pub async fn loa_request(
             &vote_ends_str,
             &loa_start_str,
             &loa_end_str,
-            mention_role_id,
         )?;
         queries::set_loa_vote_message(&conn, id, vote_msg.id.get())?;
         id
@@ -432,7 +404,7 @@ pub async fn loa_resolve(
         }
     };
 
-    crate::tasks::gym::resolve_loa_vote(&ctx.serenity_context().http, ctx.data(), &loa).await?;
+    close_vote(&ctx.serenity_context().http, ctx.data(), &Vote::Loa(loa)).await?;
 
     ctx.say("LOA vote resolved.").await?;
     Ok(())
