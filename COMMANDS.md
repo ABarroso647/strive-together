@@ -260,6 +260,32 @@ Retroactively log a workout for a past period.
 
 - **Goal re-check**: After logging, the week's goal result is re-evaluated. If the backfill completes the goal, the week flips ✗ → ✓ and the user's achieved/missed totals are adjusted. LOA weeks are left alone.
 
+#### `/gym dispute <workout>`
+Start a vote to remove a logged workout that shouldn't count.
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `workout` | string | Workout from the current week (autocomplete, newest first; search by name or type) |
+
+- **Who can use**: Any tracked user, except on their own workout
+- The bot posts a vote in the tracker channel: ✅ removes the workout, ❌ keeps it. See [Voting](#voting)
+- A tie or no votes keeps it
+- If the post logged several people, it's removed for all of them
+- Workouts in closed weeks can't be disputed, including ones added with `/gym log_past`
+- A vote still open when the week rolls over is settled then, with the votes cast so far
+- Each workout can only be disputed once
+
+---
+
+### Voting
+
+Disputes and leave of absence requests use the same vote:
+
+- The vote post tags everyone who can vote
+- Only users registered with `/gym user add` can vote, and not on their own workout or request. Other reactions are ignored
+- Voting closes as soon as a majority of those users agree (or all of them have voted), and after **24 hours** at the latest
+- After 24 hours, whichever side has more votes wins
+
 ---
 
 ### Goals
@@ -348,20 +374,18 @@ Show week-by-week history.
 
 A user can request a leave of absence (LOA) — e.g. for vacation or illness. If approved by the server, their weekly goal tracking is paused for the specified window. They can still log workouts (which count toward all-time totals), but missed-goal weeks during the LOA don't count against them. LOA weeks appear as **LOA** (blue) in history instead of ✓/✗.
 
-#### `/gym loa request <weeks> [start_date] [mention_role]`
-Submit an LOA request for a community vote.
+#### `/gym loa request`
+Submit an LOA request for a community vote. Opens a form:
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `weeks` | integer (1–12) | Yes | How many weeks the leave covers |
 | `start_date` | string (YYYY-MM-DD) | No | When the LOA begins; defaults to today |
-| `mention_role` | @role | No | Role to @mention in the vote post |
 
 - The bot posts a vote message in the tracker channel with ✅/❌ reactions
-- Any server member can vote except the requester (their votes are excluded from the tally)
-- Voting closes after **24 hours**
+- Registered users vote, except the requester. See [Voting](#voting)
 - **Approval**: more ✅ than ❌; or no votes at all (auto-approved)
-- **Denial**: more ❌ than ✅
+- **Denial**: more ❌ than ✅, or a tie
 - The LOA window is stored immediately — if `start_date` is in the future, the exemption activates then
 
 ---
@@ -462,6 +486,7 @@ On startup (and after each rollover), the bot calculates exactly when the next p
 | `/gym log` | Tracked users |
 | `/gym log_past` | Tracked users |
 | `/gym goal *` | Tracked users |
+| `/gym dispute` | Tracked users |
 | `/gym loa request` | Tracked users |
 | `/gym status` | Tracked users |
 | `/gym summary` | Anyone |

@@ -1,5 +1,6 @@
 // Gym tracker commands
 mod debug;
+mod dispute;
 mod goals;
 mod groups;
 mod loa;
@@ -34,6 +35,7 @@ pub type Context<'a> = poise::Context<'a, Data, Error>;
         "season::season",
         "log::log",
         "log::log_past",
+        "dispute::dispute",
         "goals::goal",
         "loa::loa",
         "stats::status",

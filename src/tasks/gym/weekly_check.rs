@@ -168,6 +168,8 @@ pub async fn rollover_period(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let guild_id = guild_config.guild_id;
 
+    super::votes::close_open_disputes(http, data, guild_id).await?;
+
     // Gather per-user results
     let users_data = {
         let conn = data.db.conn();

@@ -41,5 +41,26 @@ pub struct LoaRequest {
     pub vote_channel_id: u64,
     pub loa_start: Option<String>,
     pub loa_end: Option<String>,
-    pub mention_role_id: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Posting {
+    pub log_id: i64,
+    pub period_id: i64,
+    pub activity_type: String,
+    pub logged_at: String,
+    pub channel_id: Option<u64>,
+    pub message_id: Option<u64>,
+    pub user_ids: Vec<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LogDispute {
+    pub id: i64,
+    pub guild_id: u64,
+    pub period_id: i64,
+    pub activity_type: String,
+    pub logged_at: String,
+    pub vote_message_id: Option<u64>,
+    pub vote_channel_id: u64,
 }
