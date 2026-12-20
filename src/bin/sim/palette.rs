@@ -11,6 +11,7 @@ pub const MENTION_FG: Color = Color::Rgb(0xc9, 0xcd, 0xfb);
 pub const LINK: Color = Color::Rgb(0x00, 0xa8, 0xfc);
 pub const CODE_BG: Color = Color::Rgb(0x2b, 0x2d, 0x31);
 pub const DIVIDER: Color = Color::Rgb(0x3f, 0x41, 0x47);
+pub const FAINT: Color = Color::Rgb(0x6d, 0x6f, 0x78);
 pub const HEADER_BORDER: Color = Color::Rgb(0x1f, 0x20, 0x23);
 pub const INPUT_BG: Color = Color::Rgb(0x38, 0x3a, 0x40);
 pub const CHIP_BG: Color = Color::Rgb(0x2b, 0x2d, 0x31);
