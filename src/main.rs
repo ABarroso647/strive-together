@@ -2,7 +2,6 @@ use gym_tracker_bot::db::gym::queries;
 use gym_tracker_bot::{Data, Error, commands, db, tasks};
 use poise::serenity_prelude as serenity;
 use std::sync::Arc;
-use tasks::gym::votes::{ReactionChange, handle_vote_reaction};
 
 #[tokio::main]
 async fn main() {

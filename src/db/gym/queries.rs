@@ -175,6 +175,21 @@ pub fn get_users(conn: &Connection, guild_id: u64) -> Result<Vec<u64>, rusqlite:
     Ok(users)
 }
 
+/// Registered users plus anyone with archived weekly results (e.g. users since removed).
+pub fn get_known_users(conn: &Connection, guild_id: u64) -> Result<Vec<u64>, rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT user_id FROM gym_users WHERE guild_id = ?1
+         UNION
+         SELECT pr.user_id FROM gym_period_results pr
+         JOIN gym_periods p ON pr.period_id = p.id
+         WHERE p.guild_id = ?1",
+    )?;
+    let users = stmt
+        .query_map([guild_id], |row| row.get(0))?
+        .collect::<Result<Vec<u64>, _>>()?;
+    Ok(users)
+}
+
 pub fn get_eligible_voters(
     conn: &Connection,
     guild_id: u64,

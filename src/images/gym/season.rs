@@ -1,10 +1,10 @@
 // Season stats table image — shows per-user stats across all completed periods
 
+use crate::core::People;
 use crate::db::Database;
 use crate::db::gym::queries;
 use crate::images::gym::summary::capitalize_first;
 use crate::images::{escape_svg, render_svg_to_png};
-use poise::serenity_prelude as serenity;
 use std::collections::HashMap;
 
 pub struct SeasonUserRow {
@@ -17,9 +17,9 @@ pub struct SeasonUserRow {
     pub type_counts: HashMap<String, i32>,
 }
 
-pub async fn build_season_stats_png(
+pub fn build_season_stats_png(
     db: &Database,
-    http: &serenity::Http,
+    people: &People,
     guild_id: u64,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     let (user_stats, type_stats, week_count, active_types, season_label, season_date_range) = {
@@ -75,14 +75,9 @@ pub async fn build_season_stats_png(
         )
     };
 
-    // Fetch Discord names outside DB scope
-    let guild = serenity::GuildId::new(guild_id);
     let mut rows = Vec::new();
     for (user_id, total, met, missed, loa_weeks) in user_stats {
-        let name = match guild.member(http, serenity::UserId::new(user_id)).await {
-            Ok(m) => m.display_name().to_string(),
-            Err(_) => format!("User {}", user_id),
-        };
+        let name = people.name(user_id);
         let type_counts = type_stats.get(&user_id).cloned().unwrap_or_default();
         rows.push(SeasonUserRow {
             name,

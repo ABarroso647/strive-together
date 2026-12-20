@@ -1,17 +1,18 @@
 // Gym tracker weekly check background task
 use chrono::Utc;
-use poise::serenity_prelude::{self as serenity, ChannelId, Http};
+use poise::serenity_prelude::{ChannelId, Http};
 use rusqlite::Connection;
 use std::sync::Arc;
 use tokio::time::Duration;
 
-use crate::Data;
-use crate::db::gym::models::{GuildConfig, Period};
+use crate::core::rollover::{self, NextPeriod};
+use crate::core::{People, Post};
+use crate::db::gym::models::GuildConfig;
 use crate::db::gym::queries;
 use crate::tasks::gym::votes::VoteIo;
-use crate::util::time::{
-    get_period_end_time, get_period_start_time, parse_datetime, short_date_str,
-};
+use crate::util::discord::{fetch_people, send_post};
+use crate::util::time::parse_datetime;
+use crate::{Data, Error};
 
 /// Find the earliest current period end_time across all started guilds.
 fn next_rollover_time(conn: &Connection) -> Option<chrono::DateTime<Utc>> {
@@ -97,29 +98,14 @@ pub fn start_weekly_check_task(http: Arc<Http>, data: Arc<Data>) {
     });
 }
 
-async fn check_and_rollover_periods(
-    http: &Http,
-    data: &Data,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn check_and_rollover_periods(http: &Http, data: &Data) -> Result<(), Error> {
     tracing::debug!("Gym weekly check task running...");
 
     let now = Utc::now();
 
-    let guilds_to_process: Vec<_> = {
+    let guilds_to_process = {
         let conn = data.db.conn();
-        let guilds = queries::get_started_guilds(&conn)?;
-        let mut to_process = Vec::new();
-
-        for guild in guilds {
-            if let Some(period) = queries::get_current_period(&conn, guild.guild_id)? {
-                if let Ok(end_time) = parse_datetime(&period.end_time) {
-                    if now >= end_time {
-                        to_process.push((guild, period));
-                    }
-                }
-            }
-        }
-        to_process
+        rollover::due(&conn, now)?
     };
 
     let mut failed = 0;
@@ -129,7 +115,18 @@ async fn check_and_rollover_periods(
             guild_config.guild_id,
             period.id
         );
-        if let Err(e) = rollover_period(http, data, &guild_config, &period, None, None).await {
+        let result = post_rollover(http, data, &guild_config, |people| {
+            rollover::rollover_period(
+                &data.db,
+                &guild_config,
+                &period,
+                people,
+                now,
+                NextPeriod::default(),
+            )
+        })
+        .await;
+        if let Err(e) = result {
             tracing::error!(
                 "Error rolling over gym period for guild {}: {}",
                 guild_config.guild_id,
@@ -145,206 +142,40 @@ async fn check_and_rollover_periods(
     Ok(())
 }
 
-pub(crate) async fn settle_period(
-    io: &impl VoteIo,
+/// Closes open disputes, runs a core rollover with the guild's display names, and posts its results
+/// to the guild's channel.
+pub async fn post_rollover(
+    http: &Http,
     data: &Data,
     guild_config: &GuildConfig,
-    period: &Period,
-    new_period_start: Option<chrono::DateTime<Utc>>,
-    new_period_season_override: Option<Option<i64>>,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    rollover: impl FnOnce(&People) -> Result<Vec<Post>, Error>,
+) -> Result<(), Error> {
+    let io = super::votes::HttpVoteIo::new(http);
+    post_rollover_with(http, data, guild_config, rollover, &io).await
+}
+
+async fn post_rollover_with(
+    http: &Http,
+    data: &Data,
+    guild_config: &GuildConfig,
+    rollover: impl FnOnce(&People) -> Result<Vec<Post>, Error>,
+    io: &impl VoteIo,
+) -> Result<(), Error> {
     let guild_id = guild_config.guild_id;
 
     super::votes::close_open_disputes(data, guild_id, io).await?;
 
-    // Gather per-user results
-    let users_data = {
+    let user_ids = {
         let conn = data.db.conn();
-        let user_ids = queries::get_users(&conn, guild_id)?;
-        let mut users_data = Vec::new();
-        for user_id in user_ids {
-            let total = queries::get_user_period_count(&conn, period.id, user_id)?;
-            let type_counts = queries::get_user_period_type_counts(&conn, period.id, user_id)?;
-            let goal_met = queries::evaluate_goal_met(&conn, guild_id, user_id, period.id)?;
-            users_data.push((user_id, total, goal_met, type_counts));
-        }
-        users_data
+        queries::get_known_users(&conn, guild_id)?
     };
+    let people = fetch_people(http, guild_id, &user_ids).await;
 
-    // Save results and create next period
-    {
-        let conn = data.db.conn();
-
-        for (user_id, total, goal_met, type_counts) in &users_data {
-            // Check if user has an active LOA covering this period
-            let on_loa =
-                queries::get_active_loa_for_user(&conn, guild_id, *user_id, &period.start_time)?
-                    .is_some();
-
-            queries::insert_period_result(
-                &conn,
-                period.id,
-                *user_id,
-                *total,
-                if on_loa { false } else { *goal_met },
-                on_loa,
-            )?;
-            for (activity_type, count) in type_counts {
-                queries::insert_period_type_count(
-                    &conn,
-                    period.id,
-                    *user_id,
-                    activity_type,
-                    *count,
-                )?;
-            }
-            // LOA: count still accumulates, but goal stats are frozen
-            let achieved_delta = if !on_loa && *goal_met { 1 } else { 0 };
-            let missed_delta = if !on_loa && !*goal_met { 1 } else { 0 };
-            queries::update_user_totals(
-                &conn,
-                guild_id,
-                *user_id,
-                *total,
-                achieved_delta,
-                missed_delta,
-            )?;
-            for (activity_type, count) in type_counts {
-                queries::increment_user_type_total(
-                    &conn,
-                    guild_id,
-                    *user_id,
-                    activity_type,
-                    *count,
-                )?;
-            }
-        }
-
-        queries::close_current_period(&conn, guild_id)?;
-
-        // Calculate next period bounds
-        let end = get_period_end_time(guild_config.rollover_hour);
-        let start = new_period_start.unwrap_or_else(|| get_period_start_time(&end));
-        let start_str = crate::util::time::format_datetime(&start);
-        let end_str = crate::util::time::format_datetime(&end);
-        let new_period_id = queries::insert_period(&conn, guild_id, &start_str, &end_str)?;
-
-        match new_period_season_override {
-            None => {
-                // Auto: assign to current season (normal weekly rollover)
-                if let Some(season) = queries::get_current_season(&conn, guild_id)? {
-                    queries::set_period_season(&conn, new_period_id, season.id)?;
-                }
-            }
-            Some(None) => {
-                // Deliberately unassigned — caller will assign after changing season state
-            }
-            Some(Some(season_id)) => {
-                queries::set_period_season(&conn, new_period_id, season_id)?;
-            }
-        }
-    }
-
-    Ok(users_data
-        .iter()
-        .map(|(user_id, _, _, _)| format!("<@{user_id}>"))
-        .collect::<Vec<_>>()
-        .join(" "))
-}
-
-/// Roll over a period: archive results, post images, create the next period.
-///
-/// `new_period_start`: override the start of the next period (e.g. `Utc::now()` when
-///   ending a season mid-week to get an extra-long next period). `None` uses the standard
-///   7-days-before-end calculation.
-///
-/// `new_period_season_override`: `None` = auto-assign to current season (normal weekly
-///   rollover), `Some(None)` = leave the new period unassigned (caller will assign it),
-///   `Some(Some(id))` = assign to a specific season.
-pub async fn rollover_period(
-    http: &Http,
-    data: &Data,
-    guild_config: &GuildConfig,
-    period: &Period,
-    new_period_start: Option<chrono::DateTime<Utc>>,
-    new_period_season_override: Option<Option<i64>>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let guild_id = guild_config.guild_id;
-    let io = super::votes::HttpVoteIo::new(http);
-    let mentions = settle_period(
-        &io,
-        data,
-        guild_config,
-        period,
-        new_period_start,
-        new_period_season_override,
-    )
-    .await?;
-
-    // Format headers
-    let period_start = short_date_str(&period.start_time);
-    let period_end = short_date_str(&period.end_time);
-    let season_name = {
-        let conn = data.db.conn();
-        queries::get_current_season(&conn, guild_id)?
-            .map(|s| s.name)
-            .unwrap_or_else(|| "Season".to_string())
-    };
-
-    // Generate and post images
-    let summary_data = crate::images::gym::summary::build_period_summary_png(
-        &data.db,
-        http,
-        guild_id,
-        period,
-        "Weekly Summary - Period Complete",
-    )
-    .await?;
-
-    let season_data =
-        match crate::images::gym::season::build_season_stats_png(&data.db, http, guild_id).await {
-            Ok(d) => Some(d),
-            Err(e) => {
-                tracing::error!(
-                    "Failed to build season stats image for guild {}: {}",
-                    guild_id,
-                    e
-                );
-                None
-            }
-        };
+    let posts = rollover(&people)?;
 
     let channel = ChannelId::new(guild_config.channel_id);
-
-    let summary_header = format!(
-        "**Weekly Summary — {} to {}**\n{}",
-        period_start, period_end, mentions
-    );
-    channel
-        .send_message(
-            http,
-            serenity::CreateMessage::new()
-                .content(summary_header)
-                .add_file(serenity::CreateAttachment::bytes(
-                    summary_data,
-                    "weekly_summary.png",
-                )),
-        )
-        .await?;
-
-    if let Some(season) = season_data {
-        let season_header = format!("**{} Stats — totals through {}**", season_name, period_end);
-        channel
-            .send_message(
-                http,
-                serenity::CreateMessage::new()
-                    .content(season_header)
-                    .add_file(serenity::CreateAttachment::bytes(
-                        season,
-                        "season_stats.png",
-                    )),
-            )
-            .await?;
+    for post in posts {
+        send_post(http, channel, post).await?;
     }
 
     tracing::info!(
@@ -362,18 +193,15 @@ mod tests {
     use crate::tasks::gym::votes::FixedVoteIo;
 
     #[tokio::test]
-    async fn settle_period_closes_pending_disputes() {
+    async fn post_rollover_closes_pending_disputes() {
         for (yes, no, removed) in [(2, 0, true), (1, 1, false)] {
             let fx = dispute_fixture(&[1, 2, 3], &[1], 555);
-            let (config, period) = {
+            let config = {
                 let conn = fx.data.db.conn();
-                (
-                    q::get_guild_config(&conn, GUILD).unwrap().unwrap(),
-                    q::get_current_period(&conn, GUILD).unwrap().unwrap(),
-                )
+                q::get_guild_config(&conn, GUILD).unwrap().unwrap()
             };
             let io = FixedVoteIo::new(yes, no);
-            settle_period(&io, &fx.data, &config, &period, None, Some(None))
+            post_rollover_with(&Http::new("t"), &fx.data, &config, |_| Ok(Vec::new()), &io)
                 .await
                 .unwrap();
             let conn = fx.data.db.conn();

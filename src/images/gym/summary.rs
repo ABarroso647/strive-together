@@ -1,9 +1,9 @@
 // Weekly summary image generation
 
+use crate::core::People;
 use crate::db::Database;
 use crate::db::gym::queries;
 use crate::images::{escape_svg, render_svg_to_png};
-use poise::serenity_prelude as serenity;
 use std::collections::HashMap;
 
 /// A single sub-goal (per type or per group) for display on a card
@@ -25,9 +25,9 @@ pub struct UserSummary {
     pub is_on_loa: bool,
 }
 
-pub async fn build_period_summary_png(
+pub fn build_period_summary_png(
     db: &Database,
-    http: &serenity::Http,
+    people: &People,
     guild_id: u64,
     period: &crate::db::gym::models::Period,
     title: &str,
@@ -54,7 +54,7 @@ pub async fn build_period_summary_png(
             users_data.push((
                 user_id,
                 UserSummary {
-                    name: String::new(), // filled after DB scope
+                    name: String::new(),
                     total,
                     effective_goal,
                     goal_met,
@@ -86,17 +86,9 @@ pub async fn build_period_summary_png(
         (users_data, active_types)
     };
 
-    // Fetch Discord display names outside DB scope
-    let guild_snowflake = serenity::GuildId::new(guild_id);
     let mut user_summaries = Vec::new();
     for (user_id, mut summary) in users_data {
-        summary.name = match guild_snowflake
-            .member(http, serenity::UserId::new(user_id))
-            .await
-        {
-            Ok(member) => member.display_name().to_string(),
-            Err(_) => format!("User {}", user_id),
-        };
+        summary.name = people.name(user_id);
         user_summaries.push(summary);
     }
     user_summaries.sort_by(|a, b| b.total.cmp(&a.total));
