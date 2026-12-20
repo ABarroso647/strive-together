@@ -1,28 +1,8 @@
-mod commands;
-mod db;
-mod images;
-mod tasks;
-mod util;
-
-use db::gym::queries;
+use gym_tracker_bot::db::gym::queries;
+use gym_tracker_bot::{Data, Error, commands, db, tasks};
 use poise::serenity_prelude as serenity;
-use rusqlite;
 use std::sync::Arc;
 use tasks::gym::votes::{ReactionChange, handle_vote_reaction};
-
-/// User data shared across all commands
-pub struct Data {
-    pub db: db::Database,
-}
-
-impl std::fmt::Debug for Data {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Data").field("db", &"Database").finish()
-    }
-}
-
-/// Error type used throughout the bot
-pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 #[tokio::main]
 async fn main() {
@@ -81,7 +61,7 @@ async fn main() {
                                         if user_id == bot_id { return Ok(()); }
                                         let conn = data.db.conn();
                                         if queries::get_log_message_guild(&conn, message_id)?.is_some() {
-                                            let now_str = crate::util::time::format_datetime(&chrono::Utc::now());
+                                            let now_str = gym_tracker_bot::util::time::format_datetime(&chrono::Utc::now());
                                             queries::upsert_log_reaction(&conn, message_id, user_id.get(), &now_str)?;
                                             tracing::debug!("🔥 reaction recorded: message={} user={}", message_id, user_id);
                                         }
