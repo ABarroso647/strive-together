@@ -95,6 +95,7 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Vec<Block> {
                         .collect(),
                     reactions: feed.reactions_on(*id),
                     ephemeral: false,
+                    id: Some(*id),
                 });
             }
             Body::Ephemeral { invoked, text, .. } => out.message(Message {
@@ -110,6 +111,7 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Vec<Block> {
                 files: Vec::new(),
                 reactions: &[],
                 ephemeral: true,
+                id: None,
             }),
         }
         previous = Some(entry);
@@ -133,6 +135,7 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Vec<Block> {
             files: Vec::new(),
             reactions: &[],
             ephemeral: only_for.is_some(),
+            id: None,
         });
     }
     out.blocks
@@ -153,6 +156,7 @@ struct Message<'a> {
     files: Vec<(MediaKey, &'a File)>,
     reactions: &'a [Reactions],
     ephemeral: bool,
+    id: Option<usize>,
 }
 
 struct Out<'a> {
@@ -233,6 +237,12 @@ impl Out<'_> {
                     Style::default().fg(palette::MUTED),
                 ));
             }
+            if let Some(id) = message.id {
+                header.push(Span::styled(
+                    format!("  #{id}"),
+                    Style::default().fg(palette::FAINT),
+                ));
+            }
             rows.push(Line::from(header));
         }
         let content_width = self.ctx.width.saturating_sub(GUTTER + 1) as usize;
@@ -260,6 +270,10 @@ impl Out<'_> {
                     Span::styled("▀▀▀▀", Style::default().fg(avatar_color)),
                     Span::raw("  "),
                 ]),
+                (false, 0) if message.id.is_some() => Line::from(Span::styled(
+                    format!("{:>5}  ", format!("#{}", message.id.unwrap_or_default())),
+                    Style::default().fg(palette::FAINT),
+                )),
                 _ => Line::from(" ".repeat(GUTTER as usize)),
             }
         };
@@ -519,10 +533,10 @@ mod tests {
                 "  ─── December 20, 2026 ────",
                 "",
                 "   ╭── Adam used /gym season end",
-                "  ST   Strive Together  APP   Today at 12:05 PM",
+                "  ST   Strive Together  APP   Today at 12:05 PM  #1",
                 " ▀▀▀▀  Szn 3 has ended for",
                 "       @Jess",
-                "       🏁 Wrapped",
+                "   #2  🏁 Wrapped",
                 "[image 22x6]",
             ]
         );
