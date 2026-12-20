@@ -41,6 +41,25 @@ fn summary(name: &str, goal: i32, pushes: i32) -> UserSummary {
 }
 
 #[test]
+fn unusable_time_offsets_answer_with_usage_and_keep_the_clock() {
+    let mut sim = Sim::new(demo_season(), &["Adam"]);
+    let start = sim.now();
+
+    for line in ["/time +3ä", "/time +99999999999d", "/time +100000000d"] {
+        assert_eq!(
+            sim.run_line("Adam", line),
+            [Event::Ephemeral {
+                user: "Adam".to_string(),
+                text: "Usage: /time +7d | +3h | +30m | 2026-12-20T12:00".to_string(),
+            }],
+            "{}",
+            line
+        );
+        assert_eq!(sim.now(), start);
+    }
+}
+
+#[test]
 fn tagged_log_and_fire_show_up_in_the_rollover() {
     let mut sim = Sim::new(demo_season(), &["Adam"]);
 

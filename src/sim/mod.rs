@@ -1,7 +1,7 @@
 mod scenarios;
 pub mod seed;
 
-use chrono::{DateTime, Duration, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 
 use crate::Error;
 use crate::core::log::Photo;
@@ -472,15 +472,16 @@ impl Sim {
 
 fn parse_time(arg: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     if let Some(offset) = arg.strip_prefix('+') {
-        let split = offset.len().checked_sub(1)?;
-        let amount: i64 = offset[..split].parse().ok()?;
-        let delta = match &offset[split..] {
-            "d" => Duration::days(amount),
-            "h" => Duration::hours(amount),
-            "m" => Duration::minutes(amount),
-            _ => return None,
-        };
-        return Some(now + delta);
+        let delta = if let Some(days) = offset.strip_suffix('d') {
+            TimeDelta::try_days(days.parse().ok()?)
+        } else if let Some(hours) = offset.strip_suffix('h') {
+            TimeDelta::try_hours(hours.parse().ok()?)
+        } else if let Some(minutes) = offset.strip_suffix('m') {
+            TimeDelta::try_minutes(minutes.parse().ok()?)
+        } else {
+            None
+        }?;
+        return now.checked_add_signed(delta);
     }
     ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"]
         .iter()
