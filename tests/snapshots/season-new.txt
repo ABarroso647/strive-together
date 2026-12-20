@@ -1,0 +1,24 @@
+clock Sun 2026-12-20 12:05:00 UTC
+Adam used /gym season new
+#1 bot:
+    | **Szn 3** has ended. **Szn 4** is now active — the current week carries over.
+Adam used /gym season list
+#2 bot:
+    | • **Szn 1** — 2026-05-03 to 2026-06-28
+    | • **Szn 2** — 2026-06-28 to 2026-08-23
+    | • **Szn 3** — 2026-08-23 to 2026-12-20
+    | • **Szn 4** — 2026-12-20 to now *(current)*
+Marco used /gym log push image:incline.png
+#3 bot:
+    | 💪 **push** — <@200000000000000002> [📷](https://cdn.discordapp.com/attachments/100000000000000002/500000000000000003/incline.png)
+    file incline.png 3304 bytes sha256:79298fdd7bee837387593b9036053c8381ea93db06142a127a83cb2251add121
+    bot reacts 🔥
+Priya added 🔥 on #3
+clock Sun 2026-12-27 12:00:00 UTC
+#4 bot:
+    | **Weekly Summary — Dec 20 to Dec 27**
+    | <@200000000000000001> <@200000000000000002> <@200000000000000003> <@200000000000000004> <@200000000000000005> <@200000000000000006> <@200000000000000007>
+    file weekly_summary.png 111549 bytes sha256:fba243ae98adf8da8052b2d206feb2bb5332632e4b2ee8925aa17f0e158c88c4
+#5 bot:
+    | **Szn 4 Stats — totals through Dec 27**
+    file season_stats.png 37935 bytes sha256:ed27c54051498c049b7e9bfb4c27dfc74ac374640793ed7c29375ebdf68b0c4e
