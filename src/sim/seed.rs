@@ -113,6 +113,15 @@ fn user_id(persona_idx: usize) -> u64 {
     USER_ID_BASE + persona_idx as u64 + 1
 }
 
+/// A generated workout photo for a log, tinted with the persona's color.
+pub(crate) fn photo_for(user: u64, log_id: i64) -> Vec<u8> {
+    let color = user
+        .checked_sub(USER_ID_BASE + 1)
+        .and_then(|idx| PEOPLE.get(idx as usize))
+        .map_or("#4f545c", |persona| persona.color);
+    generate_photo(log_id, color)
+}
+
 fn generate_photo(log_id: i64, color: &str) -> Vec<u8> {
     let cx = 30 + ((log_id * 37) % 68);
     let cy = 30 + ((log_id * 53) % 48);
