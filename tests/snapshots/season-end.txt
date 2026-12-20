@@ -5,6 +5,7 @@ Marco used /gym log pull image:rows.png
     file rows.png 3304 bytes sha256:79298fdd7bee837387593b9036053c8381ea93db06142a127a83cb2251add121
     bot reacts 🔥
 Dani added 🔥 on #1
+Marco used /gym season end
 only Marco sees:
     | The application did not respond
 Adam used /gym season end

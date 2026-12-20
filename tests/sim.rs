@@ -60,6 +60,40 @@ fn unusable_time_offsets_answer_with_usage_and_keep_the_clock() {
 }
 
 #[test]
+fn failed_slash_commands_still_show_who_used_them() {
+    let mut sim = Sim::new(demo_season(), &["Adam"]);
+
+    for (line, error) in [
+        ("/gym season end", "The application did not respond"),
+        ("/gym season new", "The application did not respond"),
+        ("/gym log", "Missing activity_type."),
+        ("/gym log push user2:Nobody", "No user named Nobody."),
+        (
+            "/gym log yoga",
+            "Activity type 'yoga' doesn't exist.\nAvailable types: bike, hiit, legs, lower, machine_cardio, pull, push, run, upper",
+        ),
+        ("/gym dance", "Unknown command /gym dance."),
+        ("/dance", "Unknown command: /dance"),
+    ] {
+        assert_eq!(
+            sim.run_line("Jess", line),
+            [
+                Event::Command {
+                    user: "Jess".to_string(),
+                    line: line.to_string(),
+                },
+                Event::Ephemeral {
+                    user: "Jess".to_string(),
+                    text: error.to_string(),
+                },
+            ],
+            "{}",
+            line
+        );
+    }
+}
+
+#[test]
 fn tagged_log_and_fire_show_up_in_the_rollover() {
     let mut sim = Sim::new(demo_season(), &["Adam"]);
 

@@ -177,6 +177,13 @@ impl Sim {
         });
     }
 
+    fn command(&mut self, user: &str, line: &str) {
+        self.history.push(Event::Command {
+            user: user.to_string(),
+            line: line.to_string(),
+        });
+    }
+
     fn post(&mut self, post: Post) {
         self.post_count += 1;
         self.history.push(Event::Post {
@@ -524,24 +531,26 @@ impl Driver for Sim {
             (Some(_), Some((&"/time", args))) => self.time(user, args.first().copied()),
             (Some(user_id), Some((&"/react", args))) => self.react(user, user_id, args, true),
             (Some(user_id), Some((&"/unreact", args))) => self.react(user, user_id, args, false),
-            (Some(user_id), Some((&"/gym", args))) => match self.parse_gym(args) {
-                Err(text) => self.ephemeral(user, text),
-                Ok(GymCommand::SeasonNew | GymCommand::SeasonEnd)
-                    if !self.admins.contains(&user_id) =>
-                {
-                    self.ephemeral(user, NO_RESPONSE)
-                }
-                Ok(command) => {
-                    self.history.push(Event::Command {
-                        user: user.to_string(),
-                        line: line.to_string(),
-                    });
-                    if let Err(e) = self.run_gym(user_id, command) {
-                        self.ephemeral(user, core::error_message(&e));
+            (Some(user_id), Some((&"/gym", args))) => {
+                self.command(user, line);
+                match self.parse_gym(args) {
+                    Err(text) => self.ephemeral(user, text),
+                    Ok(GymCommand::SeasonNew | GymCommand::SeasonEnd)
+                        if !self.admins.contains(&user_id) =>
+                    {
+                        self.ephemeral(user, NO_RESPONSE)
+                    }
+                    Ok(command) => {
+                        if let Err(e) = self.run_gym(user_id, command) {
+                            self.ephemeral(user, core::error_message(&e));
+                        }
                     }
                 }
-            },
-            (Some(_), _) => self.ephemeral(user, format!("Unknown command: {}", line)),
+            }
+            (Some(_), _) => {
+                self.command(user, line);
+                self.ephemeral(user, format!("Unknown command: {}", line))
+            }
         }
 
         self.history[start..].to_vec()
