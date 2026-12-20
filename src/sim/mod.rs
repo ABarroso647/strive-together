@@ -38,6 +38,8 @@ pub trait Driver {
     fn users(&self) -> Vec<String>;
     fn now(&self) -> DateTime<Utc>;
     fn history(&self) -> &[Event];
+    /// Display name for a registered user id, "gym-tracker" for the sim's channel id.
+    fn mention(&self, id: u64) -> Option<String>;
     fn run_line(&mut self, user: &str, line: &str) -> Vec<Event>;
 }
 
