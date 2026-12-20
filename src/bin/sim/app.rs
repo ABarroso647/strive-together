@@ -11,6 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as Fill, Widget};
 use ratatui_image::picker::ProtocolType;
 use ratatui_image::sliced::{SignedPosition, SlicedImage};
+use unicode_width::UnicodeWidthChar;
 
 use crate::feed::{Feed, Pending, steps};
 use crate::images::Images;
@@ -33,6 +34,7 @@ pub struct App {
     blocks: Vec<Block>,
     layout_width: u16,
     stale: bool,
+    moved: bool,
     tick: usize,
     next_dots: Instant,
     next_frame: Option<Instant>,
@@ -71,6 +73,7 @@ impl App {
             blocks: Vec::new(),
             layout_width: 0,
             stale: true,
+            moved: false,
             tick: 0,
             next_dots: Instant::now() + DOTS_EVERY,
             next_frame: None,
@@ -87,6 +90,7 @@ impl App {
     pub fn update(&mut self, now: Instant) {
         if self.player.tick(now, &mut self.feed, &self.viewer) {
             self.stale = true;
+            self.moved = true;
         }
         if now >= self.next_dots {
             self.tick += 1;
@@ -110,12 +114,14 @@ impl App {
     }
 
     /// Sixel and iTerm2 pixels stay on screen until overwritten, so a moved image needs a full clear.
-    pub fn needs_clear(&self) -> bool {
-        matches!(
+    pub fn needs_clear(&mut self) -> bool {
+        let clear = matches!(
             self.images.protocol_type(),
             ProtocolType::Sixel | ProtocolType::Iterm2
         ) && self.last_top.is_some()
-            && self.stale
+            && self.moved;
+        self.moved = false;
+        clear
     }
 
     pub fn handle(&mut self, event: TermEvent) {
@@ -126,7 +132,10 @@ impl App {
                 MouseEventKind::ScrollDown => self.scroll_by(-3),
                 _ => {}
             },
-            TermEvent::Resize(..) => self.stale = true,
+            TermEvent::Resize(..) => {
+                self.stale = true;
+                self.moved = true;
+            }
             _ => {}
         }
     }
@@ -156,6 +165,7 @@ impl App {
 
     fn scroll_by(&mut self, rows: i32) {
         self.scroll = (i32::from(self.scroll) + rows).clamp(0, i32::from(u16::MAX)) as u16;
+        self.moved = true;
         self.stale = true;
     }
 
@@ -175,6 +185,7 @@ impl App {
         self.status = Some(format!("Now acting as {viewer}"));
         self.viewer = viewer;
         self.stale = true;
+        self.moved = true;
     }
 
     fn submit(&mut self) {
@@ -183,7 +194,12 @@ impl App {
         if line.is_empty() {
             return;
         }
-        if let Some(name) = line.strip_prefix("/as") {
+        let switch = if line == "/as" {
+            Some("")
+        } else {
+            line.strip_prefix("/as ")
+        };
+        if let Some(name) = switch {
             let name = name.trim();
             let users = self.driver.users();
             match users.iter().find(|u| u.eq_ignore_ascii_case(name)) {
@@ -199,6 +215,7 @@ impl App {
         self.player.enqueue(steps(&events));
         self.scroll = 0;
         self.stale = true;
+        self.moved = true;
     }
 
     pub fn draw(&mut self, frame: &mut Frame, now: Instant) {
@@ -279,6 +296,10 @@ impl App {
                         cols,
                         rows,
                     } => {
+                        if area.width <= GUTTER + 1 {
+                            y += height;
+                            continue;
+                        }
                         if y >= 0 {
                             frame
                                 .buffer_mut()
@@ -368,6 +389,9 @@ impl App {
     }
 
     fn draw_input(&self, frame: &mut Frame, area: Rect) {
+        if area.height < 3 || area.width < 6 {
+            return;
+        }
         let inner = Rect {
             x: area.x + 2,
             width: area.width.saturating_sub(4),
@@ -384,10 +408,18 @@ impl App {
                 Style::default().fg(palette::MUTED),
             )
         } else {
-            let chars: Vec<char> = self.input.chars().collect();
-            let start = chars.len().saturating_sub(room);
+            let mut width = 0;
+            let mut start = self.input.len();
+            for (i, ch) in self.input.char_indices().rev() {
+                let w = ch.width().unwrap_or(0);
+                if width + w > room {
+                    break;
+                }
+                width += w;
+                start = i;
+            }
             Span::styled(
-                chars[start..].iter().collect::<String>(),
+                self.input[start..].to_string(),
                 Style::default().fg(palette::TEXT),
             )
         };
@@ -398,7 +430,7 @@ impl App {
         let buffer = frame.buffer_mut();
         buffer.set_span(inner.x + 2, text_y, &shown, room as u16);
         let hint_width = hint.width() as u16;
-        if hint_width + 2 < inner.width {
+        if inner.height >= 2 && hint_width + 2 < inner.width {
             buffer.set_line(
                 inner.right() - hint_width,
                 inner.bottom() - 1,
@@ -437,6 +469,25 @@ mod tests {
     fn screen(app: &mut App, now: Instant) -> String {
         let mut terminal = Terminal::new(TestBackend::new(100, 60)).unwrap();
         terminal.draw(|frame| app.draw(frame, now)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in 0..buffer.area.height {
+            let mut x = 0;
+            while x < buffer.area.width {
+                let symbol = buffer[(x, y)].symbol();
+                text.push_str(symbol);
+                x += symbol.width().max(1) as u16;
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    fn screen_sized(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| app.draw(frame, Instant::now()))
+            .unwrap();
         let buffer = terminal.backend().buffer();
         let mut text = String::new();
         for y in 0..buffer.area.height {
@@ -514,6 +565,61 @@ mod tests {
         let text = screen(&mut app, t1);
         assert!(text.contains("Szn 3 has ended"));
         assert!(text.contains("Strive Together is typing…"));
+    }
+
+    #[test]
+    fn tiny_terminals_do_not_panic() {
+        for (width, height) in [(60, 4), (60, 5), (6, 20), (4, 4)] {
+            let mut app = app(true);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| app.draw(frame, Instant::now()))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn only_as_switches_user() {
+        let mut app = app(true);
+        type_line(&mut app, "/ask");
+        assert_eq!(app.viewer, "Adam");
+        assert!(app.status.is_none());
+        type_line(&mut app, "/asset");
+        assert_eq!(app.viewer, "Adam");
+        type_line(&mut app, "/as jess");
+        assert_eq!(app.viewer, "Jess");
+    }
+
+    #[test]
+    fn input_tail_is_measured_in_columns() {
+        let mut app = app(true);
+        app.input = format!("aaaaa{}", "🔥".repeat(9));
+        let screen = screen_sized(&mut app, 30, 20);
+        assert!(screen.contains(&"🔥".repeat(9)), "{screen}");
+        assert!(!screen.contains("aaaaa"), "{screen}");
+    }
+
+    #[test]
+    fn dots_tick_does_not_mark_layout_moved() {
+        let mut app = App::new(
+            Box::new(Fixture::new()),
+            Images::new({
+                let mut picker = Picker::halfblocks();
+                picker.set_protocol_type(ProtocolType::Sixel);
+                picker
+            }),
+            1.0,
+            false,
+        );
+        let t0 = Instant::now();
+        app.update(t0);
+        let _ = screen(&mut app, t0);
+        let _ = app.needs_clear();
+        app.update(t0 + DOTS_EVERY * 2);
+        assert!(!app.needs_clear());
+        app.scroll_by(1);
+        assert!(app.needs_clear());
+        assert!(!app.needs_clear());
     }
 
     #[test]

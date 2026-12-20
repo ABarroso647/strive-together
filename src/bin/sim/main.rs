@@ -103,6 +103,12 @@ fn main() -> ExitCode {
     let driver = (scenario.build)();
 
     let mut terminal = ratatui::init();
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(stdout(), DisableMouseCapture);
+        ratatui::restore();
+        previous_hook(info);
+    }));
     let mut picker = Picker::from_query_stdio_with_options(QueryStdioOptions {
         kitty_compression: true,
         ..QueryStdioOptions::default()

@@ -86,7 +86,6 @@ pub fn decode(bytes: &[u8]) -> Result<Media, image::ImageError> {
     })
 }
 
-/// Browsers play GIF frames with a delay of 10 ms or less at 100 ms; Discord does the same.
 fn normalize_delay(ms: u64) -> Duration {
     Duration::from_millis(if ms <= 10 { 100 } else { ms })
 }
