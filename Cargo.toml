@@ -44,3 +44,5 @@ anyhow = "1"
 # Sim scenarios
 petname = { version = "3.2", default-features = false, features = ["default-words"] }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng"] }
+dicebear-core = "11.2.1"
+dicebear-styles = { version = "11.2.1", features = ["notionists"] }

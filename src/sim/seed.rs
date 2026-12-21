@@ -1,5 +1,6 @@
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use crate::core::rollover::archive_period;
 use crate::core::{People, Person};
@@ -10,7 +11,17 @@ use crate::db::gym::schema::{DEFAULT_ACTIVITY_GROUPS, DEFAULT_ACTIVITY_TYPES};
 use crate::util::loa;
 use crate::util::time::format_datetime;
 
-use super::people::{AVATARS, PEOPLE, USER_ID_BASE, demo_names, user_id};
+use super::people::{PEOPLE, USER_ID_BASE, avatar_png, demo_names, user_id};
+
+static DEMO_AVATARS: LazyLock<Vec<(String, Vec<u8>)>> = LazyLock::new(|| {
+    demo_names()
+        .into_iter()
+        .map(|name| {
+            let avatar = avatar_png(&name);
+            (name, avatar)
+        })
+        .collect()
+});
 
 pub struct Seeded {
     pub db: Database,
@@ -83,13 +94,12 @@ pub fn demo_season() -> Seeded {
 
     let db = Database::open_in_memory().expect("failed to open in-memory database");
     let mut people = People::default();
-    let names = demo_names();
-    for (idx, name) in names.into_iter().enumerate() {
+    for (idx, (name, avatar)) in DEMO_AVATARS.iter().enumerate() {
         people.insert(
             user_id(idx),
             Person {
-                name,
-                avatar_png: Some(AVATARS[idx].to_vec()),
+                name: name.clone(),
+                avatar_png: Some(avatar.clone()),
             },
         );
     }
@@ -399,14 +409,14 @@ mod tests {
     }
 
     #[test]
-    fn demo_people_carry_vendored_avatars() {
+    fn demo_people_carry_generated_avatars() {
         let seeded = demo_season();
-        for (slot, avatar) in AVATARS.iter().enumerate() {
-            assert_eq!(
-                seeded.people.avatar_png(user_id(slot)),
-                Some(*avatar),
-                "slot {slot}"
-            );
+        for slot in 0..PEOPLE.len() {
+            let avatar = seeded
+                .people
+                .avatar_png(user_id(slot))
+                .unwrap_or_else(|| panic!("slot {slot} has no avatar"));
+            assert_eq!(avatar, avatar_png(&seeded.user_name(slot)));
         }
     }
 
