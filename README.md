@@ -112,6 +112,17 @@ src/
     └── time.rs                # format_datetime, parse_datetime, get_weekly_period_bounds_with_hour
 ```
 
+## Simulator
+
+Play the bot's scenarios in a terminal channel without Discord:
+
+```bash
+cargo run --features sim-tui --bin sim -- --list
+cargo run --features sim-tui --bin sim -- week-in-the-life
+```
+
+The terminal player (`--features sim-tui` / the `sim` bin) is Unix-only: it talks to `/dev/tty` through `rustix` and does not build on Windows.
+
 ## Setup
 
 ### Prerequisites

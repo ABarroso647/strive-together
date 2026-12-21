@@ -27,8 +27,7 @@ use crate::app::App;
 use crate::detect::{Decoder, Detection};
 use crate::images::Images;
 
-const USAGE: &str =
-    "usage: sim [--list] <scenario> [--speed N] [--all] [--protocol kitty|sixel|iterm2|halfblocks]";
+const USAGE: &str = "usage: sim [--list] <scenario> [--speed N] [--all] [--protocol kitty|sixel|iterm2|halfblocks]\nnote: Unix-only (uses /dev/tty and rustix; does not build on Windows)";
 
 #[derive(Debug, PartialEq)]
 struct Args {
