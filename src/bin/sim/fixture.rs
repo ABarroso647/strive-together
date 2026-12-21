@@ -121,7 +121,7 @@ impl Driver for Fixture {
             user: user.to_string(),
             line: line.to_string(),
         };
-        let reply = if line == "/gym ping" {
+        let reply = if matches!(line, "/gym ping" | "/gym season end") {
             let id = self.next_id;
             self.next_id += 1;
             let mention = USERS.iter().position(|u| *u == user).map_or(0, |i| i + 1);

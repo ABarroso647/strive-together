@@ -541,11 +541,11 @@ mod tests {
     fn typed_lines_run_as_the_current_user_and_play_back() {
         let mut app = app(true);
         type_line(&mut app, "/as marco");
-        type_line(&mut app, "/gym ping");
+        type_line(&mut app, "/gym season end");
         let t0 = Instant::now();
         app.update(t0);
         let thinking = screen(&mut app, t0);
-        assert!(thinking.contains("Marco used /gym ping"));
+        assert!(thinking.contains("Marco used /gym season end"));
         assert!(thinking.contains("Strive Together is thinking…"));
         let later = t0 + Duration::from_secs(5);
         app.update(later);
