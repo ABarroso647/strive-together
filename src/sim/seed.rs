@@ -11,7 +11,7 @@ use crate::images::render_svg_to_png;
 use crate::util::loa;
 use crate::util::time::format_datetime;
 
-use super::people::{PEOPLE, USER_ID_BASE, demo_names, user_id};
+use super::people::{AVATARS, PEOPLE, USER_ID_BASE, demo_names, user_id};
 
 pub struct Seeded {
     pub db: Database,
@@ -127,7 +127,7 @@ pub fn demo_season() -> Seeded {
             user_id(idx),
             Person {
                 name,
-                avatar_png: None,
+                avatar_png: Some(AVATARS[idx].to_vec()),
             },
         );
     }
@@ -433,6 +433,18 @@ mod tests {
             assert!(name.contains('-'), "{name}");
             assert!(!name.is_empty());
             assert!(!names[..idx].contains(name), "duplicate {name}");
+        }
+    }
+
+    #[test]
+    fn demo_people_carry_vendored_avatars() {
+        let seeded = demo_season();
+        for (slot, avatar) in AVATARS.iter().enumerate() {
+            assert_eq!(
+                seeded.people.avatar_png(user_id(slot)),
+                Some(*avatar),
+                "slot {slot}"
+            );
         }
     }
 
