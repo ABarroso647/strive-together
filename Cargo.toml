@@ -28,6 +28,7 @@ chrono-tz = "0.10"
 resvg = "0.44"
 usvg = "0.44"
 tiny-skia = "0.11"
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 # Logging
 tracing = "0.1"

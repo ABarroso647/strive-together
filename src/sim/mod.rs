@@ -1,5 +1,6 @@
 mod actions;
 mod people;
+mod photos;
 mod scenarios;
 pub mod seed;
 

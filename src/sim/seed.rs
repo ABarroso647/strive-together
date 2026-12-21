@@ -7,7 +7,6 @@ use crate::db::Database;
 use crate::db::gym::models::Period;
 use crate::db::gym::queries;
 use crate::db::gym::schema::{DEFAULT_ACTIVITY_GROUPS, DEFAULT_ACTIVITY_TYPES};
-use crate::images::render_svg_to_png;
 use crate::util::loa;
 use crate::util::time::format_datetime;
 
@@ -66,49 +65,12 @@ impl Mulberry32 {
     }
 }
 
-/// A generated workout photo for a log, tinted with the persona's color.
+/// A generated workout photo for a log.
 pub(crate) fn photo_for(user: u64, log_id: i64) -> Vec<u8> {
-    let color = user
+    let slot = user
         .checked_sub(USER_ID_BASE + 1)
-        .and_then(|idx| PEOPLE.get(idx as usize))
-        .map_or("#4f545c", |persona| persona.color);
-    generate_photo(log_id, color)
-}
-
-fn generate_photo(log_id: i64, color: &str) -> Vec<u8> {
-    let cx = 30 + ((log_id * 37) % 68);
-    let cy = 30 + ((log_id * 53) % 48);
-    let r = 18 + ((log_id * 11) % 18);
-    let shape = match log_id % 3 {
-        0 => format!(
-            r##"<circle cx="{}" cy="{}" r="{}" fill="#ffffff" fill-opacity="0.35"/>"##,
-            cx, cy, r
-        ),
-        1 => format!(
-            r##"<rect x="{}" y="{}" width="{}" height="{}" rx="8" fill="#ffffff" fill-opacity="0.35" transform="rotate({} {} {})"/>"##,
-            cx - r,
-            cy - r,
-            r * 2,
-            r * 2,
-            (log_id * 7) % 90,
-            cx,
-            cy
-        ),
-        _ => format!(
-            r##"<path d="M{} {} L{} {} L{} {} Z" fill="#ffffff" fill-opacity="0.35"/>"##,
-            cx,
-            cy - r,
-            cx + r,
-            cy + r,
-            cx - r,
-            cy + r
-        ),
-    };
-    let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128"><rect width="128" height="128" fill="{}"/><rect width="128" height="128" fill="#000000" fill-opacity="0.25"/>{}<rect x="0" y="104" width="128" height="24" fill="#000000" fill-opacity="0.45"/><text x="8" y="121" font-family="DejaVu Sans" font-size="12" fill="#ffffff">#{}</text></svg>"##,
-        color, shape, log_id
-    );
-    render_svg_to_png(&svg, 128, 128).expect("failed to render seed photo")
+        .map_or(PEOPLE.len(), |idx| idx as usize);
+    super::photos::generate(slot, log_id)
 }
 
 pub fn demo_season() -> Seeded {
@@ -309,7 +271,7 @@ pub fn demo_season() -> Seeded {
                         &uploaded_at,
                     )
                     .unwrap();
-                    let photo = generate_photo(log_id, PEOPLE[plan.persona_idx].color);
+                    let photo = super::photos::generate(plan.persona_idx, log_id);
                     photos.insert(log_id, photo);
                 }
 
