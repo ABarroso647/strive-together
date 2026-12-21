@@ -198,6 +198,11 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Resul
         }
         terminal.draw(|frame| app.draw(frame, now))?;
         let timeout = app.next_wake().saturating_duration_since(Instant::now());
+        let timeout = if decoder.pending_esc() && timeout < Duration::from_millis(25) {
+            Duration::from_millis(25)
+        } else {
+            timeout
+        };
         match &input {
             Some(reader) => match reader.recv(timeout) {
                 Received::Bytes(bytes) => {
@@ -210,7 +215,11 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Resul
                         }
                     }
                 }
-                Received::TimedOut => {}
+                Received::TimedOut => {
+                    if let Some(event) = decoder.flush() {
+                        app.handle(event);
+                    }
+                }
                 Received::Closed => app.quit = true,
             },
             None => {

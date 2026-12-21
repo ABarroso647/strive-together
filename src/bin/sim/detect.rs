@@ -211,11 +211,18 @@ impl Decoder {
         for &b in bytes {
             self.byte(b, &mut out);
         }
-        if matches!(self.state, State::Esc) {
-            self.state = State::Ground;
-            out.push(key(KeyCode::Esc));
-        }
         out
+    }
+
+    pub fn pending_esc(&self) -> bool {
+        matches!(self.state, State::Esc)
+    }
+
+    pub fn flush(&mut self) -> Option<Event> {
+        self.pending_esc().then(|| {
+            self.state = State::Ground;
+            key(KeyCode::Esc)
+        })
     }
 
     fn byte(&mut self, b: u8, out: &mut Vec<Event>) {
@@ -471,6 +478,25 @@ mod tests {
             (picker.font_size().width, picker.font_size().height),
             (10, 20)
         );
+    }
+
+    #[test]
+    fn split_escape_sequence_waits_for_the_rest() {
+        let mut decoder = Decoder::new();
+        assert!(decoder.feed(b"\x1b").is_empty());
+        assert!(decoder.pending_esc());
+        assert_eq!(decoder.feed(b"[A"), vec![key(KeyCode::Up)]);
+        assert!(!decoder.pending_esc());
+        assert_eq!(decoder.flush(), None);
+    }
+
+    #[test]
+    fn lone_escape_flushes_as_the_escape_key() {
+        let mut decoder = Decoder::new();
+        assert!(decoder.feed(b"\x1b").is_empty());
+        assert!(decoder.pending_esc());
+        assert_eq!(decoder.flush(), Some(key(KeyCode::Esc)));
+        assert_eq!(decoder.flush(), None);
     }
 
     #[test]

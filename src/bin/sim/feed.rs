@@ -45,6 +45,13 @@ impl Step {
     }
 }
 
+fn defers(line: &str) -> bool {
+    let mut parts = line.split_whitespace();
+    matches!(parts.next(), Some("/gym"))
+        && matches!(parts.next(), Some("season"))
+        && matches!(parts.next(), Some("new" | "end"))
+}
+
 /// Pairs each command with the reply it got, the way Discord shows "X used /cmd" above the reply.
 pub fn steps(events: &[Event]) -> Vec<Step> {
     let mut steps = Vec::with_capacity(events.len());
@@ -56,10 +63,7 @@ pub fn steps(events: &[Event]) -> Vec<Step> {
                     user: user.clone(),
                     line: line.clone(),
                 };
-                let deferred = events[i + 1..]
-                    .iter()
-                    .take_while(|e| !matches!(e, Event::Command { .. }))
-                    .any(|e| matches!(e, Event::Post { post, .. } if !post.files.is_empty()));
+                let deferred = defers(&invocation.line);
                 match events.get(i + 1) {
                     Some(Event::Post {
                         id,
@@ -339,7 +343,7 @@ mod tests {
     }
 
     #[test]
-    fn command_pairs_with_its_reply_and_is_deferred_when_the_batch_has_images() {
+    fn season_commands_defer_but_photo_logs_do_not() {
         let got = steps(&[
             command("Adam", "/gym season end"),
             bot_post(1, "ended", 0),
@@ -366,6 +370,20 @@ mod tests {
         assert!(matches!(
             &got[2],
             Step::Ephemeral { invoked: Some(_), deferred: false, user, .. } if user == "Jess"
+        ));
+
+        let logged = steps(&[
+            command("Adam", "/gym log push image:bench.png"),
+            bot_post(3, "logged", 1),
+        ]);
+        assert!(matches!(
+            &logged[0],
+            Step::Post {
+                invoked: Some(_),
+                deferred: false,
+                id: 3,
+                ..
+            }
         ));
     }
 
