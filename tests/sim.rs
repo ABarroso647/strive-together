@@ -1,4 +1,4 @@
-use chrono::{TimeZone, Utc};
+use chrono::{Duration, Timelike};
 use gym_tracker_bot::core::Post;
 use gym_tracker_bot::images::gym::summary::{UserSummary, generate_summary_image};
 use gym_tracker_bot::sim::seed::demo_season;
@@ -24,6 +24,10 @@ fn mentioned(driver: &dyn Driver, content: &str) -> Vec<String> {
         .collect()
 }
 
+fn names() -> Vec<String> {
+    demo_season().names()
+}
+
 fn summary(name: &str, goal: i32, pushes: i32) -> UserSummary {
     UserSummary {
         name: name.to_string(),
@@ -42,15 +46,21 @@ fn summary(name: &str, goal: i32, pushes: i32) -> UserSummary {
 
 #[test]
 fn unusable_time_offsets_answer_with_usage_and_keep_the_clock() {
-    let mut sim = Sim::new(demo_season(), &["Adam"]);
+    let names = names();
+    let admin = names[0].clone();
+    let mut sim = Sim::new(demo_season(), &[&admin]);
     let start = sim.now();
+    let usage = format!(
+        "Usage: /time +7d | +3h | +30m | {}",
+        start.format("%Y-%m-%dT%H:%M")
+    );
 
     for line in ["/time +3ä", "/time +99999999999d", "/time +100000000d"] {
         assert_eq!(
-            sim.run_line("Adam", line),
+            sim.run_line(&admin, line),
             [Event::Ephemeral {
-                user: "Adam".to_string(),
-                text: "Usage: /time +7d | +3h | +30m | 2026-12-20T12:00".to_string(),
+                user: admin.clone(),
+                text: usage.clone(),
             }],
             "{}",
             line
@@ -61,7 +71,10 @@ fn unusable_time_offsets_answer_with_usage_and_keep_the_clock() {
 
 #[test]
 fn failed_slash_commands_still_show_who_used_them() {
-    let mut sim = Sim::new(demo_season(), &["Adam"]);
+    let names = names();
+    let admin = names[0].clone();
+    let jess = names[2].clone();
+    let mut sim = Sim::new(demo_season(), &[&admin]);
 
     for (line, error) in [
         ("/gym season end", "The application did not respond"),
@@ -76,14 +89,14 @@ fn failed_slash_commands_still_show_who_used_them() {
         ("/dance", "Unknown command: /dance"),
     ] {
         assert_eq!(
-            sim.run_line("Jess", line),
+            sim.run_line(&jess, line),
             [
                 Event::Command {
-                    user: "Jess".to_string(),
+                    user: jess.clone(),
                     line: line.to_string(),
                 },
                 Event::Ephemeral {
-                    user: "Jess".to_string(),
+                    user: jess.clone(),
                     text: error.to_string(),
                 },
             ],
@@ -95,28 +108,41 @@ fn failed_slash_commands_still_show_who_used_them() {
 
 #[test]
 fn tagged_log_and_fire_show_up_in_the_rollover() {
-    let mut sim = Sim::new(demo_season(), &["Adam"]);
+    let names = names();
+    let admin = names[0].clone();
+    let marco = names[1].clone();
+    let jess = names[2].clone();
+    let mut sim = Sim::new(demo_season(), &[&admin]);
 
-    let logged = sim.run_line("Marco", "/gym log push user2:Jess");
+    let logged = sim.run_line(&marco, &format!("/gym log push user2:{}", jess));
     let [(log_post, post)] = posts(&logged)[..] else {
         panic!("expected one log post, got {:?}", logged);
     };
-    assert_eq!(mentioned(&sim, &post.content), ["Marco", "Jess"]);
+    assert_eq!(mentioned(&sim, &post.content), [marco.clone(), jess]);
     assert_eq!(post.react_with, ["🔥"]);
 
-    let fire = sim.run_line("Adam", &format!("/react 🔥 {}", log_post));
+    let fire = sim.run_line(&admin, &format!("/react 🔥 {}", log_post));
     assert_eq!(
         fire,
         [Event::Reaction {
-            user: "Adam".to_string(),
+            user: admin.clone(),
             emoji: "🔥".to_string(),
             post_id: log_post,
             added: true,
         }]
     );
 
-    let rolled = sim.run_line("Adam", "/time 2026-12-27T12:00");
-    let rollover_at = Utc.with_ymd_and_hms(2026, 12, 27, 12, 0, 0).unwrap();
+    let rollover_at = (sim.now() + Duration::days(7))
+        .with_minute(0)
+        .unwrap()
+        .with_second(0)
+        .unwrap()
+        .with_nanosecond(0)
+        .unwrap();
+    let rolled = sim.run_line(
+        &admin,
+        &format!("/time {}", rollover_at.format("%Y-%m-%dT%H:%M")),
+    );
     assert_eq!(rolled.first(), Some(&Event::Clock(rollover_at)));
     assert_eq!(sim.now(), rollover_at);
 
@@ -124,28 +150,36 @@ fn tagged_log_and_fire_show_up_in_the_rollover() {
     let [(_, weekly), (_, season)] = rollover_posts[..] else {
         panic!("expected summary and season posts, got {:?}", rolled);
     };
-    assert!(
-        weekly
-            .content
-            .starts_with("**Weekly Summary — Dec 20 to Dec 27**\n")
-    );
+    let period_start = rollover_at - Duration::days(7);
+    assert!(weekly.content.starts_with(&format!(
+        "**Weekly Summary — {} to {}**\n",
+        period_start.format("%b %-d"),
+        rollover_at.format("%b %-d")
+    )));
+    assert_eq!(mentioned(&sim, &weekly.content), names);
     assert_eq!(
-        mentioned(&sim, &weekly.content),
-        ["Adam", "Marco", "Jess", "Priya", "Tyler", "Dani", "Chris"]
+        season.content,
+        format!(
+            "**Szn 3 Stats — totals through {}**",
+            rollover_at.format("%b %-d")
+        )
     );
-    assert_eq!(season.content, "**Szn 3 Stats — totals through Dec 27**");
 
     let expected = generate_summary_image(
         "Weekly Summary - Period Complete",
-        "2026-12-20 to 2026-12-27",
+        &format!(
+            "{} to {}",
+            period_start.format("%Y-%m-%d"),
+            rollover_at.format("%Y-%m-%d")
+        ),
         &[
-            summary("Marco", 4, 1),
-            summary("Jess", 3, 1),
-            summary("Adam", 4, 0),
-            summary("Priya", 4, 0),
-            summary("Tyler", 4, 0),
-            summary("Dani", 3, 0),
-            summary("Chris", 4, 0),
+            summary(&names[1], 4, 1),
+            summary(&names[2], 3, 1),
+            summary(&names[0], 4, 0),
+            summary(&names[3], 4, 0),
+            summary(&names[4], 4, 0),
+            summary(&names[5], 3, 0),
+            summary(&names[6], 4, 0),
         ],
         &["push".to_string()],
     )

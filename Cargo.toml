@@ -40,5 +40,6 @@ dotenvy = "0.15"
 thiserror = "2"
 anyhow = "1"
 
-[dev-dependencies]
-sha2 = "0.10"
+# Sim scenarios
+petname = { version = "3.2", default-features = false, features = ["default-words"] }
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng"] }

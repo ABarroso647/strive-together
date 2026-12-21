@@ -9,6 +9,8 @@ use crate::images::render_svg_to_png;
 use crate::util::loa;
 use crate::util::time::format_datetime;
 
+use super::people::{PEOPLE, USER_ID_BASE, demo_names, user_id};
+
 pub struct Seeded {
     pub db: Database,
     pub guild_id: u64,
@@ -18,75 +20,28 @@ pub struct Seeded {
     pub now: DateTime<Utc>,
 }
 
+impl Seeded {
+    pub fn user_id(&self, slot: usize) -> u64 {
+        user_id(slot)
+    }
+
+    pub fn user_name(&self, slot: usize) -> String {
+        self.people.name(user_id(slot))
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        (0..PEOPLE.len()).map(|slot| self.user_name(slot)).collect()
+    }
+}
+
 const GUILD_ID: u64 = 100_000_000_000_000_001;
 const CHANNEL_ID: u64 = 100_000_000_000_000_002;
-const USER_ID_BASE: u64 = 200_000_000_000_000_000;
 const MESSAGE_ID_BASE: u64 = 300_000_000_000_000_000;
 const VOTE_MESSAGE_ID_BASE: u64 = 400_000_000_000_000_000;
 const ROLLOVER_HOUR: u32 = 12;
 const DEFAULT_GOAL: i32 = 4;
 const SEASON_WEEKS: usize = 17;
 const SEED: u32 = 0x5EED_2026;
-
-struct Persona {
-    name: &'static str,
-    goal: i32,
-    skill: f64,
-    color: &'static str,
-    loa_weeks: &'static [usize],
-}
-
-const PEOPLE: [Persona; 7] = [
-    Persona {
-        name: "Adam",
-        goal: 4,
-        skill: 0.80,
-        color: "#5865f2",
-        loa_weeks: &[],
-    },
-    Persona {
-        name: "Marco",
-        goal: 4,
-        skill: 0.76,
-        color: "#eb459e",
-        loa_weeks: &[],
-    },
-    Persona {
-        name: "Jess",
-        goal: 3,
-        skill: 0.72,
-        color: "#3ba55d",
-        loa_weeks: &[],
-    },
-    Persona {
-        name: "Priya",
-        goal: 4,
-        skill: 0.88,
-        color: "#d4a72c",
-        loa_weeks: &[8, 9, 10],
-    },
-    Persona {
-        name: "Tyler",
-        goal: 4,
-        skill: 0.58,
-        color: "#ed4245",
-        loa_weeks: &[12],
-    },
-    Persona {
-        name: "Dani",
-        goal: 3,
-        skill: 0.64,
-        color: "#1abc9c",
-        loa_weeks: &[],
-    },
-    Persona {
-        name: "Chris",
-        goal: 4,
-        skill: 0.42,
-        color: "#e67e22",
-        loa_weeks: &[],
-    },
-];
 
 const TYPES: [&str; 7] = ["push", "pull", "legs", "run", "upper", "hiit", "bike"];
 
@@ -107,10 +62,6 @@ impl Mulberry32 {
         t ^= summed;
         ((t ^ (t >> 14)) as f64) / 4_294_967_296.0
     }
-}
-
-fn user_id(persona_idx: usize) -> u64 {
-    USER_ID_BASE + persona_idx as u64 + 1
 }
 
 /// A generated workout photo for a log, tinted with the persona's color.
@@ -168,11 +119,12 @@ pub fn demo_season() -> Seeded {
 
     let db = Database::open_in_memory().expect("failed to open in-memory database");
     let mut people = People::default();
-    for (idx, persona) in PEOPLE.iter().enumerate() {
+    let names = demo_names();
+    for (idx, name) in names.into_iter().enumerate() {
         people.insert(
             user_id(idx),
             Person {
-                name: persona.name.to_string(),
+                name,
                 avatar_png: None,
             },
         );
@@ -523,6 +475,18 @@ mod tests {
         assert_eq!(dump_first, dump_second);
         assert_eq!(first.photos, second.photos);
         assert_eq!(first.now, second.now);
+        assert_eq!(first.names(), second.names());
+    }
+
+    #[test]
+    fn demo_names_are_distinct_petnames() {
+        let names = demo_season().names();
+        assert_eq!(names.len(), PEOPLE.len());
+        for (idx, name) in names.iter().enumerate() {
+            assert!(name.contains('-'), "{name}");
+            assert!(!name.is_empty());
+            assert!(!names[..idx].contains(name), "duplicate {name}");
+        }
     }
 
     #[test]
@@ -542,8 +506,10 @@ mod tests {
         let current = queries::get_current_period(&conn, seeded.guild_id)
             .unwrap()
             .unwrap();
-        assert_eq!(current.start_time, "2026-12-20T12:00:00+00:00");
-        assert_eq!(current.end_time, "2026-12-27T12:00:00+00:00");
+        let current_start = seeded.now - Duration::minutes(5);
+        let current_end = current_start + Duration::weeks(1);
+        assert_eq!(current.start_time, format_datetime(&current_start));
+        assert_eq!(current.end_time, format_datetime(&current_end));
 
         let users = queries::get_users(&conn, seeded.guild_id).unwrap();
         assert_eq!(users.len(), PEOPLE.len());

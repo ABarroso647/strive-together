@@ -1,3 +1,5 @@
+mod actions;
+mod people;
 mod scenarios;
 pub mod seed;
 
@@ -208,12 +210,18 @@ impl Sim {
         }
     }
 
-    fn time(&mut self, user: &str, arg: Option<&str>) {
+    fn time_command(&mut self, user: &str, arg: Option<&str>) {
         let now = self.seeded.now;
         let target = match arg.and_then(|arg| parse_time(arg, now)) {
             Some(target) => target,
             None => {
-                return self.ephemeral(user, "Usage: /time +7d | +3h | +30m | 2026-12-20T12:00");
+                return self.ephemeral(
+                    user,
+                    format!(
+                        "Usage: /time +7d | +3h | +30m | {}",
+                        now.format("%Y-%m-%dT%H:%M")
+                    ),
+                );
             }
         };
         if target < now {
@@ -258,7 +266,7 @@ impl Sim {
         self.clock(target);
     }
 
-    fn react(&mut self, user: &str, user_id: u64, args: &[&str], added: bool) {
+    fn react_command(&mut self, user: &str, user_id: u64, args: &[&str], added: bool) {
         let (emoji, post_id) = match args {
             [emoji, post_id] => match post_id.trim_start_matches('#').parse::<usize>() {
                 Ok(post_id) => (emoji.to_string(), post_id),
@@ -360,6 +368,19 @@ impl Sim {
                 }
             }
             _ => Err(format!("Unknown command /gym {}.", tokens.join(" "))),
+        }
+    }
+
+    fn execute_gym(&mut self, user: &str, user_id: u64, command: GymCommand) {
+        match command {
+            GymCommand::SeasonNew | GymCommand::SeasonEnd if !self.admins.contains(&user_id) => {
+                self.ephemeral(user, NO_RESPONSE);
+            }
+            command => {
+                if let Err(e) = self.run_gym(user_id, command) {
+                    self.ephemeral(user, core::error_message(&e));
+                }
+            }
         }
     }
 
@@ -528,23 +549,18 @@ impl Driver for Sim {
 
         match (self.user_id(user), tokens.split_first()) {
             (None, _) => self.ephemeral(user, format!("No user named {}.", user)),
-            (Some(_), Some((&"/time", args))) => self.time(user, args.first().copied()),
-            (Some(user_id), Some((&"/react", args))) => self.react(user, user_id, args, true),
-            (Some(user_id), Some((&"/unreact", args))) => self.react(user, user_id, args, false),
+            (Some(_), Some((&"/time", args))) => self.time_command(user, args.first().copied()),
+            (Some(user_id), Some((&"/react", args))) => {
+                self.react_command(user, user_id, args, true)
+            }
+            (Some(user_id), Some((&"/unreact", args))) => {
+                self.react_command(user, user_id, args, false)
+            }
             (Some(user_id), Some((&"/gym", args))) => {
                 self.command(user, line);
                 match self.parse_gym(args) {
                     Err(text) => self.ephemeral(user, text),
-                    Ok(GymCommand::SeasonNew | GymCommand::SeasonEnd)
-                        if !self.admins.contains(&user_id) =>
-                    {
-                        self.ephemeral(user, NO_RESPONSE)
-                    }
-                    Ok(command) => {
-                        if let Err(e) = self.run_gym(user_id, command) {
-                            self.ephemeral(user, core::error_message(&e));
-                        }
-                    }
+                    Ok(command) => self.execute_gym(user, user_id, command),
                 }
             }
             (Some(_), _) => {
