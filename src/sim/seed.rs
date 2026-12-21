@@ -1,8 +1,10 @@
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use std::collections::HashMap;
 
+use crate::core::rollover::archive_period;
 use crate::core::{People, Person};
 use crate::db::Database;
+use crate::db::gym::models::Period;
 use crate::db::gym::queries;
 use crate::db::gym::schema::{DEFAULT_ACTIVITY_GROUPS, DEFAULT_ACTIVITY_TYPES};
 use crate::images::render_svg_to_png;
@@ -330,67 +332,12 @@ pub fn demo_season() -> Seeded {
                 }
             }
 
-            let mut user_ids = queries::get_users(&conn, guild_id).unwrap();
-            user_ids.sort_unstable();
-            let mut users_data = Vec::new();
-            for uid in user_ids {
-                let total = queries::get_user_period_count(&conn, period_id, uid).unwrap();
-                let type_counts =
-                    queries::get_user_period_type_counts(&conn, period_id, uid).unwrap();
-                let goal_met = queries::evaluate_goal_met(&conn, guild_id, uid, period_id).unwrap();
-                users_data.push((uid, total, goal_met, type_counts));
-            }
-
-            for (uid, total, goal_met, type_counts) in &users_data {
-                let on_loa =
-                    queries::get_active_loa_for_user(&conn, guild_id, *uid, &week_start_str)
-                        .unwrap()
-                        .is_some();
-                queries::insert_period_result(
-                    &conn,
-                    period_id,
-                    *uid,
-                    *total,
-                    if on_loa { false } else { *goal_met },
-                    on_loa,
-                )
-                .unwrap();
-                let mut type_counts: Vec<_> = type_counts.iter().collect();
-                type_counts.sort_by(|a, b| a.0.cmp(b.0));
-                for (activity_type, count) in &type_counts {
-                    queries::insert_period_type_count(
-                        &conn,
-                        period_id,
-                        *uid,
-                        activity_type,
-                        **count,
-                    )
-                    .unwrap();
-                }
-                let achieved_delta = if !on_loa && *goal_met { 1 } else { 0 };
-                let missed_delta = if !on_loa && !*goal_met { 1 } else { 0 };
-                queries::update_user_totals(
-                    &conn,
-                    guild_id,
-                    *uid,
-                    *total,
-                    achieved_delta,
-                    missed_delta,
-                )
-                .unwrap();
-                for (activity_type, count) in &type_counts {
-                    queries::increment_user_type_total(
-                        &conn,
-                        guild_id,
-                        *uid,
-                        activity_type,
-                        **count,
-                    )
-                    .unwrap();
-                }
-            }
-
-            queries::close_current_period(&conn, guild_id).unwrap();
+            let period = Period {
+                id: period_id,
+                start_time: week_start_str,
+                end_time: week_end_str,
+            };
+            archive_period(&conn, guild_id, &period).unwrap();
         }
 
         let current_start = season_start + Duration::weeks(SEASON_WEEKS as i64);
