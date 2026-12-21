@@ -23,6 +23,7 @@ sim-tui = [
   "dep:ratatui",
   "dep:ratatui-image",
   "dep:unicode-width",
+  "dep:rustix",
   "image/gif",
 ]
 
@@ -74,6 +75,7 @@ imageproc = { version = "0.27", default-features = false, optional = true }
 ratatui = { version = "0.30", optional = true }
 ratatui-image = { version = "12", optional = true, default-features = false, features = ["crossterm"] }
 unicode-width = { version = "0.2", optional = true }
+rustix = { version = "0.38", optional = true, features = ["alloc", "event", "fs", "pty", "termios"] }
 
 [[bin]]
 name = "sim"

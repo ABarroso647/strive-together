@@ -1,4 +1,5 @@
 mod app;
+mod detect;
 mod feed;
 #[cfg(test)]
 mod fixture;
@@ -10,17 +11,20 @@ mod palette;
 mod player;
 mod wrap;
 
-use std::io::stdout;
+use std::io::{Read, stdout};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use gym_tracker_bot::sim::scenarios;
-use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event as TermEvent,
+};
 use ratatui::crossterm::execute;
-use ratatui_image::picker::cap_parser::QueryStdioOptions;
-use ratatui_image::picker::{Picker, ProtocolType};
+use ratatui_image::picker::ProtocolType;
 
 use crate::app::App;
+use crate::detect::{Decoder, Detection};
 use crate::images::Images;
 
 const USAGE: &str =
@@ -101,6 +105,14 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let driver = (scenario.build)();
+    let mut picker = match detect::detect() {
+        Detection::Picker(picker) => picker,
+        Detection::Cancelled => return ExitCode::from(130),
+    };
+    if let Some(protocol) = args.protocol {
+        picker.set_protocol_type(protocol);
+    }
+    picker.set_background_color(Some(image::Rgba([0x31, 0x33, 0x38, 0xff])));
 
     let mut terminal = ratatui::init();
     let previous_hook = std::panic::take_hook();
@@ -109,15 +121,6 @@ fn main() -> ExitCode {
         ratatui::restore();
         previous_hook(info);
     }));
-    let mut picker = Picker::from_query_stdio_with_options(QueryStdioOptions {
-        kitty_compression: true,
-        ..QueryStdioOptions::default()
-    })
-    .unwrap_or_else(|_| Picker::halfblocks());
-    if let Some(protocol) = args.protocol {
-        picker.set_protocol_type(protocol);
-    }
-    picker.set_background_color(Some(image::Rgba([0x31, 0x33, 0x38, 0xff])));
     let _ = execute!(stdout(), EnableMouseCapture);
 
     let mut app = App::new(driver, Images::new(picker), args.speed, args.all);
@@ -137,7 +140,56 @@ fn main() -> ExitCode {
     }
 }
 
+enum Received {
+    Bytes(Vec<u8>),
+    TimedOut,
+    Closed,
+}
+
+struct Input {
+    rx: mpsc::Receiver<Vec<u8>>,
+}
+
+impl Input {
+    fn spawn() -> Option<Self> {
+        let tty = std::fs::File::open("/dev/tty").ok()?;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut tty = &tty;
+            let mut buf = [0u8; 1024];
+            loop {
+                match tty.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+        Some(Self { rx })
+    }
+
+    fn recv(&self, timeout: Duration) -> Received {
+        match self.rx.recv_timeout(timeout) {
+            Ok(bytes) => Received::Bytes(bytes),
+            Err(mpsc::RecvTimeoutError::Timeout) => Received::TimedOut,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Received::Closed,
+        }
+    }
+
+    fn try_recv(&self) -> Option<Vec<u8>> {
+        self.rx.try_recv().ok()
+    }
+}
+
 fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Result<()> {
+    let input = Input::spawn();
+    let mut decoder = Decoder::new();
+    let mut last_size = ratatui::crossterm::terminal::size().unwrap_or((0, 0));
     while !app.quit {
         let now = Instant::now();
         app.update(now);
@@ -146,10 +198,35 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Resul
         }
         terminal.draw(|frame| app.draw(frame, now))?;
         let timeout = app.next_wake().saturating_duration_since(Instant::now());
-        if event::poll(timeout)? {
-            app.handle(event::read()?);
-            while event::poll(std::time::Duration::ZERO)? {
-                app.handle(event::read()?);
+        match &input {
+            Some(reader) => match reader.recv(timeout) {
+                Received::Bytes(bytes) => {
+                    for event in decoder.feed(&bytes) {
+                        app.handle(event);
+                    }
+                    while let Some(more) = reader.try_recv() {
+                        for event in decoder.feed(&more) {
+                            app.handle(event);
+                        }
+                    }
+                }
+                Received::TimedOut => {}
+                Received::Closed => app.quit = true,
+            },
+            None => {
+                if event::poll(timeout)? {
+                    app.handle(event::read()?);
+                    while event::poll(Duration::ZERO)? {
+                        app.handle(event::read()?);
+                    }
+                }
+            }
+        }
+        if input.is_some() {
+            let size = ratatui::crossterm::terminal::size().unwrap_or(last_size);
+            if size != last_size {
+                last_size = size;
+                app.handle(TermEvent::Resize(size.0, size.1));
             }
         }
     }
