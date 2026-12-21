@@ -175,14 +175,19 @@ pub fn get_users(conn: &Connection, guild_id: u64) -> Result<Vec<u64>, rusqlite:
     Ok(users)
 }
 
-/// Registered users plus anyone with archived weekly results (e.g. users since removed).
+/// Registered users plus anyone with archived results in the current season (all archived
+/// users when no season is current).
 pub fn get_known_users(conn: &Connection, guild_id: u64) -> Result<Vec<u64>, rusqlite::Error> {
     let mut stmt = conn.prepare(
         "SELECT user_id FROM gym_users WHERE guild_id = ?1
          UNION
          SELECT pr.user_id FROM gym_period_results pr
          JOIN gym_periods p ON pr.period_id = p.id
-         WHERE p.guild_id = ?1",
+         WHERE p.guild_id = ?1 AND p.is_current = 0
+           AND (
+               NOT EXISTS (SELECT 1 FROM gym_seasons WHERE guild_id = ?1 AND is_current = 1)
+               OR p.season_id = (SELECT id FROM gym_seasons WHERE guild_id = ?1 AND is_current = 1)
+           )",
     )?;
     let users = stmt
         .query_map([guild_id], |row| row.get(0))?
@@ -1682,6 +1687,41 @@ mod tests {
         insert_period_result(conn, period_id, USER, count as i32, false, loa_exempt).unwrap();
         let missed = if loa_exempt { 0 } else { 1 };
         update_user_totals(conn, GUILD, USER, count as i32, 0, missed).unwrap();
+    }
+
+    #[test]
+    fn known_users_cover_registered_and_current_season_departed() {
+        let db = Database::new(":memory:").unwrap();
+        db.init_schema().unwrap();
+        let conn = db.conn();
+        insert_guild_config(&conn, GUILD, 99).unwrap();
+        insert_user(&conn, GUILD, USER, 4).unwrap();
+        insert_user(&conn, GUILD, 11, 4).unwrap();
+
+        let old_season = insert_season(&conn, GUILD, "Szn 1", "2025-01-01T00:00:00Z").unwrap();
+        let old_period =
+            insert_period(&conn, GUILD, "2025-01-05T12:00:00Z", "2025-01-12T12:00:00Z").unwrap();
+        set_period_season(&conn, old_period, old_season).unwrap();
+        insert_period_result(&conn, old_period, 30, 1, false, false).unwrap();
+        close_current_period(&conn, GUILD).unwrap();
+        close_current_season(&conn, GUILD, "2025-02-01T00:00:00Z").unwrap();
+
+        let season = insert_season(&conn, GUILD, "Szn 2", "2025-02-01T00:00:00Z").unwrap();
+        let period =
+            insert_period(&conn, GUILD, "2025-02-02T12:00:00Z", "2025-02-09T12:00:00Z").unwrap();
+        set_period_season(&conn, period, season).unwrap();
+        insert_period_result(&conn, period, USER, 4, true, false).unwrap();
+        insert_period_result(&conn, period, 20, 4, true, false).unwrap();
+        close_current_period(&conn, GUILD).unwrap();
+
+        let mut known = get_known_users(&conn, GUILD).unwrap();
+        known.sort_unstable();
+        assert_eq!(known, [USER, 11, 20]);
+
+        close_current_season(&conn, GUILD, "2025-03-01T00:00:00Z").unwrap();
+        let mut all_time = get_known_users(&conn, GUILD).unwrap();
+        all_time.sort_unstable();
+        assert_eq!(all_time, [USER, 11, 20, 30]);
     }
 
     #[test]
