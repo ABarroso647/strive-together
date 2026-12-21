@@ -4,8 +4,9 @@ use crate::db::gym::models::Posting;
 use crate::db::gym::queries;
 use crate::tasks::gym::votes::{VOTE_HOURS, add_vote_reactions, mention_all};
 use crate::util::time::{format_datetime, parse_datetime};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use poise::serenity_prelude::{self as serenity, ChannelId, UserId};
+use rusqlite::Connection;
 use std::collections::HashMap;
 
 /// Start a vote to remove a logged workout that shouldn't count
@@ -35,7 +36,7 @@ pub async fn dispute(
         }
         let week = queries::get_current_period(&conn, guild_id)?
             .ok_or("No active week. An admin needs to run `/gym start`.")?;
-        let ends_at = (now + Duration::hours(VOTE_HOURS)).min(parse_datetime(&week.end_time)?);
+        let ends_at = dispute_deadline(now, parse_datetime(&week.end_time)?)?;
         let posting = queries::get_disputable_postings(&conn, guild_id)?
             .into_iter()
             .find(|p| p.log_id == log_id)
@@ -109,6 +110,26 @@ pub async fn dispute(
     Ok(())
 }
 
+fn dispute_deadline(
+    now: DateTime<Utc>,
+    week_end: DateTime<Utc>,
+) -> Result<DateTime<Utc>, &'static str> {
+    if now >= week_end {
+        return Err("This week has ended, so its workouts can't be disputed anymore.");
+    }
+    Ok((now + Duration::hours(VOTE_HOURS)).min(week_end))
+}
+
+fn disputable_postings(
+    conn: &Connection,
+    guild_id: u64,
+    author_id: u64,
+) -> Result<Vec<Posting>, rusqlite::Error> {
+    let mut postings = queries::get_disputable_postings(conn, guild_id)?;
+    postings.retain(|p| !p.user_ids.contains(&author_id));
+    Ok(postings)
+}
+
 async fn autocomplete_posting<'a>(
     ctx: Context<'a>,
     partial: &'a str,
@@ -116,9 +137,10 @@ async fn autocomplete_posting<'a>(
     let Some(guild_id) = ctx.guild_id() else {
         return vec![];
     };
+    let author_id = ctx.author().id.get();
     let postings = {
         let conn = ctx.data().db.conn();
-        queries::get_disputable_postings(&conn, guild_id.get()).unwrap_or_default()
+        disputable_postings(&conn, guild_id.get(), author_id).unwrap_or_default()
     };
 
     let mut names: HashMap<u64, String> = HashMap::new();
@@ -161,4 +183,66 @@ fn posting_label(posting: &Posting, names: &HashMap<u64, String>) -> String {
         .chars()
         .take(100)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Database;
+
+    const GUILD: u64 = 1;
+
+    #[test]
+    fn disputes_are_rejected_after_the_week_ends() {
+        let week_end = parse_datetime("2025-06-08T12:00:00Z").unwrap();
+
+        assert_eq!(
+            dispute_deadline(parse_datetime("2025-06-08T12:00:00Z").unwrap(), week_end),
+            Err("This week has ended, so its workouts can't be disputed anymore.")
+        );
+        assert_eq!(
+            dispute_deadline(parse_datetime("2025-06-09T12:00:00Z").unwrap(), week_end),
+            Err("This week has ended, so its workouts can't be disputed anymore.")
+        );
+
+        // A dispute near the end of the week closes when the week ends, not 24h later.
+        assert_eq!(
+            dispute_deadline(parse_datetime("2025-06-08T11:59:59Z").unwrap(), week_end).unwrap(),
+            week_end
+        );
+        // Earlier in the week the normal 24h vote window applies.
+        assert_eq!(
+            dispute_deadline(parse_datetime("2025-06-05T12:00:00Z").unwrap(), week_end).unwrap(),
+            parse_datetime("2025-06-06T12:00:00Z").unwrap()
+        );
+    }
+
+    #[test]
+    fn autocomplete_hides_the_callers_own_workouts() {
+        let db = Database::new(":memory:").unwrap();
+        db.init_schema().unwrap();
+        let conn = db.conn();
+        for user in [10, 11, 12] {
+            queries::insert_user(&conn, GUILD, user, 3).unwrap();
+        }
+        let period =
+            queries::insert_period(&conn, GUILD, "2025-06-01T12:00:00Z", "2025-06-08T12:00:00Z")
+                .unwrap();
+        queries::insert_log(&conn, GUILD, 10, period, "push", "2025-06-02T10:00:00Z").unwrap();
+        queries::insert_log(&conn, GUILD, 11, period, "run", "2025-06-03T10:00:00Z").unwrap();
+        queries::insert_log(&conn, GUILD, 10, period, "pull", "2025-06-04T10:00:00Z").unwrap();
+        queries::insert_log(&conn, GUILD, 11, period, "pull", "2025-06-04T10:00:00Z").unwrap();
+        queries::insert_log(&conn, GUILD, 12, period, "swim", "2025-06-05T10:00:00Z").unwrap();
+
+        let types = |author_id| -> Vec<String> {
+            disputable_postings(&conn, GUILD, author_id)
+                .unwrap()
+                .into_iter()
+                .map(|p| p.activity_type)
+                .collect()
+        };
+        assert_eq!(types(10), ["swim", "run"]);
+        assert_eq!(types(11), ["swim", "push"]);
+        assert_eq!(types(12), ["pull", "run", "push"]);
+    }
 }

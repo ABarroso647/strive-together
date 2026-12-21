@@ -89,7 +89,7 @@ async fn fetch_reactors(
     channel: ChannelId,
     message: MessageId,
     emoji: &str,
-) -> Result<HashSet<u64>, serenity::Error> {
+) -> HashSet<u64> {
     const PAGE: u8 = 100;
     let emoji = ReactionType::Unicode(emoji.to_string());
     let mut reactors = HashSet::new();
@@ -100,26 +100,38 @@ async fn fetch_reactors(
             .await
         {
             Ok(page) => page,
-            Err(serenity::Error::Http(e)) if e.status_code().is_some_and(|s| s.as_u16() == 404) => {
-                return Ok(reactors);
+            Err(e) => {
+                let not_found = matches!(
+                    &e,
+                    serenity::Error::Http(err)
+                        if err.status_code().is_some_and(|s| s.as_u16() == 404)
+                );
+                if !not_found {
+                    tracing::warn!(
+                        "Failed to read reactions on message {} in channel {}: {} (treating as no votes)",
+                        message,
+                        channel,
+                        e
+                    );
+                }
+                return reactors;
             }
-            Err(e) => return Err(e),
         };
         reactors.extend(page.iter().map(|u| u.id.get()));
         if page.len() < PAGE as usize {
-            return Ok(reactors);
+            return reactors;
         }
         after = page.last().map(|u| u.id.get());
     }
 }
 
-async fn tally(http: &Http, vote: &Vote, voters: &[u64]) -> Result<Tally, Error> {
+async fn tally(http: &Http, vote: &Vote, voters: &[u64]) -> Tally {
     let (channel, Some(message)) = vote.message() else {
-        return Ok(Tally { yes: 0, no: 0 });
+        return Tally { yes: 0, no: 0 };
     };
-    let yes = fetch_reactors(http, channel, message, YES).await?;
-    let no = fetch_reactors(http, channel, message, NO).await?;
-    Ok(Tally::count(&yes, &no, voters))
+    let yes = fetch_reactors(http, channel, message, YES).await;
+    let no = fetch_reactors(http, channel, message, NO).await;
+    Tally::count(&yes, &no, voters)
 }
 
 pub async fn handle_vote_reaction(
@@ -162,7 +174,7 @@ pub async fn handle_vote_reaction(
         return Ok(());
     }
 
-    let tally = tally(&ctx.http, &vote, &voters).await?;
+    let tally = tally(&ctx.http, &vote, &voters).await;
     if tally.is_decided(voters.len()) {
         resolve(&ctx.http, data, &vote, tally).await?;
     }
@@ -174,7 +186,7 @@ pub async fn close_vote(http: &Http, data: &Data, vote: &Vote) -> Result<(), Err
         let conn = data.db.conn();
         vote.voters(&conn)?
     };
-    let tally = tally(http, vote, &voters).await?;
+    let tally = tally(http, vote, &voters).await;
     resolve(http, data, vote, tally).await
 }
 
@@ -242,12 +254,14 @@ fn resolve_dispute(
 ) -> Result<Option<String>, Error> {
     let Tally { yes, no } = tally;
 
-    let (users, removed, status) = {
+    let (users, removed, week_closed, status) = {
         let conn = data.db.conn();
         let tx = conn.unchecked_transaction()?;
         let week_is_open = queries::get_current_period(&tx, dispute.guild_id)?
             .is_some_and(|p| p.id == dispute.period_id);
-        let removed = yes > no && week_is_open;
+        let yes_wins = yes > no;
+        let removed = yes_wins && week_is_open;
+        let week_closed = yes_wins && !week_is_open;
         let status = if removed { "removed" } else { "kept" };
         if !queries::resolve_dispute(&tx, dispute.id, status)? {
             return Ok(None);
@@ -257,7 +271,7 @@ fn resolve_dispute(
             queries::remove_disputed_logs(&tx, dispute)?;
         }
         tx.commit()?;
-        (users, removed, status)
+        (users, removed, week_closed, status)
     };
     tracing::info!(
         "Dispute id={} guild={} type={} users={:?} resolved={} ({}✅ {}❌)",
@@ -274,6 +288,11 @@ fn resolve_dispute(
     Ok(Some(if removed {
         format!(
             "🗑️ **Workout Removed** ({} to remove, {} to keep) — **{}** by {} no longer counts.",
+            yes, no, dispute.activity_type, mentions
+        )
+    } else if week_closed {
+        format!(
+            "💪 **Workout Kept** ({} to remove, {} to keep) — **{}** by {} still counts because the week had already closed.",
             yes, no, dispute.activity_type, mentions
         )
     } else {
@@ -434,7 +453,10 @@ mod tests {
         let (data, period) = guild_with_users(&[1, 2, 3]);
         let dispute = disputed_push(&data, period, &[1]);
         queries::close_current_period(&data.db.conn(), GUILD).unwrap();
-        resolve_dispute(&data, &dispute, votes(&[2, 3], &[], &[2, 3])).unwrap();
+        let text = resolve_dispute(&data, &dispute, votes(&[2, 3], &[], &[2, 3]))
+            .unwrap()
+            .unwrap();
+        assert!(text.contains("the week had already closed"));
         assert_eq!(count(&data, period, 1), 1);
     }
 

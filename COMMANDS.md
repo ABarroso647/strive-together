@@ -282,7 +282,7 @@ Start a vote to remove a logged workout that shouldn't count.
 Disputes and leave of absence requests use the same vote:
 
 - The vote post tags everyone who can vote
-- Only users registered with `/gym user add` can vote, and not on their own workout or request. Other reactions are ignored
+- Only users registered with `/gym user add` can vote, and not on their own workout or request. Any other ✅/❌ reactions (including from people in the disputed post or the LOA requester) are removed
 - Voting closes as soon as a majority of those users agree (or all of them have voted), and after **24 hours** at the latest
 - After 24 hours, whichever side has more votes wins
 
