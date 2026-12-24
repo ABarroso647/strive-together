@@ -1,14 +1,14 @@
 use chrono::{DateTime, Days, NaiveDate, Utc};
-use gym_tracker_bot::core::File;
+use gym_tracker_bot::core::{File, FileKind};
 use gym_tracker_bot::sim::Author;
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 
 use crate::feed::{
-    Audience, BOT_NAME, Body, Entry, Feed, Invocation, Pending, Reactions, Reply, starts_group,
+    Audience, Body, Bot, Entry, Feed, Invocation, Pending, Reactions, Reply, starts_group,
 };
 use crate::markdown::{self, Resolve};
-use crate::media::MAX_WIDTH;
+use crate::media;
 use crate::palette;
 use crate::wrap::wrap;
 
@@ -50,14 +50,7 @@ enum Actor<'a> {
     User(&'a str),
 }
 
-impl<'a> Actor<'a> {
-    fn name(self) -> &'a str {
-        match self {
-            Actor::Bot => BOT_NAME,
-            Actor::User(name) => name,
-        }
-    }
-
+impl Actor<'_> {
     fn bot(self) -> bool {
         matches!(self, Actor::Bot)
     }
@@ -111,6 +104,7 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Vec<Block> {
         blocks: Vec::new(),
         ctx,
         now: feed.clock,
+        bot: &feed.bot,
     };
     let mut previous: Option<&Entry> = None;
     for entry in feed.entries.iter().filter(|e| e.visible_to(ctx.viewer)) {
@@ -122,9 +116,7 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Vec<Block> {
         match &entry.body {
             Body::Command(invocation) => {
                 out.blank();
-                let mut spans = vec![Span::raw(" ".repeat(GUTTER as usize))];
-                spans.extend(invocation_spans(invocation));
-                out.text(Line::from(spans));
+                out.text(Line::from(invocation_spans(invocation)));
             }
             Body::Reply { invoked, reply } => {
                 let (actor, content, files, kind, first) = match reply {
@@ -176,7 +168,7 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Vec<Block> {
             actor: Actor::Bot,
             at: None,
             content: vec![Line::from(palette::span(
-                format!("{dots:<3} {BOT_NAME} is thinking…"),
+                format!("{dots:<3} {} is thinking…", feed.bot.name),
                 palette::fg(palette::MUTED).add_modifier(Modifier::ITALIC),
             ))],
             files: Vec::new(),
@@ -190,6 +182,7 @@ struct Out<'a> {
     blocks: Vec<Block>,
     ctx: &'a Ctx<'a>,
     now: DateTime<Utc>,
+    bot: &'a Bot,
 }
 
 impl Out<'_> {
@@ -222,23 +215,23 @@ impl Out<'_> {
             self.blank();
         }
         if let Some(invoked) = message.invoked {
-            let mut spans = vec![Span::styled("   ╭── ", palette::fg(palette::DIVIDER))];
-            spans.extend(invocation_spans(invoked));
-            self.text(Line::from(spans));
+            self.text(Line::from(invocation_spans(invoked)));
         }
-        let name = message.actor.name();
-        let avatar = if message.actor.bot() {
-            palette::BLURPLE
-        } else {
-            palette::avatar(name)
+        let bot = message.actor.bot();
+        let name = match message.actor {
+            Actor::Bot => self.bot.name.clone(),
+            Actor::User(name) => name.to_string(),
         };
+        let name_color = if bot {
+            self.bot.color
+        } else {
+            palette::avatar(&name)
+        };
+        let avatar = name_color;
         let mut rows = Vec::new();
         if message.first {
-            let mut header = vec![palette::span(
-                name.to_string(),
-                palette::bold(palette::NAME),
-            )];
-            if message.actor.bot() {
+            let mut header = vec![palette::span(name.clone(), palette::bold(name_color))];
+            if bot {
                 header.push(Span::raw(" "));
                 header.push(palette::span(
                     " APP ",
@@ -265,11 +258,20 @@ impl Out<'_> {
                 rows.extend(wrap(line, content_width));
             }
         }
+        let avatar_text = if bot {
+            let text: String = self.bot.avatar.chars().take(4).collect();
+            format!("{text:^4}")
+        } else {
+            initials(&name)
+        };
         let gutter = |row: usize| -> Line<'static> {
             match (message.first, row) {
                 (true, 0) => Line::from(vec![
                     Span::raw(" "),
-                    Span::styled(initials(name), palette::bold(palette::WHITE).bg(avatar)),
+                    Span::styled(
+                        avatar_text.clone(),
+                        palette::bold(palette::WHITE).bg(avatar),
+                    ),
                     Span::raw("  "),
                 ]),
                 (true, 1) => Line::from(vec![
@@ -297,7 +299,13 @@ impl Out<'_> {
         for (key, file) in message.files {
             match (self.ctx.image_size)(key) {
                 Some((width, height)) => {
-                    let (cols, rows) = fit(width, height, content_width as u16, self.ctx.font);
+                    let (cols, rows) = fit(
+                        file.kind,
+                        width,
+                        height,
+                        content_width as u16,
+                        self.ctx.font,
+                    );
                     self.blocks.push(Block::Image {
                         key,
                         gutter: gutter(row),
@@ -367,10 +375,16 @@ fn timestamp(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
-pub fn fit(width: u32, height: u32, max_cols: u16, font: (u16, u16)) -> (u16, u16) {
+pub fn fit(kind: FileKind, width: u32, height: u32, max_cols: u16, font: (u16, u16)) -> (u16, u16) {
     let (fw, fh) = (font.0.max(1) as u32, font.1.max(1) as u32);
-    let shown_w = width.clamp(1, MAX_WIDTH.min(max_cols.max(1) as u32 * fw));
-    let shown_h = (height as u64 * shown_w as u64 / width.max(1) as u64).max(1) as u32;
+    let (max_w, max_h) = media::bounds(kind);
+    let cap_w = max_w.min(max_cols.max(1) as u32 * fw);
+    let mut shown_w = width.min(cap_w);
+    let mut shown_h = (height as u64 * shown_w as u64 / width.max(1) as u64).max(1) as u32;
+    if shown_h > max_h {
+        shown_h = max_h;
+        shown_w = (width as u64 * max_h as u64 / height.max(1) as u64).max(1) as u32;
+    }
     (
         shown_w.div_ceil(fw).max(1) as u16,
         shown_h.div_ceil(fh).max(1) as u16,
@@ -378,52 +392,40 @@ pub fn fit(width: u32, height: u32, max_cols: u16, font: (u16, u16)) -> (u16, u1
 }
 
 pub fn invocation_spans(invocation: &Invocation) -> Vec<Span<'static>> {
-    let line = invocation.line.trim();
-    let mut path = String::new();
-    let mut options: Vec<(&str, String)> = Vec::new();
-    for token in line.strip_prefix('/').unwrap_or(line).split_whitespace() {
-        let option = token.split_once(':').filter(|(name, _)| {
-            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        });
-        match (option, options.last_mut()) {
-            (Some((name, value)), _) => options.push((name, value.to_string())),
-            (None, Some((_, value))) => {
-                value.push(' ');
-                value.push_str(token);
-            }
-            (None, None) => {
-                if !path.is_empty() {
-                    path.push(' ');
-                }
-                path.push_str(token);
-            }
-        }
-    }
-    let muted = palette::muted();
-    let mut spans = vec![
-        palette::span(invocation.user.clone(), palette::bold(palette::NAME)),
-        palette::span(" used ", muted),
-        palette::span(format!("/{path}"), palette::fg(palette::LINK)),
-    ];
-    for (name, value) in options {
-        let value = match value.as_str() {
-            "true" => "True".to_string(),
-            "false" => "False".to_string(),
-            _ => value,
-        };
-        spans.push(palette::span(format!(" {name}: {value}"), muted));
-    }
-    spans
+    let user = invocation.user.as_str();
+    let color = palette::avatar(user);
+    let initial = user
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_uppercase()
+        .next()
+        .unwrap_or('?');
+    vec![
+        palette::span("  ╭── ", palette::fg(palette::DIVIDER)),
+        palette::span(
+            format!("{initial} "),
+            palette::bold(palette::WHITE).bg(color),
+        ),
+        palette::span(user.to_string(), palette::bold(color)),
+        palette::span(" used ", palette::muted()),
+        palette::span("⌗ ", palette::fg(palette::BLURPLE).bg(palette::CHIP_BG)),
+        palette::span(
+            format!("{} ", invocation.command()),
+            palette::fg(palette::LINK).bg(palette::CHIP_BG),
+        ),
+    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fixture::{
-        bot_post, command, feed, feed_with, files, invocation, layout_texts, now, post, post_event,
-        reaction,
+        bot_post, command, feed, feed_with, file, files, invocation, layout_blocks, layout_texts,
+        link_preview, now, post, post_event, reaction,
     };
     use chrono::TimeZone;
+    use ratatui::style::{Color, Modifier};
 
     #[test]
     fn layout_fit_timestamps_and_invocations() {
@@ -435,8 +437,8 @@ mod tests {
         let expected = [
             "  ─── December 20, 2026 ────",
             "",
-            "   ╭── Adam used /gym season end",
-            "  ST   Strive Together  APP   Today at 12:05 PM  #1",
+            "  ╭── A Adam used ⌗ gym season end",
+            "  TB   Test Bot  APP   Today at 12:05 PM  #1",
             " ▀▀▀▀  Szn 3 has ended for",
             "       @Jess",
             "   #2  🏁 Wrapped",
@@ -461,16 +463,50 @@ mod tests {
                 .join("\n")
                 .contains("is thinking…")
         );
-        assert_eq!(fit(550, 300, 30, (10, 20)), (30, 9));
-        assert_eq!(fit(1100, 600, 200, (10, 20)), (55, 15));
+        let font = (10, 20);
+        for (kind, width, height, cols, want) in [
+            (FileKind::Attachment, 500, 1000, 80, (18, 18)),
+            (FileKind::Attachment, 854, 338, 80, (55, 11)),
+            (FileKind::Attachment, 600, 800, 80, (27, 18)),
+            (FileKind::LinkPreview, 600, 800, 80, (23, 15)),
+            (FileKind::Attachment, 200, 100, 80, (20, 5)),
+            (FileKind::LinkPreview, 200, 100, 80, (20, 5)),
+            (FileKind::Attachment, 550, 300, 30, (30, 9)),
+            (FileKind::LinkPreview, 600, 800, 20, (20, 14)),
+        ] {
+            assert_eq!(
+                fit(kind, width, height, cols, font),
+                want,
+                "{kind:?} {width}x{height} in {cols} cols"
+            );
+        }
         assert_eq!(timestamp(now(), now()), "Today at 12:05 PM");
         let yesterday = Utc.with_ymd_and_hms(2026, 12, 19, 9, 30, 0).unwrap();
         assert_eq!(timestamp(yesterday, now()), "Yesterday at 9:30 AM");
-        let line = |text: &str| Line::from(invocation_spans(&invocation(text))).to_string();
+        let line = |text: &str| {
+            Line::from(invocation_spans(&invocation(text)))
+                .to_string()
+                .trim_end()
+                .to_string()
+        };
         assert_eq!(
             line("/gym log push note:big day out"),
-            "Adam used /gym log push note: big day out"
+            "  ╭── A Adam used ⌗ gym log"
         );
+        for (text, want) in [
+            (
+                "/gym season end include_current_week:false",
+                "gym season end",
+            ),
+            ("/gym season list", "gym season list"),
+            ("/gym loa request 1", "gym loa request"),
+            ("/gym log push image:bench.png", "gym log"),
+            ("/gym log_past pull 2", "gym log_past"),
+            ("/gym dispute #3", "gym dispute"),
+            ("/dance now", "dance"),
+        ] {
+            assert_eq!(invocation(text).command(), want, "{text}");
+        }
         let mut vote = post("vote", Vec::new());
         vote.react_with = vec!["✅".into(), "❌".into()];
         let vote_feed = feed_with(&[
@@ -483,5 +519,116 @@ mod tests {
             rendered.contains("✅ 2") && rendered.contains("❌ 2"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn command_line_avatar_and_bot_identity() {
+        let blocks = layout_blocks(
+            &feed_with(&[command("Adam", "/gym log push")]),
+            "Adam",
+            80,
+            None,
+        );
+        let line = blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Text(line) if line.to_string().contains("used") => Some(line),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(line.to_string().trim_end(), "  ╭── A Adam used ⌗ gym log");
+        let span = |text: &str| line.spans.iter().find(|s| s.content == text).unwrap();
+        let color = palette::avatar("Adam");
+        let avatar = span("A ");
+        assert_eq!(
+            (avatar.style.fg, avatar.style.bg),
+            (Some(palette::WHITE), Some(color))
+        );
+        assert!(avatar.style.add_modifier.contains(Modifier::BOLD));
+        let name = span("Adam");
+        assert_eq!(name.style.fg, Some(color));
+        assert!(name.style.add_modifier.contains(Modifier::BOLD));
+        let icon = span("⌗ ");
+        assert_eq!(
+            (icon.style.fg, icon.style.bg),
+            (Some(palette::BLURPLE), Some(palette::CHIP_BG))
+        );
+        let path = span("gym log ");
+        assert_eq!(
+            (path.style.fg, path.style.bg),
+            (Some(palette::LINK), Some(palette::CHIP_BG))
+        );
+
+        let fake = Color::Rgb(0x11, 0x22, 0x33);
+        let mut named = feed_with(&[
+            command("Adam", "/gym log push"),
+            bot_post(1, "hi", Vec::new()),
+        ]);
+        named.bot = Bot {
+            name: "Tester Bot".into(),
+            color: fake,
+            avatar: "TB".into(),
+        };
+        let blocks = layout_blocks(&named, "Adam", 80, None);
+        let header = blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Text(line)
+                    if line.to_string().contains("Tester Bot")
+                        && line.to_string().contains("APP") =>
+                {
+                    Some(line)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            header.to_string().trim_end(),
+            "  TB   Tester Bot  APP   Today at 12:05 PM  #1"
+        );
+        let span = |text: &str| header.spans.iter().find(|s| s.content == text).unwrap();
+        let name = span("Tester Bot");
+        assert_eq!(name.style.fg, Some(fake));
+        assert!(name.style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(span(" TB ").style.bg, Some(fake));
+        let badge = span(" APP ");
+        assert_eq!(
+            badge.style,
+            palette::bold(palette::WHITE).bg(palette::BLURPLE)
+        );
+
+        named.pending = Some(crate::fixture::thinking(
+            invocation("/gym season end"),
+            Audience::Everyone,
+        ));
+        let thinking = layout_texts(&named, "Adam", 80, None).join("\n");
+        assert!(thinking.contains("Tester Bot is thinking…"), "{thinking}");
+    }
+
+    #[test]
+    fn attachments_and_link_previews_fit_their_discord_boxes() {
+        let mixed = feed_with(&[
+            bot_post(1, "🏁 Wrapped", vec![file("wrapped.png", Vec::new())]),
+            bot_post(2, "💪 push", vec![link_preview("bench.png", Vec::new())]),
+        ]);
+        let texts = layout_texts(&mixed, "Adam", 80, Some((600, 800)));
+        assert!(texts.contains(&"[image 27x18]".into()), "{texts:?}");
+        assert!(texts.contains(&"[image 23x15]".into()), "{texts:?}");
+        let tall = |size| {
+            let one = feed_with(&[bot_post(
+                1,
+                "**Weekly Summary**",
+                vec![file("weekly_summary.png", Vec::new())],
+            )]);
+            layout_blocks(&one, "Adam", 80, Some(size))
+                .iter()
+                .find_map(|block| match block {
+                    Block::Image { cols, rows, .. } => Some((*cols, *rows)),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(tall((500, 1000)), (18, 18));
+        assert_eq!(tall((854, 338)), (55, 11));
     }
 }

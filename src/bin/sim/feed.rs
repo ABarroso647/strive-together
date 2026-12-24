@@ -3,8 +3,63 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Duration, Utc};
 use gym_tracker_bot::core::Post;
 use gym_tracker_bot::sim::{Author, Event};
+use petname::{Generator, Petnames};
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use ratatui::style::Color;
 
-pub const BOT_NAME: &str = "Strive Together";
+use crate::palette;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bot {
+    pub name: String,
+    pub color: Color,
+    pub avatar: String,
+}
+
+impl Bot {
+    pub fn named(name: impl Into<String>) -> Self {
+        let name = name.into();
+        Self {
+            color: palette::avatar(&name),
+            avatar: initials(&name),
+            name,
+        }
+    }
+
+    pub fn generated<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut seed = 0xcbf2_9ce4_8422_2325u64;
+        for name in names {
+            for byte in name.bytes() {
+                seed ^= u64::from(byte);
+                seed = seed.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            seed ^= 0xff;
+            seed = seed.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let words = Petnames::default();
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut pet = String::new();
+        words.generate_into(&mut pet, &mut rng, 2, "-");
+        Self::named(format!("{pet} Bot"))
+    }
+}
+
+impl Default for Bot {
+    fn default() -> Self {
+        Self::named("Test Bot")
+    }
+}
+
+fn initials(name: &str) -> String {
+    name.split_whitespace()
+        .filter_map(|word| word.chars().next())
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
+const SUBCOMMAND_GROUPS: [&str; 7] = ["season", "loa", "goal", "group", "types", "user", "config"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Invocation {
@@ -13,6 +68,22 @@ pub struct Invocation {
 }
 
 impl Invocation {
+    pub fn command(&self) -> String {
+        let tokens: Vec<&str> = self
+            .line
+            .trim()
+            .trim_start_matches('/')
+            .split_whitespace()
+            .collect();
+        let take = match tokens.as_slice() {
+            ["gym", group, _, ..] if SUBCOMMAND_GROUPS.contains(group) => 3,
+            ["gym", _, ..] => 2,
+            [] => 0,
+            _ => 1,
+        };
+        tokens[..take.min(tokens.len())].join(" ")
+    }
+
     pub fn defers(&self) -> bool {
         let mut parts = self.line.split_whitespace();
         matches!(
@@ -165,18 +236,14 @@ impl Entry {
         }
     }
 
-    pub fn author(&self) -> Option<&str> {
+    pub fn author(&self) -> Option<Author> {
         match &self.body {
             Body::Reply {
-                reply:
-                    Reply::Post {
-                        author: Author::User(name),
-                        ..
-                    },
+                reply: Reply::Post { author, .. },
                 ..
-            } => Some(name),
+            } => Some(author.clone()),
             Body::Command(_) => None,
-            _ => Some(BOT_NAME),
+            _ => Some(Author::Bot),
         }
     }
 
@@ -224,6 +291,7 @@ pub struct Feed {
     pub reactions: BTreeMap<usize, Vec<Reactions>>,
     pub clock: DateTime<Utc>,
     pub pending: Option<Pending>,
+    pub bot: Bot,
 }
 
 impl Feed {
@@ -233,6 +301,7 @@ impl Feed {
             reactions: BTreeMap::new(),
             clock,
             pending: None,
+            bot: Bot::default(),
         }
     }
 
@@ -266,8 +335,9 @@ impl Feed {
             ..
         } = &body
         {
+            let bot = self.bot.name.clone();
             for emoji in &post.react_with {
-                self.react(*id, emoji, BOT_NAME, true);
+                self.react(*id, emoji, &bot, true);
             }
         }
         self.entries.push(Entry { at, body });
@@ -344,6 +414,35 @@ mod tests {
             [Step::Command(_), Step::Reply { invoked: None, .. }]
         ));
         assert!(got[1].visible_to("Jess") && !got[1].visible_to("Adam"));
+        for (line, command) in [
+            (
+                "/gym season end include_current_week:false",
+                "gym season end",
+            ),
+            ("/gym season list", "gym season list"),
+            ("/gym loa request 1", "gym loa request"),
+            ("/gym log push image:bench.png", "gym log"),
+            ("/gym log_past pull 2", "gym log_past"),
+            ("/gym dispute #3", "gym dispute"),
+            ("/dance now", "dance"),
+        ] {
+            let invocation = Invocation {
+                user: "Adam".into(),
+                line: line.into(),
+            };
+            assert_eq!(invocation.command(), command, "{line}");
+        }
+        let named = Bot::named("Test Bot");
+        assert_eq!(
+            (named.name.as_str(), named.avatar.as_str(), named.color),
+            ("Test Bot", "TB", palette::avatar("Test Bot"))
+        );
+        let mut custom = feed_with(&[]);
+        custom.bot = Bot::named("Tester Bot");
+        let mut hype = post("vote", Vec::new());
+        hype.react_with = vec!["🔥".into()];
+        apply(&mut custom, &[post_event(1, Author::Bot, hype)]);
+        assert_eq!(custom.reactions_on(1)[0].users, ["Tester Bot"]);
         let eph_entry = ephemeral_entry(5, "Jess", "x");
         assert!(eph_entry.visible_to("Jess") && !eph_entry.visible_to("Adam"));
         assert_eq!(
@@ -368,18 +467,18 @@ mod tests {
         for (events, want) in [
             (
                 vec![r("Jess", "✅", true), r("Jess", "✅", true)],
-                "✅:Strive Together,Jess|❌:Strive Together",
+                "✅:Test Bot,Jess|❌:Test Bot",
             ),
             (
                 vec![r("Marco", "🔥", true)],
-                "✅:Strive Together,Jess|❌:Strive Together|🔥:Marco",
+                "✅:Test Bot,Jess|❌:Test Bot|🔥:Marco",
             ),
             (
                 vec![r("Marco", "🔥", false)],
-                "✅:Strive Together,Jess|❌:Strive Together",
+                "✅:Test Bot,Jess|❌:Test Bot",
             ),
-            (vec![r(BOT_NAME, "✅", false)], "✅:Jess|❌:Strive Together"),
-            (vec![r(BOT_NAME, "❌", false)], "✅:Jess"),
+            (vec![r("Test Bot", "✅", false)], "✅:Jess|❌:Test Bot"),
+            (vec![r("Test Bot", "❌", false)], "✅:Jess"),
         ] {
             apply(&mut f, &events);
             assert_eq!(state(&f), want);

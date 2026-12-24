@@ -19,13 +19,15 @@ use std::time::{Duration, Instant};
 use gym_tracker_bot::sim::scenarios;
 use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event as TermEvent};
 use ratatui::crossterm::execute;
+use ratatui::style::Color;
 use ratatui_image::picker::ProtocolType;
 
 use crate::app::App;
 use crate::detect::{Decoder, Detection};
+use crate::feed::Bot;
 use crate::images::Images;
 
-const USAGE: &str = "usage: sim [--list] <scenario> [--speed N] [--all] [--protocol kitty|sixel|iterm2|halfblocks]\nnote: Unix-only (uses /dev/tty and rustix; does not build on Windows)";
+const USAGE: &str = "usage: sim [--list] <scenario> [--speed N] [--all] [--protocol kitty|sixel|iterm2|halfblocks]\n           [--bot-name NAME] [--bot-color #rrggbb] [--bot-avatar TEXT]\nnote: Unix-only (uses /dev/tty and rustix; does not build on Windows)";
 
 #[derive(Debug, PartialEq)]
 struct Args {
@@ -34,6 +36,38 @@ struct Args {
     speed: f64,
     all: bool,
     protocol: Option<ProtocolType>,
+    bot: BotOverrides,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct BotOverrides {
+    name: Option<String>,
+    color: Option<Color>,
+    avatar: Option<String>,
+}
+
+impl BotOverrides {
+    fn resolve(self, mut bot: Bot) -> Bot {
+        if let Some(name) = self.name {
+            bot = Bot::named(name);
+        }
+        if let Some(color) = self.color {
+            bot.color = color;
+        }
+        if let Some(avatar) = self.avatar {
+            bot.avatar = avatar;
+        }
+        bot
+    }
+}
+
+fn color(value: &str) -> Result<Color, String> {
+    let hex = value.strip_prefix('#').unwrap_or(value);
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("--bot-color: expected #rrggbb: {value}"));
+    }
+    let channel = |range: std::ops::Range<usize>| u8::from_str_radix(&hex[range], 16).unwrap();
+    Ok(Color::Rgb(channel(0..2), channel(2..4), channel(4..6)))
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -43,6 +77,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         speed: 1.0,
         all: false,
         protocol: None,
+        bot: BotOverrides::default(),
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -65,6 +100,16 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     "halfblocks" => ProtocolType::Halfblocks,
                     _ => return Err(format!("--protocol: unknown protocol {value}")),
                 });
+            }
+            "--bot-name" => {
+                parsed.bot.name = Some(args.next().ok_or("--bot-name needs a value")?);
+            }
+            "--bot-color" => {
+                let value = args.next().ok_or("--bot-color needs a value")?;
+                parsed.bot.color = Some(color(&value)?);
+            }
+            "--bot-avatar" => {
+                parsed.bot.avatar = Some(args.next().ok_or("--bot-avatar needs a value")?);
             }
             flag if flag.starts_with('-') => return Err(format!("unknown flag {flag}")),
             name if parsed.scenario.is_none() => parsed.scenario = Some(name.to_string()),
@@ -113,11 +158,16 @@ fn main() -> ExitCode {
         previous_hook(info);
     }));
     let _ = execute!(stdout(), EnableMouseCapture);
+    let sim = (scenario.build)();
+    let bot = args
+        .bot
+        .resolve(Bot::generated(sim.cast().iter().map(|p| p.name())));
     let mut app = App::new(
-        Box::new((scenario.build)()),
+        Box::new(sim),
         Images::new(picker),
         args.speed,
         args.all,
+        bot,
     );
     let result = run(&mut terminal, &mut app);
     let _ = execute!(stdout(), DisableMouseCapture);
@@ -223,6 +273,67 @@ mod tests {
             (false, Some("season-end"), 2.0)
         );
         assert_eq!((args.all, args.protocol), (true, Some(ProtocolType::Sixel)));
+        assert_eq!(args.bot, BotOverrides::default());
+        let custom = parse_args(
+            [
+                "season-end",
+                "--bot-name",
+                "Tester Bot",
+                "--bot-color",
+                "#123456",
+                "--bot-avatar",
+                "TB",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(
+            custom.bot,
+            BotOverrides {
+                name: Some("Tester Bot".into()),
+                color: Some(Color::Rgb(0x12, 0x34, 0x56)),
+                avatar: Some("TB".into()),
+            }
+        );
+        assert_eq!(
+            parse("x --bot-color AABBCC").unwrap().bot.color,
+            Some(Color::Rgb(0xaa, 0xbb, 0xcc))
+        );
+        let base = Bot::named("Base Bot");
+        assert_eq!(BotOverrides::default().resolve(base.clone()), base);
+        let resolved = BotOverrides {
+            name: Some("Tester Bot".into()),
+            color: Some(Color::Rgb(1, 2, 3)),
+            avatar: Some("TB".into()),
+        }
+        .resolve(base.clone());
+        assert_eq!(
+            resolved,
+            Bot {
+                name: "Tester Bot".into(),
+                color: Color::Rgb(1, 2, 3),
+                avatar: "TB".into(),
+            }
+        );
+        let color_only = BotOverrides {
+            color: Some(Color::Rgb(4, 5, 6)),
+            ..Default::default()
+        }
+        .resolve(base.clone());
+        assert_eq!(
+            (color_only.name, color_only.avatar),
+            (base.name.clone(), base.avatar.clone())
+        );
+        let named = BotOverrides {
+            name: Some("Tester Bot".into()),
+            ..Default::default()
+        }
+        .resolve(base);
+        assert_eq!(
+            (named.name.as_str(), named.avatar.as_str()),
+            ("Tester Bot", "TB")
+        );
         assert_eq!(
             parse("--protocol kitty --list").unwrap().protocol,
             Some(ProtocolType::Kitty)
@@ -234,6 +345,11 @@ mod tests {
             "x --speed -1",
             "x --protocol vt100",
             "--speed",
+            "x --bot-color red",
+            "x --bot-color #12345",
+            "x --bot-color",
+            "x --bot-name",
+            "x --bot-avatar",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
@@ -279,5 +395,26 @@ mod tests {
             }
             let _ = media::decode(&original[..original.len() / 2]);
         }
+    }
+
+    #[test]
+    fn generated_bot_identity_follows_the_seeded_cast() {
+        use gym_tracker_bot::sim::Sim;
+
+        let identity = |seed| {
+            let sim = Sim::new(seed, 4, &[0]);
+            Bot::generated(sim.cast().iter().map(|p| p.name()))
+        };
+        let demo = identity(0x5EED_2026);
+        assert_eq!(demo, identity(0x5EED_2026));
+        assert!(
+            demo.name.ends_with(" Bot") && demo.name.contains('-'),
+            "{}",
+            demo.name
+        );
+        assert_eq!(demo.color, crate::palette::avatar(&demo.name));
+        assert_eq!(demo.avatar.len(), 2);
+        assert!(demo.avatar.chars().all(|c| c.is_ascii_uppercase()));
+        assert_ne!(demo, identity(7));
     }
 }

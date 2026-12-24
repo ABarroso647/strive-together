@@ -1,12 +1,24 @@
 use std::io::Cursor;
 use std::time::Duration;
 
+use gym_tracker_bot::core::FileKind;
 use image::codecs::gif::GifDecoder;
 use image::imageops::FilterType;
 use image::{AnimationDecoder, DynamicImage, ImageFormat};
 
-/// Discord shows inline attachments at most this many pixels wide.
+/// Discord shows inline attachments at most this many pixels wide and tall.
 pub const MAX_WIDTH: u32 = 550;
+pub const MAX_HEIGHT: u32 = 350;
+/// Discord's link-preview embeds fit inside this box.
+pub const PREVIEW_WIDTH: u32 = 400;
+pub const PREVIEW_HEIGHT: u32 = 300;
+
+pub fn bounds(kind: FileKind) -> (u32, u32) {
+    match kind {
+        FileKind::Attachment => (MAX_WIDTH, MAX_HEIGHT),
+        FileKind::LinkPreview => (PREVIEW_WIDTH, PREVIEW_HEIGHT),
+    }
+}
 const MAX_FRAMES: usize = 240;
 
 pub struct Media {

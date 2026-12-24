@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use gym_tracker_bot::sim::Author;
 
-use crate::feed::{BOT_NAME, Feed, Pending, Reply, Step};
+use crate::feed::{Feed, Pending, Reply, Step};
 
 /// Plays steps into the feed with Discord-like pacing: "thinking…" before deferred replies,
 /// "typing…" before follow-up posts.
@@ -59,7 +59,7 @@ impl Player {
             let Some(step) = self.queue.pop_front() else {
                 return changed;
             };
-            let (lead, pending) = lead(&step, viewer);
+            let (lead, pending) = lead(&step, viewer, &feed.bot.name);
             if lead == 0 {
                 feed.apply(&step);
                 changed = true;
@@ -80,7 +80,7 @@ impl Player {
     }
 }
 
-fn lead(step: &Step, viewer: &str) -> (u64, Option<Pending>) {
+fn lead(step: &Step, viewer: &str, bot_name: &str) -> (u64, Option<Pending>) {
     if !step.visible_to(viewer) {
         return (0, None);
     }
@@ -107,7 +107,7 @@ fn lead(step: &Step, viewer: &str) -> (u64, Option<Pending>) {
             (None, Reply::Post { author, post, .. }) => match author {
                 Author::Bot => (
                     if post.files.is_empty() { 1200 } else { 2000 },
-                    Some(Pending::Typing(BOT_NAME.to_string())),
+                    Some(Pending::Typing(bot_name.to_string())),
                 ),
                 Author::User(name) => (1200, Some(Pending::Typing(name.clone()))),
             },
@@ -196,7 +196,7 @@ mod tests {
         ];
         let mut hf = feed();
         player(&hidden, 1.0).tick(t0, &mut hf, "Adam");
-        assert_eq!(tag(&hf.pending), "typing:Strive Together");
+        assert_eq!(tag(&hf.pending), "typing:Test Bot");
         let denied = [
             command("Jess", "/gym season end"),
             ephemeral("Jess", "denied"),
@@ -204,5 +204,10 @@ mod tests {
         let mut d = feed();
         player(&denied, 1.0).tick(t0, &mut d, "Jess");
         assert_eq!(tag(&d.pending), "thinking:Jess");
+        let mut custom = feed();
+        custom.bot.name = "Tester Bot".into();
+        let mut cp = player(&[bot_post(1, "a", Vec::new())], 1.0);
+        cp.tick(t0, &mut custom, "Adam");
+        assert_eq!(tag(&custom.pending), "typing:Tester Bot");
     }
 }
