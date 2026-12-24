@@ -13,6 +13,8 @@ use crate::media::{self, Media};
 struct Encoded {
     size: Size,
     frames: Vec<Option<SlicedProtocol>>,
+    #[cfg(test)]
+    encodes: usize,
 }
 
 #[derive(Default)]
@@ -101,6 +103,10 @@ impl Images {
         if frame.is_none() {
             *frame =
                 SlicedProtocol::new(&self.picker, media.frames[index].clone(), Some(size)).ok();
+            #[cfg(test)]
+            {
+                encoded.encodes += 1;
+            }
         }
         frame.as_ref().map(|protocol| (protocol, next))
     }
