@@ -1,74 +1,50 @@
-use super::{Driver, Event, Scenario, Sim};
+use super::{Driver, Persona, Scenario, Sim};
 
-fn demo() -> (Sim, Vec<String>) {
+fn demo() -> (Sim, Vec<Persona>) {
     let sim = Sim::demo();
-    let names = sim.users();
-    (sim, names)
-}
-
-fn run(sim: &mut Sim, user: &str, line: &str) -> Vec<Event> {
-    sim.run_line(user, line)
-}
-
-fn log(sim: &mut Sim, user: &str, line: &str) -> usize {
-    run(sim, user, &format!("/gym log {line}"))
-        .iter()
-        .find_map(|event| match event {
-            Event::Post { id, .. } => Some(*id),
-            _ => None,
-        })
-        .unwrap_or(0)
-}
-
-fn react(sim: &mut Sim, user: &str, post_id: usize, emoji: &str) {
-    if post_id > 0 {
-        run(sim, user, &format!("/react {emoji} {post_id}"));
-    }
+    let cast = sim.cast().to_vec();
+    (sim, cast)
 }
 
 fn week_in_the_life() -> Box<dyn Driver> {
-    let (mut sim, n) = demo();
-    let bench = log(&mut sim, &n[1], "push image:bench.png");
-    react(&mut sim, &n[2], bench, "🔥");
-    react(&mut sim, &n[0], bench, "🔥");
-    run(&mut sim, &n[0], "/time +1d");
-    let legs = log(
-        &mut sim,
-        &n[0],
-        &format!("legs user2:{} image:squats.png", n[3]),
-    );
-    react(&mut sim, &n[1], legs, "🔥");
-    run(&mut sim, &n[4], "/gym log_past pull 1");
-    log(&mut sim, &n[4], "yoga");
-    log(&mut sim, &n[4], "run");
-    run(&mut sim, &n[0], "/time +2d");
-    let hiit = log(&mut sim, &n[2], "hiit image:intervals.png");
-    log(&mut sim, &n[5], "bike");
-    react(&mut sim, &n[6], hiit, "🔥");
-    run(&mut sim, &n[6], &format!("/unreact 🔥 {hiit}"));
-    react(&mut sim, &n[3], hiit, "🔥");
-    run(&mut sim, &n[0], "/time +4d");
+    let (mut sim, p) = demo();
+    let bench = sim.log(&p[1], "push", Some("bench.png"));
+    sim.react(&p[2], bench, "🔥");
+    sim.react(&p[0], bench, "🔥");
+    sim.time(&p[0], "+1d");
+    let legs = sim.log_with(&p[0], "legs", &[&p[3]], Some("squats.png"));
+    sim.react(&p[1], legs, "🔥");
+    sim.log_past(&p[4], "pull", 1);
+    sim.log(&p[4], "yoga", None);
+    sim.log(&p[4], "run", None);
+    sim.time(&p[0], "+2d");
+    let hiit = sim.log(&p[2], "hiit", Some("intervals.png"));
+    sim.log(&p[5], "bike", None);
+    sim.react(&p[6], hiit, "🔥");
+    sim.unreact(&p[6], hiit, "🔥");
+    sim.react(&p[3], hiit, "🔥");
+    sim.time(&p[0], "+4d");
     Box::new(sim)
 }
 
 fn season_end() -> Box<dyn Driver> {
-    let (mut sim, n) = demo();
-    let rows = log(&mut sim, &n[1], "pull image:rows.png");
-    react(&mut sim, &n[5], rows, "🔥");
-    run(&mut sim, &n[1], "/gym season end");
-    run(&mut sim, &n[0], "/gym season end");
-    run(&mut sim, &n[0], "/gym season list");
-    log(&mut sim, &n[2], "run");
+    let (mut sim, p) = demo();
+    let rows = sim.log(&p[1], "pull", Some("rows.png"));
+    sim.react(&p[5], rows, "🔥");
+    sim.season_end(&p[1]);
+    sim.season_end(&p[0]);
+    sim.season_list(&p[0]);
+    sim.log(&p[2], "run", None);
     Box::new(sim)
 }
 
 fn season_new() -> Box<dyn Driver> {
-    let (mut sim, n) = demo();
-    run(&mut sim, &n[0], "/gym season new");
-    run(&mut sim, &n[0], "/gym season list");
-    let push = log(&mut sim, &n[1], "push image:incline.png");
-    react(&mut sim, &n[3], push, "🔥");
-    run(&mut sim, &n[0], "/time +7d");
+    let (mut sim, p) = demo();
+    sim.season_new(&p[0]);
+    sim.season_list(&p[0]);
+    let push = sim.log(&p[1], "push", Some("incline.png"));
+    sim.react(&p[3], push, "🔥");
+    sim.time(&p[0], "+7d");
     Box::new(sim)
 }
 
