@@ -204,15 +204,11 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gym_tracker_bot::util::rng::Mulberry32;
     #[test]
     fn fuzzes_bytes_markdown_layout_and_decoder() {
-        let mut seed = 0x1234_5678u32;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            seed
-        };
+        let mut rng = Mulberry32::new(0x1234_5678);
+        let mut next = || (rng.next_f64() * 4_294_967_295.0) as u32;
         for round in 0..48 {
             let bytes: Vec<u8> = (0..(round * 7 % 90 + 1)).map(|_| next() as u8).collect();
             let mut decoder = Decoder::new();
