@@ -333,6 +333,12 @@ mod tests {
         let mut lone = Decoder::default();
         assert!(lone.feed(b"\x1b").is_empty() && lone.pending_esc());
         assert_eq!(lone.flush(), Some(key(KeyCode::Esc)));
+        let up = Decoder::default().feed(b"\x1b[<64;1;1M");
+        assert!(matches!(up.as_slice(), [Event::Mouse(m)] if m.kind == MouseEventKind::ScrollUp));
+        let down = Decoder::default().feed(b"\x1b[<65;1;1M");
+        assert!(
+            matches!(down.as_slice(), [Event::Mouse(m)] if m.kind == MouseEventKind::ScrollDown)
+        );
         assert_eq!(decode_parts(&[b"\x1b[", b"A"]), vec![key(KeyCode::Up)]);
         assert_eq!(
             decode_parts(&[b"\xc3", b"\xa9"]),
@@ -371,5 +377,21 @@ mod tests {
                 .capabilities()
                 .contains(&Capability::KittyCompression)
         );
+        assert!(from_replies(b"").is_none());
+        let (master, slave) = open_pty().unwrap();
+        let slave = File::from(slave);
+        let writer = thread::spawn(move || {
+            let (m, mut b) = (File::from(master), [0u8; 512]);
+            let _ = (&m).read(&mut b);
+            let _ = (&m).write_all(b"\x03");
+            m
+        });
+        let outcome = query(
+            &slave,
+            Duration::from_millis(4000),
+            Duration::from_millis(250),
+        );
+        let _m = writer.join().unwrap();
+        assert!(matches!(outcome, Outcome::Cancelled));
     }
 }

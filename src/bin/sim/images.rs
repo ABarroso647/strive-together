@@ -125,6 +125,16 @@ mod tests {
             images.frame((1, 0), size, t0).unwrap().1,
             Some(t0 + Duration::from_millis(83))
         );
+        images
+            .frame((1, 0), size, t0 + Duration::from_millis(5))
+            .unwrap();
+        assert_eq!(images.slots[&(1, 0)].encoded.as_ref().unwrap().encodes, 1);
+        images
+            .frame((1, 0), size, t0 + Duration::from_millis(25))
+            .unwrap();
+        let encoded = images.slots[&(1, 0)].encoded.as_ref().unwrap();
+        assert_eq!((encoded.encodes, encoded.frames.len()), (2, 2));
+        assert!(encoded.frames.iter().all(Option::is_some));
         let mut picker = Picker::halfblocks();
         picker.set_protocol_type(ProtocolType::Kitty);
         let mut kitty = Images::new(picker);

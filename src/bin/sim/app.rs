@@ -444,7 +444,16 @@ mod tests {
             &screen(&mut app, t),
             &["as Jess", "Only you can see this • Dismiss message"],
         );
-        assert_eq!(screen_at(&mut new_app(true), 6, 20, t).lines().count(), 20);
+        for (w, h) in [(60, 4), (60, 5), (6, 20)] {
+            assert_eq!(
+                screen_at(&mut new_app(true), w, h, t).lines().count(),
+                h as usize
+            );
+        }
+        let mut tail = new_app(true);
+        tail.input = format!("aaaaa{}", "🔥".repeat(9));
+        let tail_text = screen_at(&mut tail, 30, 20, t);
+        assert!(tail_text.contains(&"🔥".repeat(9)) && !tail_text.contains("aaaaa"));
         type_line(&mut app, "/as marco");
         type_line(&mut app, "/gym season end");
         app.update(t);
@@ -456,7 +465,14 @@ mod tests {
         app.update(later);
         assert!(screen(&mut app, later).contains("Pong for @Marco"));
         type_line(&mut app, "/ask");
-        assert_eq!(app.viewer, "Marco");
+        assert_eq!(
+            (app.viewer.as_str(), app.status.as_deref()),
+            ("Marco", None)
+        );
+        for ch in ['/', 'q'] {
+            app.handle(term_key(KeyCode::Char(ch)));
+        }
+        assert_eq!((app.quit, app.input.as_str()), (false, "/q"));
         app.handle(term_key(KeyCode::Esc));
         app.handle(term_key(KeyCode::Char('q')));
         assert!(app.quit);

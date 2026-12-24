@@ -169,12 +169,26 @@ mod tests {
         let (mut speed, mut fast) = (feed(), player(&[bot_post(1, "a", files(1))], 4.0));
         fast.tick(t0, &mut speed, "Adam");
         assert_eq!(fast.next_wake(), Some(t0 + Duration::from_millis(500)));
+        fast.finish(&mut speed);
+        assert_eq!(snap(&speed), (1, "none".into()));
         let mut rf = feed();
         let mut rp = player(&[reaction("Marco", "🔥", 1, true)], 1.0);
         rp.tick(t0, &mut rf, "Adam");
         assert!(rf.reactions_on(1).is_empty());
         rp.tick(t0 + Duration::from_millis(500), &mut rf, "Adam");
         assert_eq!(rf.reactions_on(1).len(), 1);
+        let mut nf = feed();
+        let mut np = player(
+            &[
+                command("Adam", "/gym log push"),
+                bot_post(1, "logged", Vec::new()),
+            ],
+            1.0,
+        );
+        np.tick(t0, &mut nf, "Adam");
+        assert_eq!(snap(&nf), (0, "none".into()));
+        np.tick(t0 + Duration::from_millis(400), &mut nf, "Adam");
+        assert_eq!(snap(&nf), (1, "none".into()));
         let hidden = [
             command("Jess", "/gym goal view"),
             ephemeral("Jess", "goal"),

@@ -387,6 +387,7 @@ mod tests {
     use crate::fixture::{
         bot_post, command, feed, feed_with, files, invocation, layout_texts, now,
     };
+    use chrono::TimeZone;
 
     #[test]
     fn layout_fit_timestamps_and_invocations() {
@@ -425,7 +426,10 @@ mod tests {
                 .contains("is thinking…")
         );
         assert_eq!(fit(550, 300, 30, (10, 20)), (30, 9));
+        assert_eq!(fit(1100, 600, 200, (10, 20)), (55, 15));
         assert_eq!(timestamp(now(), now()), "Today at 12:05 PM");
+        let yesterday = Utc.with_ymd_and_hms(2026, 12, 19, 9, 30, 0).unwrap();
+        assert_eq!(timestamp(yesterday, now()), "Yesterday at 9:30 AM");
         let line = |text: &str| Line::from(invocation_spans(&invocation(text))).to_string();
         assert_eq!(
             line("/gym log push note:big day out"),

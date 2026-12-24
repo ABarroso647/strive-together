@@ -94,6 +94,10 @@ mod tests {
     #[test]
     fn gif_still_and_frame_limit_cases() {
         let ms = Duration::from_millis;
+        assert_eq!(
+            decode(&gif(2, 2, &[(0, 0), (90, 50)])).unwrap().delays,
+            [100, 50].map(ms)
+        );
         let media = decode(&gif(2, 2, &[(0, 100), (90, 300), (180, 100)])).unwrap();
         assert_eq!(
             [0, 99, 100, 450, 500].map(|t| media.frame_at(ms(t))),
@@ -109,5 +113,6 @@ mod tests {
         );
         let still = decode(&png(40, 20)).unwrap();
         assert_eq!((still.width(), still.frame_at(ms(3000))), (40, 0));
+        assert_eq!(still.until_next_frame(ms(3000)), None);
     }
 }
