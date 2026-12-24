@@ -516,7 +516,13 @@ impl Sim {
                         )?;
                         let recap = {
                             let conn = self.seeded.db.conn();
-                            let closed = season::close(&conn, user_id, &closing, now)?;
+                            let closed = season::close(
+                                &conn,
+                                user_id,
+                                &closing,
+                                self.seeded.channel_id,
+                                now,
+                            )?;
                             season::recap(&conn, closed, &self.seeded.people)?
                         };
                         let photo = recap
@@ -534,8 +540,12 @@ impl Sim {
                             .transpose()?
                             .unwrap_or_default();
                         self.post(Post::text(reply));
-                        rollover.into_iter().for_each(|post| self.post(post));
-                        wrapped.into_iter().for_each(|post| self.post(post));
+                        rollover.into_iter().for_each(|post| {
+                            self.post(post);
+                        });
+                        wrapped.into_iter().for_each(|post| {
+                            self.post(post);
+                        });
                     }
                 }
                 "list" => {

@@ -51,7 +51,6 @@ resvg = "0.44"
 usvg = "0.44"
 tiny-skia = "0.11"
 image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg", "webp"] }
-gif = "0.13"
 base64 = "0.22"
 
 # Logging
@@ -87,6 +86,9 @@ required-features = ["sim"]
 name = "sim"
 path = "src/bin/sim/main.rs"
 required-features = ["sim-tui"]
+
+[dev-dependencies]
+gif = "0.13"
 
 [profile.dev.package."*"]
 opt-level = 2

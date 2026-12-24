@@ -305,13 +305,24 @@ pub fn participants(conn: &Connection, guild_id: u64, season_id: i64) -> Result<
 
 /// The season's completed weeks, oldest first.
 pub fn season_weeks(conn: &Connection, guild_id: u64, season_id: i64) -> Result<Vec<Week>, Error> {
-    queries::get_all_completed_periods_in_season(conn, guild_id, season_id)?
-        .into_iter()
-        .map(|p| {
+    let mut stmt = conn.prepare(
+        "SELECT id, start_time, end_time FROM gym_periods WHERE guild_id = ? AND season_id = ? AND is_current = 0 ORDER BY start_time, id",
+    )?;
+    let rows = stmt
+        .query_map(params![guild_id, season_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(period_id, start, end)| {
             Ok(Week {
-                period_id: p.id,
-                start: parse_datetime(&p.start_time)?,
-                end: parse_datetime(&p.end_time)?,
+                period_id,
+                start: parse_datetime(&start)?,
+                end: parse_datetime(&end)?,
             })
         })
         .collect()

@@ -6,7 +6,7 @@ use crate::core::wrapped::wrapped_posts;
 use crate::tasks::gym::weekly_check::post_rollover;
 use crate::util::discord::{download, fetch_people_with_avatars, send_post};
 use chrono::Utc;
-use poise::serenity_prelude::Http;
+use poise::serenity_prelude::{ChannelId, Http};
 use std::time::Duration;
 
 const REFRESH_URLS: &str = "https://discord.com/api/v10/attachments/refresh-urls";
@@ -47,6 +47,8 @@ async fn close_season(
     let http = &ctx.serenity_context().http;
     let current_week = CurrentWeek::from(include_current_week);
     let closing = core_season::prepare(&data.db.conn(), guild_id, after, current_week)?;
+    let command_channel = ctx.channel_id().get();
+    let gym_channel = ChannelId::new(closing.config.channel_id);
 
     ctx.defer().await?;
     let now = Utc::now();
@@ -59,7 +61,8 @@ async fn close_season(
 
     let (closed, members) = {
         let conn = data.db.conn();
-        let closed = core_season::close(&conn, ctx.author().id.get(), &closing, now)?;
+        let closed =
+            core_season::close(&conn, ctx.author().id.get(), &closing, command_channel, now)?;
         let members = match closed.season_id {
             Some(season_id) => participants(&conn, guild_id, season_id)?,
             None => Vec::new(),
@@ -87,7 +90,7 @@ async fn close_season(
     if let Some(wrapped) = wrapped {
         let render = move || wrapped_posts(&wrapped, &people, photo.as_deref());
         for post in tokio::task::spawn_blocking(render).await?? {
-            send_post(http, ctx.channel_id(), post).await?;
+            send_post(http, gym_channel, post).await?;
         }
     }
     Ok(())
