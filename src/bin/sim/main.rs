@@ -114,7 +114,7 @@ fn main() -> ExitCode {
     }));
     let _ = execute!(stdout(), EnableMouseCapture);
     let mut app = App::new(
-        (scenario.build)(),
+        Box::new((scenario.build)()),
         Images::new(picker),
         args.speed,
         args.all,
