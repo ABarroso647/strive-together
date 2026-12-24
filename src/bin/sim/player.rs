@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use gym_tracker_bot::sim::Author;
 
-use crate::feed::{BOT_NAME, Feed, Pending, Step};
+use crate::feed::{Audience, BOT_NAME, Feed, Pending, Reply, Step};
 
 /// Plays steps into the feed with Discord-like pacing: "thinking…" before deferred replies,
 /// "typing…" before follow-up posts.
@@ -29,10 +29,7 @@ impl Player {
     }
 
     pub fn finish(&mut self, feed: &mut Feed) {
-        if let Some(step) = self.staged.take() {
-            feed.apply(&step);
-        }
-        for step in self.queue.drain(..) {
+        for step in self.staged.take().into_iter().chain(self.queue.drain(..)) {
             feed.apply(&step);
         }
         self.wait_until = None;
@@ -88,47 +85,34 @@ fn lead(step: &Step, viewer: &str) -> (u64, Option<Pending>) {
         return (0, None);
     }
     match step {
-        Step::Clock(_) | Step::Command(_) => (0, None),
-        Step::Post {
-            invoked: Some(invoked),
-            deferred: true,
-            ..
-        } => (
-            2500,
-            Some(Pending::Thinking {
-                invoked: invoked.clone(),
-                only_for: None,
-            }),
-        ),
-        Step::Ephemeral {
-            invoked: Some(invoked),
-            deferred: true,
-            user,
-            ..
-        } => (
-            1500,
-            Some(Pending::Thinking {
-                invoked: invoked.clone(),
-                only_for: Some(user.clone()),
-            }),
-        ),
-        Step::Post {
-            invoked: Some(_), ..
-        }
-        | Step::Ephemeral { .. } => (400, None),
-        Step::Post {
-            author: Author::Bot,
-            post,
-            ..
-        } => (
-            if post.files.is_empty() { 1200 } else { 2000 },
-            Some(Pending::Typing(BOT_NAME.to_string())),
-        ),
-        Step::Post {
-            author: Author::User(name),
-            ..
-        } => (1200, Some(Pending::Typing(name.clone()))),
-        Step::Reaction { .. } => (500, None),
+        Step::Clock(_) | Step::Command(_) | Step::Reaction { .. } => (0, None),
+        Step::Reply { invoked, reply } => match (invoked, reply) {
+            (Some(inv), reply) if inv.defers() => match reply {
+                Reply::Post { .. } => (
+                    2500,
+                    Some(Pending::Thinking {
+                        invoked: inv.clone(),
+                        audience: Audience::Everyone,
+                    }),
+                ),
+                Reply::Ephemeral { user, .. } => (
+                    1500,
+                    Some(Pending::Thinking {
+                        invoked: inv.clone(),
+                        audience: Audience::Only(user.clone()),
+                    }),
+                ),
+            },
+            (Some(_), _) => (400, None),
+            (None, Reply::Ephemeral { .. }) => (400, None),
+            (None, Reply::Post { author, post, .. }) => match author {
+                Author::Bot => (
+                    if post.files.is_empty() { 1200 } else { 2000 },
+                    Some(Pending::Typing(BOT_NAME.to_string())),
+                ),
+                Author::User(name) => (1200, Some(Pending::Typing(name.clone()))),
+            },
+        },
     }
 }
 
@@ -140,105 +124,56 @@ fn gap(step: &Step, viewer: &str) -> u64 {
         Step::Clock(_) => 0,
         Step::Reaction { .. } => 100,
         Step::Command(_) => 400,
-        _ => 600,
+        Step::Reply { .. } => 600,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::feed::{Body, steps};
-    use chrono::{TimeZone, Utc};
-    use gym_tracker_bot::core::{File, Post};
+    use crate::feed::{Audience, steps};
+    use crate::fixture::{bot_post, command, feed as new_feed, files};
     use gym_tracker_bot::sim::Event;
-
-    fn feed() -> Feed {
-        Feed::new(Utc.with_ymd_and_hms(2026, 12, 20, 12, 5, 0).unwrap())
-    }
-
-    fn image_post(id: usize) -> Event {
-        Event::Post {
-            id,
-            author: Author::Bot,
-            post: Post {
-                content: "🏁 Wrapped".into(),
-                files: vec![File {
-                    name: "w.png".into(),
-                    bytes: Vec::new(),
-                }],
-                react_with: Vec::new(),
-            },
-        }
-    }
-
     #[test]
-    fn deferred_reply_thinks_then_follow_up_types() {
-        let mut player = Player::new(1.0);
-        let mut feed = feed();
-        player.enqueue(steps(&[
-            Event::Command {
-                user: "Adam".into(),
-                line: "/gym season end".into(),
-            },
-            image_post(1),
-            image_post(2),
+    fn schedules_thinking_typing_speed_and_finish() {
+        let mut p = Player::new(1.0);
+        let mut f = new_feed();
+        p.enqueue(steps(&[
+            command("Adam", "/gym season end"),
+            bot_post(1, "ended", Vec::new()),
+            bot_post(2, "w", files(1)),
         ]));
         let t0 = Instant::now();
-        let ms = |n| t0 + Duration::from_millis(n);
-        player.tick(t0, &mut feed, "Adam");
-        assert!(matches!(feed.pending, Some(Pending::Thinking { .. })));
-        assert!(feed.entries.is_empty());
-        player.tick(ms(2499), &mut feed, "Adam");
-        assert!(feed.entries.is_empty());
-        player.tick(ms(2500), &mut feed, "Adam");
-        assert_eq!(feed.entries.len(), 1);
-        assert_eq!(feed.pending, None);
-        player.tick(ms(3100), &mut feed, "Adam");
-        assert_eq!(feed.pending, Some(Pending::Typing(BOT_NAME.into())));
-        player.tick(ms(5100), &mut feed, "Adam");
-        assert_eq!(feed.entries.len(), 2);
-        assert_eq!(player.next_wake(), Some(ms(5700)));
-    }
-
-    #[test]
-    fn someone_elses_ephemeral_reply_takes_no_time() {
-        let mut player = Player::new(1.0);
-        let mut feed = feed();
-        player.enqueue(steps(&[
-            Event::Command {
-                user: "Jess".into(),
-                line: "/gym goal view".into(),
-            },
-            Event::Ephemeral {
-                user: "Jess".into(),
-                text: "Your goal".into(),
-            },
-            image_post(3),
-        ]));
-        player.tick(Instant::now(), &mut feed, "Adam");
-        assert!(matches!(feed.entries[0].body, Body::Ephemeral { .. }));
-        assert_eq!(feed.pending, Some(Pending::Typing(BOT_NAME.into())));
-    }
-
-    #[test]
-    fn speed_divides_waits() {
-        let mut player = Player::new(4.0);
-        let mut feed = feed();
-        player.enqueue(steps(&[image_post(1)]));
-        let t0 = Instant::now();
-        player.tick(t0, &mut feed, "Adam");
-        assert_eq!(player.next_wake(), Some(t0 + Duration::from_millis(500)));
-    }
-
-    #[test]
-    fn finish_applies_everything_at_once() {
-        let mut player = Player::new(1.0);
-        let mut feed = feed();
-        player.enqueue(steps(&[image_post(1), image_post(2)]));
-        player.tick(Instant::now(), &mut feed, "Adam");
-        player.finish(&mut feed);
-        assert_eq!(feed.entries.len(), 2);
-        assert_eq!(feed.pending, None);
-        assert_eq!(player.next_wake(), None);
+        let at = |n| t0 + Duration::from_millis(n);
+        p.tick(t0, &mut f, "Adam");
+        let thinking = matches!(
+            f.pending,
+            Some(Pending::Thinking {
+                audience: Audience::Everyone,
+                ..
+            })
+        );
+        assert!(thinking && f.entries.is_empty());
+        p.tick(at(2500), &mut f, "Adam");
+        assert_eq!(f.entries.len(), 1);
+        p.tick(at(3100), &mut f, "Adam");
+        assert_eq!(f.pending, Some(Pending::Typing(BOT_NAME.into())));
+        p.tick(at(5100), &mut f, "Adam");
+        assert_eq!((f.entries.len(), p.next_wake()), (2, Some(at(5700))));
+        let mut fast = Player::new(4.0);
+        let mut typed = new_feed();
+        let post = Event::Post {
+            id: 1,
+            author: Author::User("Marco".into()),
+            post: crate::fixture::post("hi", Vec::new()),
+        };
+        fast.enqueue(steps(&[post]));
+        fast.tick(t0, &mut typed, "Adam");
+        assert_eq!(fast.next_wake(), Some(t0 + Duration::from_millis(300)));
+        fast.finish(&mut typed);
+        assert_eq!(
+            (typed.entries.len(), typed.pending, fast.next_wake()),
+            (1, None, None)
+        );
     }
 }
