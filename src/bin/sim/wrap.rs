@@ -139,6 +139,10 @@ mod tests {
             ["abcd", "efgh", "ij", "xy"]
         );
         assert_eq!(wrapped(&Line::from("🔥🔥🔥 hype"), 6), ["🔥🔥🔥", "hype"]);
+        assert_eq!(
+            wrapped(&Line::from("🔥🔥🔥 hype"), 5),
+            ["🔥🔥", "🔥", "hype"]
+        );
         assert_eq!(wrapped(&Line::from("  • a b"), 20), ["  • a b"]);
         assert_eq!(wrapped(&Line::default(), 20), [""]);
     }
