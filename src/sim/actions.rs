@@ -14,12 +14,10 @@ impl Sim {
         self.run_line(&user, line)
     }
 
-    /// Logs `activity` for `by`, optionally with an attached image; returns the log post id if posted.
     pub fn log(&mut self, by: &Persona, activity: &str, image: Option<&str>) -> Option<usize> {
         self.log_with(by, activity, &[], image)
     }
 
-    /// Logs `activity` for `by` and up to two tagged friends; returns the log post id if posted.
     pub fn log_with(
         &mut self,
         by: &Persona,
@@ -37,41 +35,31 @@ impl Sim {
         post_id(&self.run_action(by, &line))
     }
 
-    /// Backfills `activity` `weeks_ago` weeks back; returns the reply post id if posted.
     pub fn log_past(&mut self, by: &Persona, activity: &str, weeks_ago: i32) -> Option<usize> {
         let line = format!("/gym log_past {activity} {weeks_ago}");
         post_id(&self.run_action(by, &line))
     }
 
-    /// Adds `emoji` from `by` to `post_id`.
     pub fn react(&mut self, by: &Persona, post_id: usize, emoji: &str) {
-        let line = format!("/react {emoji} {post_id}");
-        self.run_action(by, &line);
+        self.run_action(by, &format!("/react {emoji} {post_id}"));
     }
 
-    /// Removes `emoji` from `by` on `post_id`.
     pub fn unreact(&mut self, by: &Persona, post_id: usize, emoji: &str) {
-        let line = format!("/unreact {emoji} {post_id}");
-        self.run_action(by, &line);
+        self.run_action(by, &format!("/unreact {emoji} {post_id}"));
     }
 
-    /// Moves the clock with `/time <arg>`.
     pub fn time(&mut self, by: &Persona, arg: &str) {
-        let line = format!("/time {arg}");
-        self.run_action(by, &line);
+        self.run_action(by, &format!("/time {arg}"));
     }
 
-    /// Starts a new season as `by` (admin only).
     pub fn season_new(&mut self, by: &Persona) {
         self.run_action(by, "/gym season new");
     }
 
-    /// Ends the current season as `by` (admin only).
     pub fn season_end(&mut self, by: &Persona) {
         self.run_action(by, "/gym season end");
     }
 
-    /// Lists seasons.
     pub fn season_list(&mut self, by: &Persona) {
         self.run_action(by, "/gym season list");
     }

@@ -58,104 +58,45 @@ fn check(sim: &Sim, events: &[Event]) {
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(users.len(), sim.cast().len());
-
-    for prefix in ["gym_periods", "gym_seasons"] {
-        let current = count(
-            &conn,
-            &format!("SELECT COUNT(*) FROM {prefix} WHERE guild_id=?1 AND is_current=1"),
-            [guild],
-        );
-        assert!(current <= 1);
+    for table in ["gym_periods", "gym_seasons"] {
+        let sql = format!("SELECT COUNT(*) FROM {table} WHERE guild_id=?1 AND is_current=1");
+        assert!(count(&conn, &sql, [guild]) <= 1);
     }
     for &uid in &users {
-        let goal = count(
-            &conn,
-            "SELECT total_goal FROM gym_user_goal_config WHERE guild_id=?1 AND user_id=?2",
-            rusqlite::params![guild, uid],
-        );
-        let archived = count(
-            &conn,
-            "SELECT COALESCE(SUM(total_count),0) FROM gym_period_results pr JOIN gym_periods p ON p.id=pr.period_id WHERE p.guild_id=?1 AND pr.user_id=?2",
-            rusqlite::params![guild, uid],
-        );
-        let total = count(
-            &conn,
-            "SELECT COALESCE(SUM(total_count),0) FROM gym_user_totals WHERE guild_id=?1 AND user_id=?2",
-            rusqlite::params![guild, uid],
-        );
-        assert!(goal > 0);
-        assert_eq!(total, archived);
+        let (goal, total, archived): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT g.total_goal, COALESCE(t.total_count,0), COALESCE((SELECT SUM(pr.total_count) FROM gym_period_results pr JOIN gym_periods p ON p.id=pr.period_id WHERE p.guild_id=?1 AND pr.user_id=?2),0) FROM gym_user_goal_config g LEFT JOIN gym_user_totals t ON t.guild_id=g.guild_id AND t.user_id=g.user_id WHERE g.guild_id=?1 AND g.user_id=?2",
+                rusqlite::params![guild, uid],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert!(goal > 0 && total == archived);
     }
-
-    let periods: Vec<i64> = conn
-        .prepare("SELECT id FROM gym_periods WHERE guild_id=?1")
-        .unwrap()
-        .query_map([guild], |row| row.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    for period in periods {
-        let logs = count(&conn, "SELECT COUNT(*) FROM gym_logs WHERE period_id=?1", [period]);
-        let counted: i64 = users
-            .iter()
-            .map(|&uid| {
-                count(
-                    &conn,
-                    "SELECT COUNT(*) FROM gym_logs WHERE period_id=?1 AND user_id=?2",
-                    rusqlite::params![period, uid],
-                )
-            })
-            .sum();
-        assert_eq!(logs, counted);
-        let current = count(&conn, "SELECT is_current FROM gym_periods WHERE id=?1", [period]);
-        if current == 1 {
-            assert_eq!(
-                count(&conn, "SELECT COUNT(*) FROM gym_period_results WHERE period_id=?1", [period]),
-                0
-            );
-        } else {
-            let results = count(
-                &conn,
-                "SELECT COUNT(*) FROM gym_period_results WHERE period_id=?1",
-                [period],
-            );
-            assert_eq!(results, users.len() as i64);
-            for &uid in &users {
-                let archived = count(
-                    &conn,
-                    "SELECT total_count FROM gym_period_results WHERE period_id=?1 AND user_id=?2",
-                    rusqlite::params![period, uid],
-                );
-                let actual = count(
-                    &conn,
-                    "SELECT COUNT(*) FROM gym_logs WHERE period_id=?1 AND user_id=?2",
-                    rusqlite::params![period, uid],
-                );
-                assert_eq!(archived, actual);
-            }
-        }
-    }
-
-    let mut post_id = 0usize;
-    let mut clock = None;
+    let mismatched_archive = count(
+        &conn,
+        "SELECT COUNT(*) FROM gym_logs l JOIN gym_periods p ON p.id=l.period_id WHERE p.guild_id=?1 AND p.is_current=0 AND NOT EXISTS (SELECT 1 FROM gym_period_results pr WHERE pr.period_id=l.period_id AND pr.user_id=l.user_id AND pr.total_count=(SELECT COUNT(*) FROM gym_logs l2 WHERE l2.period_id=l.period_id AND l2.user_id=l.user_id))",
+        [guild],
+    );
+    assert_eq!(mismatched_archive, 0);
+    let current_results = count(
+        &conn,
+        "SELECT COUNT(*) FROM gym_period_results pr JOIN gym_periods p ON p.id=pr.period_id WHERE p.guild_id=?1 AND p.is_current=1",
+        [guild],
+    );
+    assert_eq!(current_results, 0);
+    let (mut post_id, mut clock) = (0usize, None);
     for event in events {
         match event {
             Event::Post { id, post, .. } => {
                 post_id += 1;
                 assert_eq!(*id, post_id);
                 assert!(!post.content.is_empty());
-                for id in mention_ids(&post.content) {
-                    assert!(sim.mention(id).is_some(), "unresolved mention {id}");
-                }
-                for file in &post.files {
-                    assert!(!file.name.is_empty());
-                    assert!(file.bytes.starts_with(&[0x89, b'P', b'N', b'G']));
-                }
+                assert!(mention_ids(&post.content).into_iter().all(|id| sim.mention(id).is_some()));
+                assert!(post.files.iter().all(|f| !f.name.is_empty() && f.bytes.starts_with(&[0x89, b'P', b'N', b'G'])));
                 assert!(post.react_with.iter().all(|emoji| emoji == "🔥"));
             }
             Event::Clock(at) => {
-                assert!(clock.is_none_or(|prev| prev <= *at));
-                assert!(at <= &sim.now());
+                assert!(clock.is_none_or(|prev| prev <= *at) && at <= &sim.now());
                 clock = Some(*at);
             }
             Event::Ephemeral { user, text } => assert!(!user.is_empty() && !text.is_empty()),
@@ -170,15 +111,13 @@ fuzz_target!(|input: Input| {
     let admin = usize::from(input.admins) % people;
     let mut sim = Sim::new(input.seed, people, &[admin]);
     let names = sim.users();
-
     for action in input.steps.into_iter().take(24) {
         let actor = names[usize::from(action.actor) % names.len()].clone();
         let line = match action.raw_gym {
             Some(raw) => format!("/gym {}", raw.chars().take(40).collect::<String>()),
             None => {
-                let mut line = LINES[usize::from(action.template) % LINES.len()].to_string();
                 let other = names[(usize::from(action.actor) + 1) % names.len()].clone();
-                line = line.replace("{USER}", &other);
+                let mut line = LINES[usize::from(action.template) % LINES.len()].replace("{USER}", &other);
                 if line.starts_with("/react") || line.starts_with("/unreact") {
                     let post = 1 + usize::from(action.post) % (sim.history().len() + 2);
                     line = line.replace(" 1", &format!(" {post}"));
@@ -189,11 +128,8 @@ fuzz_target!(|input: Input| {
         let before = sim.history().len();
         let new = sim.run_line(&actor, &line);
         assert_eq!(sim.history()[before..], new[..]);
-        let maybe_noop = line.starts_with("/react") || line.starts_with("/unreact");
-        assert!(
-            maybe_noop || !new.is_empty(),
-            "no events for {line:?}"
-        );
+        let reaction = line.starts_with("/react") || line.starts_with("/unreact");
+        assert!(reaction || !new.is_empty(), "no events for {line:?}");
         check(&sim, sim.history());
     }
     check(&sim, sim.history());

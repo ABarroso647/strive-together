@@ -9,7 +9,6 @@ use crate::db::gym::models::{GuildConfig, Period};
 use crate::db::gym::queries as q;
 use crate::util::time::format_datetime;
 
-/// `/gym season new`: closes the current season and starts the next; the current week carries over.
 pub fn new(
     conn: &Connection,
     guild_id: u64,
@@ -45,66 +44,48 @@ pub fn new(
     })
 }
 
-/// The week `/gym season end` rolls over, if tracking is active.
 pub enum FinalWeek {
-    /// No active period to roll over.
     None,
-    /// The current period becomes the final week.
     Active(Period),
 }
 
-/// The season `/gym season end` is about to close.
 pub struct Ending {
-    /// Name of the season being closed.
     pub name: String,
-    /// Guild settings needed for the final rollover.
     pub config: GuildConfig,
-    /// Week state at the moment the season ends.
     pub week: FinalWeek,
 }
 
-/// `/gym season end`, step 1: checks there is a season to end.
 pub fn prepare_end(conn: &Connection, guild_id: u64) -> Result<Ending, Error> {
     let config = q::get_guild_config(conn, guild_id)?.ok_or("Gym tracker not set up.")?;
 
-    let name = match q::get_current_season(conn, guild_id)? {
-        None => return Err("No active season to end.".into()),
-        Some(s) => s.name,
-    };
-
-    let week = match config.started {
-        true => q::get_current_period(conn, guild_id)?.map_or(FinalWeek::None, FinalWeek::Active),
-        false => FinalWeek::None,
+    let name = q::get_current_season(conn, guild_id)?
+        .ok_or("No active season to end.")?
+        .name;
+    let week = if config.started {
+        q::get_current_period(conn, guild_id)?.map_or(FinalWeek::None, FinalWeek::Active)
+    } else {
+        FinalWeek::None
     };
 
     Ok(Ending { name, config, week })
 }
 
-/// `/gym season end`, step 2: rolls the current week over now, while the season is still open,
-/// into an off-season period running to the next rollover.
 pub fn final_week(
     db: &Database,
     ending: &Ending,
     people: &People,
     now: DateTime<Utc>,
 ) -> Result<Vec<Post>, Error> {
-    match &ending.week {
-        FinalWeek::Active(period) => rollover::rollover_period(
-            db,
-            &ending.config,
-            period,
-            people,
-            now,
-            NextPeriod {
-                start: rollover::PeriodStart::At(now),
-                season: rollover::SeasonAssignment::Unassigned,
-            },
-        ),
-        FinalWeek::None => Ok(Vec::new()),
-    }
+    let FinalWeek::Active(period) = &ending.week else {
+        return Ok(Vec::new());
+    };
+    let next = NextPeriod {
+        start: rollover::PeriodStart::At(now),
+        season: rollover::SeasonAssignment::Unassigned,
+    };
+    rollover::rollover_period(db, &ending.config, period, people, now, next)
 }
 
-/// `/gym season end`, step 3: closes the season and returns the reply.
 pub fn close(
     conn: &Connection,
     user_id: u64,
@@ -115,9 +96,7 @@ pub fn close(
     q::close_current_season(conn, guild_id, &format_datetime(&now))?;
 
     tracing::info!(
-        "guild={} user={} cmd=season_end season={}",
-        guild_id,
-        user_id,
+        "guild={guild_id} user={user_id} cmd=season_end season={}",
         ending.name
     );
     Ok(format!(
@@ -126,12 +105,8 @@ pub fn close(
     ))
 }
 
-/// `/gym season list`.
 pub fn list(conn: &Connection, guild_id: u64) -> Result<String, Error> {
-    if q::get_guild_config(conn, guild_id)?.is_none() {
-        return Err("Gym tracker not set up.".into());
-    }
-
+    q::get_guild_config(conn, guild_id)?.ok_or("Gym tracker not set up.")?;
     let seasons = q::get_all_seasons(conn, guild_id)?;
     if seasons.is_empty() {
         return Ok(
@@ -140,14 +115,19 @@ pub fn list(conn: &Connection, guild_id: u64) -> Result<String, Error> {
         );
     }
 
-    let lines: Vec<String> = seasons
+    Ok(seasons
         .iter()
         .map(|s| {
-            let start = &s.start_time[..10];
-            let end = s.end_time.as_deref().map(|e| &e[..10]).unwrap_or("now");
+            let end = s.end_time.as_deref().map_or("now", |e| &e[..10]);
             let status = if s.is_current { " *(current)*" } else { "" };
-            format!("• **{}** — {} to {}{}", s.name, start, end, status)
+            format!(
+                "• **{}** — {} to {}{}",
+                s.name,
+                &s.start_time[..10],
+                end,
+                status
+            )
         })
-        .collect();
-    Ok(lines.join("\n"))
+        .collect::<Vec<_>>()
+        .join("\n"))
 }

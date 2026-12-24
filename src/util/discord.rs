@@ -5,16 +5,16 @@ use poise::serenity_prelude::{
 
 use crate::core::{People, Person, Post};
 
-/// Looks up guild display names; members that can't be fetched fall back to the `People` default.
 pub async fn fetch_people(http: &Http, guild_id: u64, user_ids: &[u64]) -> People {
     let guild = GuildId::new(guild_id);
     let mut people = People::default();
-    for &user_id in user_ids {
-        if let Ok(member) = guild.member(http, UserId::new(user_id)).await {
+    for &uid in user_ids {
+        if let Ok(member) = guild.member(http, UserId::new(uid)).await {
+            let name = member.display_name().to_string();
             people.insert(
-                user_id,
+                uid,
                 Person {
-                    name: member.display_name().to_string(),
+                    name,
                     avatar_png: None,
                 },
             );
@@ -23,7 +23,6 @@ pub async fn fetch_people(http: &Http, guild_id: u64, user_ids: &[u64]) -> Peopl
     people
 }
 
-/// Sends a core `Post` to a channel and adds its reactions (best-effort).
 pub async fn send_post(
     http: &Http,
     channel: ChannelId,

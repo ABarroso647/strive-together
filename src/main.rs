@@ -13,20 +13,17 @@ async fn handle_reaction(
     if let (serenity::ReactionType::Unicode(emoji), Some(user_id)) =
         (&reaction.emoji, reaction.user_id)
     {
-        let is_bot = user_id == ctx.cache.current_user().id;
-        if !(added && is_bot) {
-            let conn = data.db.conn();
-            if added {
-                reactions::add(
-                    &conn,
-                    reaction.message_id.get(),
-                    user_id.get(),
-                    emoji,
-                    chrono::Utc::now(),
-                )?;
-            } else {
-                reactions::remove(&conn, reaction.message_id.get(), user_id.get(), emoji)?;
-            }
+        let conn = data.db.conn();
+        if added && user_id != ctx.cache.current_user().id {
+            reactions::add(
+                &conn,
+                reaction.message_id.get(),
+                user_id.get(),
+                emoji,
+                chrono::Utc::now(),
+            )?;
+        } else if !added {
+            reactions::remove(&conn, reaction.message_id.get(), user_id.get(), emoji)?;
         }
     }
     handle_vote_reaction(

@@ -12,8 +12,6 @@ sim = [
   "dep:rand",
   "dep:dicebear-core",
   "dep:dicebear-styles",
-  "dep:noise",
-  "dep:imageproc",
   "dep:image",
 ]
 # Cheap demo seed and no avatar rendering for cargo-fuzz runs.
@@ -60,5 +58,3 @@ petname = { version = "3.2", default-features = false, features = ["default-word
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng"], optional = true }
 dicebear-core = { version = "11.2.1", optional = true }
 dicebear-styles = { version = "11.2.1", features = ["notionists"], optional = true }
-noise = { version = "0.9", optional = true }
-imageproc = { version = "0.27", default-features = false, optional = true }

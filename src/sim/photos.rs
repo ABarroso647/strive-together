@@ -2,10 +2,6 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use image::{Rgb, RgbImage};
-use imageproc::drawing::draw_filled_circle_mut;
-use imageproc::noise::gaussian_noise;
-use imageproc::pixelops::interpolate;
-use noise::{Fbm, MultiFractal, NoiseFn, Perlin};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
@@ -21,7 +17,6 @@ const PALETTES: [[[u8; 3]; 4]; 6] = [
     [[22, 14, 14], [112, 28, 20], [230, 96, 24], [255, 220, 120]],
 ];
 
-/// Seed photo specs; PNG bytes render on first `get`.
 #[derive(Default)]
 pub struct Photos {
     specs: HashMap<i64, Option<Persona>>,
@@ -29,12 +24,10 @@ pub struct Photos {
 }
 
 impl Photos {
-    /// Whether the log has a photo.
     pub fn contains_key(&self, log_id: &i64) -> bool {
         self.specs.contains_key(log_id)
     }
 
-    /// The 128x128 PNG for `log_id`, rendered on demand.
     pub fn get(&self, log_id: &i64) -> Option<Vec<u8>> {
         let mut cache = self.cache.lock().unwrap();
         if let Some(bytes) = cache.get(log_id) {
@@ -55,34 +48,22 @@ impl Photos {
     }
 }
 
-fn shade(palette: &[[u8; 3]; 4], t: f32) -> Rgb<u8> {
-    let t = t.clamp(0.0, 1.0) * 3.0;
-    let i = (t.floor() as usize).min(2);
-    interpolate(Rgb(palette[i]), Rgb(palette[i + 1]), t - i as f32)
-}
-
-fn render(rng: &mut StdRng, palette: &[[u8; 3]; 4], seed: u64) -> RgbImage {
-    let field = Fbm::<Perlin>::new(seed as u32)
-        .set_octaves(4)
-        .set_frequency(2.0);
-    let mut img = RgbImage::from_fn(SIZE, SIZE, |x, y| {
-        let n = field.get([x as f64 / 48.0, y as f64 / 48.0]);
-        shade(palette, (y as f64 / SIZE as f64 * 0.65 + n * 0.45) as f32)
-    });
-    for _ in 0..rng.random_range(4..9) {
-        let at = (
-            rng.random_range(0..SIZE as i32),
-            rng.random_range(0..SIZE as i32),
-        );
-        draw_filled_circle_mut(
-            &mut img,
-            at,
-            rng.random_range(8..26),
-            shade(palette, rng.random_range(0.7..1.0)),
-        );
-    }
-    let img = imageproc::filter::gaussian_blur_f32(&img, rng.random_range(1.5..3.0));
-    gaussian_noise(&img, 0.0, 3.0, seed)
+fn render(rng: &mut StdRng, palette: &[[u8; 3]; 4]) -> RgbImage {
+    let (cx, cy, radius) = (
+        rng.random_range(0..SIZE),
+        rng.random_range(0..SIZE),
+        rng.random_range(30..90) as f32,
+    );
+    RgbImage::from_fn(SIZE, SIZE, |x, y| {
+        let t = (x + y) as f32 / (2 * SIZE) as f32;
+        let d2 = (x as f32 - cx as f32).powi(2) + (y as f32 - cy as f32).powi(2);
+        let band = ((x / 8 + y / 8) % 2) as f32 * 0.6;
+        let idx = (t + (1.0 - d2 / (radius * radius)).clamp(0.0, 1.0) + band).clamp(0.0, 2.999);
+        let k = idx as usize;
+        let f = idx - k as f32;
+        let (a, b) = (palette[k], palette[k + 1]);
+        Rgb([0, 1, 2].map(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * f) as u8))
+    })
 }
 
 pub(crate) fn generate(persona: Option<&Persona>, log_id: i64) -> Vec<u8> {
@@ -90,9 +71,8 @@ pub(crate) fn generate(persona: Option<&Persona>, log_id: i64) -> Vec<u8> {
         ^ (log_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let mut rng = StdRng::seed_from_u64(seed);
     let palette = &PALETTES[rng.random_range(0..PALETTES.len())];
-    let img = render(&mut rng, palette, seed);
     let mut out = Vec::new();
-    image::DynamicImage::ImageRgb8(img)
+    image::DynamicImage::ImageRgb8(render(&mut rng, palette))
         .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
         .expect("failed to encode seed photo");
     out
@@ -113,16 +93,11 @@ mod tests {
                 let png = generate(Some(persona), log_id);
                 assert_eq!(png, generate(Some(persona), log_id));
                 assert!(seen.insert(png.clone()), "duplicate photo");
-                let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
-                    .unwrap()
-                    .to_luma8();
-                let mean =
-                    img.pixels().map(|p| p.0[0] as f64).sum::<f64>() / img.pixels().len() as f64;
-                let variance = img
-                    .pixels()
-                    .map(|p| (p.0[0] as f64 - mean).powi(2))
-                    .sum::<f64>()
-                    / img.pixels().len() as f64;
+                let img = image::load_from_memory(&png).unwrap().to_luma8();
+                let values: Vec<f64> = img.pixels().map(|p| f64::from(p.0[0])).collect();
+                let mean = values.iter().sum::<f64>() / values.len() as f64;
+                let variance =
+                    values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / values.len() as f64;
                 assert!(variance.sqrt() > 10.0, "photo is too flat");
             }
         }

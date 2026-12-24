@@ -11,29 +11,21 @@ use crate::util::time::{
     format_datetime, get_period_start_time, parse_datetime, period_end_after, short_date_str,
 };
 
-/// Where the period after a rollover starts.
 #[derive(Debug, Clone, Copy, Default)]
 pub enum PeriodStart {
-    /// Starts 7 days before its end.
     #[default]
     Natural,
-    /// Starts at this time (an extra-long week).
     At(DateTime<Utc>),
 }
 
-/// Which season the period after a rollover belongs to.
 #[derive(Debug, Clone, Copy, Default)]
 pub enum SeasonAssignment {
-    /// Keeps the current season.
     #[default]
     Current,
-    /// Leaves the new period unassigned.
     Unassigned,
-    /// Assigns a specific season.
     Season(i64),
 }
 
-/// Where the period after a rollover starts and which season it belongs to.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NextPeriod {
     pub start: PeriodStart,
@@ -61,48 +53,31 @@ pub fn archive_period(
     period: &Period,
 ) -> Result<Vec<u64>, Error> {
     let user_ids = q::get_users(conn, guild_id)?;
-    let mut users_data = Vec::new();
-    for user_id in user_ids {
+    for &user_id in &user_ids {
         let total = q::get_user_period_count(conn, period.id, user_id)?;
-        let type_counts = q::get_user_period_type_counts(conn, period.id, user_id)?;
         let goal_met = q::evaluate_goal_met(conn, guild_id, user_id, period.id)?;
-        users_data.push((user_id, total, goal_met, type_counts));
-    }
-
-    for (user_id, total, goal_met, type_counts) in &users_data {
         let on_loa =
-            q::get_active_loa_for_user(conn, guild_id, *user_id, &period.start_time)?.is_some();
-
-        q::insert_period_result(
-            conn,
-            period.id,
-            *user_id,
-            *total,
-            if on_loa { false } else { *goal_met },
-            on_loa,
-        )?;
-        let mut type_counts: Vec<_> = type_counts.iter().collect();
-        type_counts.sort_by(|a, b| a.0.cmp(b.0));
-        for (activity_type, count) in &type_counts {
-            q::insert_period_type_count(conn, period.id, *user_id, activity_type, **count)?;
+            q::get_active_loa_for_user(conn, guild_id, user_id, &period.start_time)?.is_some();
+        q::insert_period_result(conn, period.id, user_id, total, !on_loa && goal_met, on_loa)?;
+        let mut counts: Vec<_> = q::get_user_period_type_counts(conn, period.id, user_id)?
+            .into_iter()
+            .collect();
+        counts.sort_by(|a, b| a.0.cmp(&b.0));
+        for (activity_type, count) in counts {
+            q::insert_period_type_count(conn, period.id, user_id, &activity_type, count)?;
+            q::increment_user_type_total(conn, guild_id, user_id, &activity_type, count)?;
         }
-        let achieved_delta = if !on_loa && *goal_met { 1 } else { 0 };
-        let missed_delta = if !on_loa && !*goal_met { 1 } else { 0 };
-        q::update_user_totals(
-            conn,
-            guild_id,
-            *user_id,
-            *total,
-            achieved_delta,
-            missed_delta,
-        )?;
-        for (activity_type, count) in &type_counts {
-            q::increment_user_type_total(conn, guild_id, *user_id, activity_type, **count)?;
-        }
+        let (achieved, missed) = if on_loa {
+            (0, 0)
+        } else if goal_met {
+            (1, 0)
+        } else {
+            (0, 1)
+        };
+        q::update_user_totals(conn, guild_id, user_id, total, achieved, missed)?;
     }
-
     q::close_current_period(conn, guild_id)?;
-    Ok(users_data.into_iter().map(|(uid, ..)| uid).collect())
+    Ok(user_ids)
 }
 
 /// Archives `period`'s results, opens the next period, and returns the weekly summary and season stats posts.
@@ -124,22 +99,15 @@ pub fn rollover_period(
             PeriodStart::Natural => get_period_start_time(&end),
             PeriodStart::At(time) => time,
         };
-        let new_period_id = q::insert_period(
-            &conn,
-            guild_id,
-            &format_datetime(&start),
-            &format_datetime(&end),
-        )?;
-        match next.season {
-            SeasonAssignment::Current => {
-                if let Some(season) = q::get_current_season(&conn, guild_id)? {
-                    q::set_period_season(&conn, new_period_id, season.id)?;
-                }
-            }
-            SeasonAssignment::Unassigned => {}
-            SeasonAssignment::Season(season_id) => {
-                q::set_period_season(&conn, new_period_id, season_id)?;
-            }
+        let (start, end) = (format_datetime(&start), format_datetime(&end));
+        let new_id = q::insert_period(&conn, guild_id, &start, &end)?;
+        let season = match next.season {
+            SeasonAssignment::Current => q::get_current_season(&conn, guild_id)?.map(|s| s.id),
+            SeasonAssignment::Unassigned => None,
+            SeasonAssignment::Season(id) => Some(id),
+        };
+        if let Some(season_id) = season {
+            q::set_period_season(&conn, new_id, season_id)?;
         }
         user_ids
     };
@@ -161,25 +129,18 @@ pub fn rollover_period(
         "Weekly Summary - Period Complete",
     )?;
 
-    let season_png = match season::build_season_stats_png(db, people, guild_id) {
-        Ok(d) => Some(d),
-        Err(e) => {
-            tracing::error!(
-                "Failed to build season stats image for guild {}: {}",
-                guild_id,
-                e
-            );
-            None
-        }
-    };
+    let season_png = season::build_season_stats_png(db, people, guild_id)
+        .inspect_err(|e| {
+            tracing::error!("Failed to build season stats image for guild {guild_id}: {e}")
+        })
+        .ok();
 
+    let summary_text = format!(
+        "**Weekly Summary — {period_start} to {period_end}**\n{}",
+        crate::util::mention::join_space(&user_ids)
+    );
     let mut posts = vec![Post::with_file(
-        format!(
-            "**Weekly Summary — {} to {}**\n{}",
-            period_start,
-            period_end,
-            crate::util::mention::join_space(&user_ids)
-        ),
+        summary_text,
         "weekly_summary.png",
         summary_png,
     )];
@@ -191,4 +152,59 @@ pub fn rollover_period(
         ));
     }
     Ok(posts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::gym::models::LoaStatus;
+    use crate::db::gym::queries as q;
+    use crate::db::testing::{self, GUILD};
+    use std::collections::HashMap;
+
+    #[test]
+    fn archive_exempts_loa_and_counts_goals() {
+        let (db, _) = testing::configured_guild(&[(10, 2), (11, 2), (12, 2)]);
+        let conn = db.conn();
+        let period = q::get_current_period(&conn, GUILD).unwrap().unwrap();
+        q::initialize_activity_defaults(&conn, GUILD).unwrap();
+        for uid in [10, 11] {
+            for _ in 0..2 {
+                q::insert_log(&conn, GUILD, uid, period.id, "push", "2025-06-02T10:00:00Z")
+                    .unwrap();
+            }
+        }
+        let loa = q::insert_loa_request(
+            &conn,
+            GUILD,
+            11,
+            "2025-06-01T00:00:00Z",
+            1,
+            99,
+            "2025-06-02T00:00:00Z",
+            &period.start_time,
+            &period.end_time,
+        )
+        .unwrap();
+        q::resolve_loa(&conn, loa, LoaStatus::Approved).unwrap();
+        let archived = archive_period(&conn, GUILD, &period).unwrap();
+        assert_eq!(archived.len(), 3);
+        let results: HashMap<u64, _> = q::get_period_results(&conn, period.id)
+            .unwrap()
+            .into_iter()
+            .map(|(u, t, m, e)| (u, (t, m, e)))
+            .collect();
+        assert_eq!(results[&10], (2, true, false));
+        assert_eq!(results[&11], (2, false, true));
+        assert_eq!(results[&12], (0, false, false));
+        for (uid, expected) in [(10, (2, 1, 0)), (11, (2, 0, 0)), (12, (0, 0, 1))] {
+            let totals: (i32, i32, i32) = conn
+                .query_row(
+                    "SELECT total_count, achieved_goals, missed_goals FROM gym_user_totals WHERE guild_id=?1 AND user_id=?2",
+                    rusqlite::params![GUILD, uid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                ).unwrap();
+            assert_eq!(totals, expected, "user {uid}");
+        }
+    }
 }

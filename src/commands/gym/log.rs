@@ -1,6 +1,6 @@
 use super::Context;
 use crate::Error;
-use crate::core::log::{self as core_log, Photo, WeeksAgo};
+use crate::core::log::{self as core_log, WeeksAgo};
 use crate::db::gym::queries;
 use chrono::Utc;
 use poise::serenity_prelude as serenity;
@@ -65,11 +65,7 @@ pub async fn log(
             msg.id.get(),
             image
                 .as_ref()
-                .map(|att| Photo {
-                    url: &att.url,
-                    filename: &att.filename,
-                })
-                .as_ref(),
+                .map(|att| (att.url.as_str(), att.filename.as_str())),
             Utc::now(),
         );
     }

@@ -58,22 +58,22 @@ fn season_new() -> Box<dyn Driver> {
     Box::new(sim)
 }
 
+fn scenario(name: &'static str, about: &'static str, build: fn() -> Box<dyn Driver>) -> Scenario {
+    Scenario { name, about, build }
+}
+
 pub(super) fn all() -> Vec<Scenario> {
     vec![
-        Scenario {
-            name: "week-in-the-life",
-            about: "A week of logs with photos and 🔥 from friends, ending in the Sunday rollover",
-            build: week_in_the_life,
-        },
-        Scenario {
-            name: "season-end",
-            about: "The admin ends Szn 3: the final week posts and the server goes off-season",
-            build: season_end,
-        },
-        Scenario {
-            name: "season-new",
-            about: "The admin starts Szn 4 mid-week; the current week carries over into it",
-            build: season_new,
-        },
+        scenario(
+            "week-in-the-life",
+            "A week of logs ending in the Sunday rollover",
+            week_in_the_life,
+        ),
+        scenario(
+            "season-end",
+            "The admin ends Szn 3 and goes off-season",
+            season_end,
+        ),
+        scenario("season-new", "The admin starts Szn 4 mid-week", season_new),
     ]
 }

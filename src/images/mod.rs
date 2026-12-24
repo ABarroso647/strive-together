@@ -52,17 +52,14 @@ mod tests {
     #[test]
     fn renders_text_with_bundled_fonts_deterministically() {
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="220" height="64"><text x="10" y="42" font-family="DejaVu Sans" font-size="28" font-weight="bold" fill="#ffffff">Gym Wrapped</text></svg>"##;
-
-        let first = render_svg_to_png(svg, 220, 64).unwrap();
-        let second = render_svg_to_png(svg, 220, 64).unwrap();
-        assert_eq!(first, second);
-
-        let pixmap = Pixmap::decode_png(&first).unwrap();
-        let text_pixels = pixmap
+        let png = render_svg_to_png(svg, 220, 64).unwrap();
+        assert_eq!(png, render_svg_to_png(svg, 220, 64).unwrap());
+        let drawn = Pixmap::decode_png(&png)
+            .unwrap()
             .pixels()
             .iter()
             .filter(|p| (p.red(), p.green(), p.blue()) != (47, 49, 54))
             .count();
-        assert!(text_pixels > 100);
+        assert!(drawn > 100);
     }
 }
