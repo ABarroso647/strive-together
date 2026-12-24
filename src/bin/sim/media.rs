@@ -92,24 +92,33 @@ fn limit_frames<T>(frames: Vec<T>, delays: Vec<Duration>, max: usize) -> (Vec<T>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixture::gif;
+    use crate::fixture::{gif, png};
+
     #[test]
-    fn decodes_timing_shrinks_and_limits_gifs() {
+    fn gif_delays_decode_loop_and_merge() {
         let ms = Duration::from_millis;
+        let media = decode(&gif(2, 2, &[(0, 0), (90, 50)])).unwrap();
+        assert_eq!(media.delays, [100, 50].map(ms));
         let media = decode(&gif(2, 2, &[(0, 100), (90, 300), (180, 100)])).unwrap();
-        assert_eq!(media.delays, [100, 300, 100].map(ms));
         assert_eq!(
             [0, 99, 100, 450, 500, 1150].map(|at| media.frame_at(ms(at))),
             [0, 0, 1, 2, 0, 1]
         );
         assert_eq!(media.until_next_frame(ms(150)), Some(ms(250)));
-        assert_eq!(
-            decode(&gif(1100, 600, &[(0, 50), (255, 50)]))
-                .unwrap()
-                .width(),
-            550
-        );
-        let (frames, _) = limit_frames((0..10).collect::<Vec<_>>(), vec![ms(10); 10], 4);
+        assert_eq!(media.until_next_frame(ms(520)), Some(ms(80)));
+        assert_eq!(media.frames[1].to_rgba8().get_pixel(1, 1)[0], 90);
+        let wide = decode(&gif(1100, 600, &[(0, 50), (255, 50)])).unwrap();
+        assert_eq!((wide.width(), wide.frames[0].height()), (550, 300));
+        let (frames, delays) = limit_frames((0..10).collect::<Vec<_>>(), vec![ms(10); 10], 4);
         assert_eq!(frames, [0, 3, 6, 9]);
+        assert_eq!(delays, [30, 30, 30, 10].map(ms));
+    }
+
+    #[test]
+    fn png_is_a_still_without_a_next_frame() {
+        let media = decode(&png(40, 20)).unwrap();
+        assert_eq!((media.width(), media.frames[0].height()), (40, 20));
+        assert_eq!(media.until_next_frame(Duration::from_secs(3)), None);
+        assert_eq!(media.frame_at(Duration::from_secs(3)), 0);
     }
 }

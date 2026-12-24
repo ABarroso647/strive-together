@@ -102,3 +102,44 @@ fn segments(line: &Line<'static>) -> Vec<Segment> {
     }
     segments
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::style::Modifier;
+
+    fn wrapped(line: &Line<'static>, width: usize) -> Vec<String> {
+        wrap(line, width).iter().map(Line::to_string).collect()
+    }
+
+    #[test]
+    fn wraps_words_styles_hard_breaks_and_wide_emoji() {
+        assert_eq!(
+            wrapped(&Line::from("Here's the wrapped recap for everyone"), 16),
+            ["Here's the", "wrapped recap", "for everyone"]
+        );
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        let lines = wrap(
+            &Line::from(vec![
+                Span::raw("ends "),
+                Span::styled("Szn 3 Wrapped", bold),
+            ]),
+            9,
+        );
+        assert_eq!(
+            lines.iter().map(Line::to_string).collect::<Vec<_>>(),
+            ["ends Szn", "3 Wrapped"]
+        );
+        assert_eq!(
+            (lines[0].spans[1].style, lines[1].spans[0].style),
+            (bold, bold)
+        );
+        assert_eq!(
+            wrapped(&Line::from("abcdefghij xy"), 4),
+            ["abcd", "efgh", "ij", "xy"]
+        );
+        assert_eq!(wrapped(&Line::from("🔥🔥🔥 hype"), 6), ["🔥🔥🔥", "hype"]);
+        assert_eq!(wrapped(&Line::from("  • a b"), 20), ["  • a b"]);
+        assert_eq!(wrapped(&Line::default(), 20), [""]);
+    }
+}

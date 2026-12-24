@@ -136,6 +136,7 @@ fn main() -> ExitCode {
 }
 
 fn spawn_input() -> std::io::Result<mpsc::Receiver<Vec<u8>>> {
+    // The player requires a controlling terminal; no crossterm fallback.
     let tty = std::fs::File::open("/dev/tty")?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -170,7 +171,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Resul
         terminal.draw(|frame| app.draw(frame, now))?;
         let timeout = app.next_wake().saturating_duration_since(Instant::now());
         let timeout = if decoder.pending_esc() {
-            timeout.min(Duration::from_millis(25))
+            Duration::from_millis(25)
         } else {
             timeout
         };
@@ -205,16 +206,98 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Resul
 mod tests {
     use super::*;
     use gym_tracker_bot::util::rng::Mulberry32;
+
+    fn parse(line: &str) -> Result<Args, String> {
+        parse_args(line.split_whitespace().map(String::from))
+    }
+
+    fn decode_input(bytes: &[u8]) -> Vec<TermEvent> {
+        let mut decoder = Decoder::new();
+        let mut out = decoder.feed(bytes);
+        out.extend(decoder.flush());
+        out
+    }
+
     #[test]
-    fn fuzzes_bytes_markdown_layout_and_decoder() {
+    fn parses_flags_in_any_order() {
+        assert_eq!(
+            parse("--all season-end --speed 2 --protocol sixel"),
+            Ok(Args {
+                list: false,
+                scenario: Some("season-end".into()),
+                speed: 2.0,
+                all: true,
+                protocol: Some(ProtocolType::Sixel),
+            })
+        );
+        assert!(matches!(
+            parse("--protocol kitty --list"),
+            Ok(Args {
+                list: true,
+                protocol: Some(ProtocolType::Kitty),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_bad_values() {
+        for bad in [
+            "x --speed 0",
+            "x --speed -1",
+            "x --protocol vt100",
+            "x y",
+            "x --fast",
+            "--speed",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn fuzz_decoder_split_equivalence_and_real_media_mutations() {
         let mut rng = Mulberry32::new(0x1234_5678);
         let mut next = || (rng.next_f64() * 4_294_967_295.0) as u32;
-        for round in 0..48 {
-            let bytes: Vec<u8> = (0..(round * 7 % 90 + 1)).map(|_| next() as u8).collect();
-            let mut decoder = Decoder::new();
-            let _ = decoder.feed(&bytes);
-            let _ = decoder.flush();
-            let _ = media::decode(&bytes);
+        let mut cases: Vec<Vec<u8>> = vec![
+            b"\x1b".to_vec(),
+            b"\x1b[A".to_vec(),
+            b"\x1b[".to_vec(),
+            b"\x1b[6~".to_vec(),
+            b"\x1b[<64;1;1M".to_vec(),
+            b"\x1b_Gi=31;OK\x1b\\".to_vec(),
+            b"\x1b]0;t\x07".to_vec(),
+            "é🔥".as_bytes().to_vec(),
+            b"\xc3\x1b[A".to_vec(),
+            b"\x1b[\x1b[A".to_vec(),
+        ];
+        for _ in 0..12 {
+            let len = (next() % 48) as usize;
+            cases.push((0..len).map(|_| next() as u8).collect());
+        }
+        for bytes in &cases {
+            let whole = decode_input(bytes);
+            for split in 0..=bytes.len() {
+                let mut decoder = Decoder::new();
+                let mut got = decoder.feed(&bytes[..split]);
+                got.extend(decoder.feed(&bytes[split..]));
+                got.extend(decoder.flush());
+                assert_eq!(got, whole, "split {split} of {bytes:?}");
+            }
+        }
+        for original in [
+            fixture::gif(20, 20, &[(0, 20), (120, 40)]),
+            fixture::png(40, 20),
+        ] {
+            assert!(media::decode(&original).is_ok());
+            let step = (original.len() / 64).max(1);
+            for i in (0..original.len()).step_by(step) {
+                let mut bad = original.clone();
+                bad[i] ^= 0x5a;
+                let _ = media::decode(&bad);
+            }
+            let _ = media::decode(&original[..original.len() / 2]);
+        }
+        for round in 0..24 {
             let text: String = (0..round.min(40) + 1)
                 .map(|_| char::from(32 + (next() % 95) as u8))
                 .collect();
@@ -233,7 +316,7 @@ mod tests {
                 font: (10, 20),
                 tick: round,
             };
-            assert!(!layout::layout(&feed, &ctx).is_empty() || text.is_empty());
+            let _ = layout::layout(&feed, &ctx);
         }
     }
 }

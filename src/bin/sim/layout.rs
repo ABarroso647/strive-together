@@ -431,42 +431,95 @@ pub fn invocation_spans(invocation: &Invocation) -> Vec<Span<'static>> {
 mod tests {
     use super::*;
     use crate::feed::steps;
-    use crate::fixture::{bot_post, command, feed, files};
-    #[test]
-    fn groups_posts_fits_images_and_formats() {
-        let mut feed = feed();
-        for step in steps(&[
-            command("Adam", "/gym season end"),
-            bot_post(1, "**Szn 3** has ended for <@7>", Vec::new()),
-            bot_post(2, "🏁 Wrapped", files(1)),
-        ]) {
-            feed.apply(&step);
-        }
+    use crate::fixture::{bot_post, command, feed, files, now};
+    use chrono::TimeZone;
+
+    fn texts(feed: &Feed, viewer: &str, width: u16) -> Vec<String> {
         let resolve = |id: u64| (id == 7).then(|| "Jess".to_string());
         let size = |_: MediaKey| Some((550, 300));
         let ctx = Ctx {
-            viewer: "Adam",
-            width: 30,
+            viewer,
+            width,
             resolve: &resolve,
             image_size: &size,
             font: (10, 20),
             tick: 0,
         };
-        let texts: Vec<String> = layout(&feed, &ctx)
+        layout(feed, &ctx)
             .iter()
             .map(|b| match b {
                 Block::Text(line) => line.to_string().trim_end().to_string(),
                 Block::Image { cols, rows, .. } => format!("[image {cols}x{rows}]"),
             })
-            .collect();
-        let joined = texts.join("\n");
-        for wanted in [
-            "Strive Together  APP   Today at 12:05 PM  #1",
-            "@Jess",
-            "#2  🏁 Wrapped",
-            "[image 22x6]",
-        ] {
-            assert!(joined.contains(wanted), "missing {wanted}");
+            .collect()
+    }
+
+    #[test]
+    fn groups_posts_with_exact_layout_and_respects_pending_audience() {
+        let mut channel = feed();
+        for step in steps(&[
+            command("Adam", "/gym season end"),
+            bot_post(1, "**Szn 3** has ended for <@7>", Vec::new()),
+            bot_post(2, "🏁 Wrapped", files(1)),
+        ]) {
+            channel.apply(&step);
         }
+        let got = texts(&channel, "Adam", 30);
+        assert_eq!(
+            got,
+            [
+                "  ─── December 20, 2026 ────",
+                "",
+                "   ╭── Adam used /gym season end",
+                "  ST   Strive Together  APP   Today at 12:05 PM  #1",
+                " ▀▀▀▀  Szn 3 has ended for",
+                "       @Jess",
+                "   #2  🏁 Wrapped",
+                "[image 22x6]",
+            ]
+        );
+        let mut pending = crate::fixture::feed();
+        pending.pending = Some(Pending::Thinking {
+            invoked: Invocation {
+                user: "Jess".into(),
+                line: "/gym season end".into(),
+            },
+            audience: Audience::Only("Jess".into()),
+        });
+        let jess = texts(&pending, "Jess", 60).join("\n");
+        let adam = texts(&pending, "Adam", 60).join("\n");
+        assert!(
+            jess.contains("Strive Together is thinking…") && jess.contains("Only you can see this")
+        );
+        assert!(!adam.contains("is thinking"));
+    }
+
+    #[test]
+    fn caps_images_formats_timestamps_and_invocations() {
+        assert_eq!(fit(1100, 600, 200, (10, 20)), (55, 15));
+        assert_eq!(fit(550, 300, 30, (10, 20)), (30, 9));
+        assert_eq!(fit(100, 40, 200, (10, 20)), (10, 2));
+        let now = now();
+        assert_eq!(timestamp(now, now), "Today at 12:05 PM");
+        let yesterday = Utc.with_ymd_and_hms(2026, 12, 19, 9, 30, 0).unwrap();
+        assert_eq!(timestamp(yesterday, now), "Yesterday at 9:30 AM");
+        let earlier = Utc.with_ymd_and_hms(2026, 12, 13, 12, 0, 0).unwrap();
+        assert_eq!(timestamp(earlier, now), "12/13/2026 12:00 PM");
+        let line = |text: &str| {
+            Line::from(invocation_spans(&Invocation {
+                user: "Adam".into(),
+                line: text.into(),
+            }))
+            .to_string()
+        };
+        assert_eq!(
+            line("/gym season end include_current_week:false"),
+            "Adam used /gym season end include_current_week: False"
+        );
+        assert_eq!(
+            line("/gym log push note:big day out"),
+            "Adam used /gym log push note: big day out"
+        );
+        assert_eq!(line("/time +7d"), "Adam used /time +7d");
     }
 }
