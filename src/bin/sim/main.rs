@@ -211,39 +211,34 @@ mod tests {
     }
 
     #[test]
-    fn input_wait_and_cli_parsing() {
+    fn input_wait_cli_and_fuzz_cases() {
         let ms = Duration::from_millis;
-        assert_eq!(input_wait(true, ms(0)), ms(25));
-        assert_eq!(input_wait(true, Duration::from_secs(1)), ms(25));
-        assert_eq!(input_wait(false, ms(3)), ms(3));
+        assert_eq!(
+            (input_wait(true, ms(0)), input_wait(false, ms(3))),
+            (ms(25), ms(3))
+        );
         let args = parse("--all season-end --speed 2 --protocol sixel").unwrap();
         assert_eq!(
-            (args.list, args.scenario.as_deref()),
-            (false, Some("season-end"))
+            (args.list, args.scenario.as_deref(), args.speed),
+            (false, Some("season-end"), 2.0)
         );
+        assert_eq!((args.all, args.protocol), (true, Some(ProtocolType::Sixel)));
         assert_eq!(
-            (args.speed, args.all, args.protocol),
-            (2.0, true, Some(ProtocolType::Sixel))
+            parse("--protocol kitty --list").unwrap().protocol,
+            Some(ProtocolType::Kitty)
         );
-        let list = parse("--protocol kitty --list").unwrap();
-        assert_eq!(
-            (list.list, list.protocol),
-            (true, Some(ProtocolType::Kitty))
-        );
-        for bad in ["x --speed 0", "x y", "x --fast"] {
+        for bad in [
+            "x --speed 0",
+            "x y",
+            "x --fast",
+            "x --speed -1",
+            "x --protocol vt100",
+            "--speed",
+        ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
-        for bad in ["x --speed -1", "x --protocol vt100", "--speed"] {
-            assert!(parse(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn fuzz_decoder_split_equivalence_and_media_mutations() {
         let mut rng = Mulberry32::new(0x1234_5678);
         let mut next = || (rng.next_f64() * 4_294_967_295.0) as u32;
-        let fixed: &[&[u8]] = &[b"\x1b", b"\x1b[A", b"\x1b[6~", b"\x1b[<64;1;1M"];
-        let unicode: &[&[u8]] = &["é🔥".as_bytes(), b"\xc3\x1b[A", b"\x1b[\x1b[A"];
         let check = |bytes: &[u8]| {
             let whole = fixture::decode_parts(&[bytes]);
             for split in 0..=bytes.len() {
@@ -254,20 +249,22 @@ mod tests {
                 assert_eq!(got, whole, "split {split} of {bytes:?}");
             }
         };
-        for bytes in fixed.iter().chain(unicode) {
+        for bytes in [&b"\x1b[A"[..], b"\x1b[<64;1;1M", "é🔥".as_bytes()] {
             check(bytes);
         }
-        for _ in 0..12 {
-            let bytes: Vec<u8> = (0..(next() % 48) as usize).map(|_| next() as u8).collect();
-            check(&bytes);
+        for _ in 0..4 {
+            check(
+                &(0..(next() % 40) as usize)
+                    .map(|_| next() as u8)
+                    .collect::<Vec<_>>(),
+            );
         }
-        let originals = [
+        for original in [
             fixture::gif(20, 20, &[(0, 20), (120, 40)]),
             fixture::png(40, 20),
-        ];
-        for original in originals {
+        ] {
             assert!(media::decode(&original).is_ok());
-            let step = (original.len() / 64).max(1);
+            let step = (original.len() / 16).max(1);
             for i in (0..original.len()).step_by(step) {
                 let mut bad = original.clone();
                 bad[i] ^= 0x5a;

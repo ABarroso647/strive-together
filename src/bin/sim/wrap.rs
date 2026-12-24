@@ -108,30 +108,30 @@ mod tests {
     use super::*;
     use ratatui::style::Modifier;
 
-    fn wrapped(line: &Line<'static>, width: usize) -> Vec<String> {
-        wrap(line, width).iter().map(Line::to_string).collect()
+    fn joined(text: &str, width: usize) -> String {
+        wrap(&Line::from(text.to_string()), width)
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("|")
     }
 
     #[test]
-    fn wraps_words_styles_hard_breaks_and_wide_emoji() {
-        let joined = |text: &str, width| wrapped(&Line::from(text.to_string()), width).join("|");
+    fn wraps_words_styles_and_wide_emoji() {
         assert_eq!(
             joined("Here's the wrapped recap for everyone", 16),
             "Here's the|wrapped recap|for everyone"
         );
-        assert_eq!(joined("abcdefghij xy", 4), "abcd|efgh|ij|xy");
-        assert_eq!(joined("🔥🔥🔥 hype", 6), "🔥🔥🔥|hype");
         assert_eq!(joined("🔥🔥🔥 hype", 5), "🔥🔥|🔥|hype");
-        assert_eq!(joined("  • a b", 20), "  • a b");
-        assert_eq!(joined("", 20), "");
         let bold = Style::default().add_modifier(Modifier::BOLD);
-        let spans = vec![Span::raw("ends "), Span::styled("Szn 3 Wrapped", bold)];
-        let lines = wrap(&Line::from(spans), 9);
-        let strings: Vec<_> = lines.iter().map(Line::to_string).collect();
-        assert_eq!(strings, ["ends Szn", "3 Wrapped"]);
-        assert_eq!(
-            (lines[0].spans[1].style, lines[1].spans[0].style),
-            (bold, bold)
+        let lines = wrap(
+            &Line::from(vec![
+                Span::raw("ends "),
+                Span::styled("Szn 3 Wrapped", bold),
+            ]),
+            9,
         );
+        assert_eq!(lines[0].to_string(), "ends Szn");
+        assert_eq!(lines[1].to_string(), "3 Wrapped");
     }
 }

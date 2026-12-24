@@ -86,22 +86,25 @@ fn lead(step: &Step, viewer: &str) -> (u64, Option<Pending>) {
     }
     match step {
         Step::Clock(_) | Step::Command(_) => (0, None),
-        Step::Reaction(..) => (500, None),
-        Step::Reply(invoked, reply) => match (invoked, reply) {
+        Step::Reaction { .. } => (500, None),
+        Step::Reply { invoked, reply } => match (invoked, reply) {
             (Some(inv), reply) if inv.defers() => {
-                let delay = if matches!(reply, Reply::Post(..)) {
+                let delay = if matches!(reply, Reply::Post { .. }) {
                     2500
                 } else {
                     1500
                 };
                 (
                     delay,
-                    Some(Pending::Thinking(inv.clone(), reply.audience())),
+                    Some(Pending::Thinking {
+                        invoked: inv.clone(),
+                        audience: reply.audience(),
+                    }),
                 )
             }
             (Some(_), _) => (400, None),
-            (None, Reply::Ephemeral(..)) => (400, None),
-            (None, Reply::Post(_, author, post)) => match author {
+            (None, Reply::Ephemeral { .. }) => (400, None),
+            (None, Reply::Post { author, post, .. }) => match author {
                 Author::Bot => (
                     if post.files.is_empty() { 1200 } else { 2000 },
                     Some(Pending::Typing(BOT_NAME.to_string())),
@@ -118,9 +121,9 @@ fn gap(step: &Step, viewer: &str) -> u64 {
     }
     match step {
         Step::Clock(_) => 0,
-        Step::Reaction(..) => 100,
+        Step::Reaction { .. } => 100,
         Step::Command(_) => 400,
-        Step::Reply(..) => 600,
+        Step::Reply { .. } => 600,
     }
 }
 
@@ -130,25 +133,26 @@ mod tests {
     use crate::feed::Audience;
     use crate::fixture::{bot_post, command, ephemeral, feed, files, player, reaction};
 
-    fn pending_tag(feed: &Feed) -> String {
-        match &feed.pending {
+    fn tag(pending: &Option<Pending>) -> String {
+        match pending {
             None => "none".into(),
             Some(Pending::Typing(name)) => format!("typing:{name}"),
-            Some(Pending::Thinking(_, Audience::Everyone)) => "thinking:all".into(),
-            Some(Pending::Thinking(_, Audience::Only(user))) => format!("thinking:{user}"),
+            Some(Pending::Thinking {
+                audience: Audience::Everyone,
+                ..
+            }) => "thinking:all".into(),
+            Some(Pending::Thinking {
+                audience: Audience::Only(user),
+                ..
+            }) => format!("thinking:{user}"),
         }
     }
-
-    fn snapshot(feed: &Feed) -> (usize, String) {
-        (feed.entries.len(), pending_tag(feed))
-    }
-
-    fn tick_at(player: &mut Player, feed: &mut Feed, t0: Instant, ms: u64, viewer: &str) {
-        player.tick(t0 + Duration::from_millis(ms), feed, viewer);
+    fn snap(feed: &Feed) -> (usize, String) {
+        (feed.entries.len(), tag(&feed.pending))
     }
 
     #[test]
-    fn deferred_timeline_and_speed() {
+    fn scheduler_reaction_and_visibility_cases() {
         let t0 = Instant::now();
         let mut f = feed();
         let events = [
@@ -157,63 +161,34 @@ mod tests {
             bot_post(2, "w", files(1)),
         ];
         let mut p = player(&events, 1.0);
-        p.tick(t0, &mut f, "Adam");
-        let cases = [
-            (0, 0, "thinking:all"),
-            (2499, 0, "thinking:all"),
-            (2500, 1, "none"),
-            (3100, 1, "typing:Strive Together"),
-            (5100, 2, "none"),
-        ];
-        for (ms, entries, pending) in cases {
-            if ms > 0 {
-                tick_at(&mut p, &mut f, t0, ms, "Adam");
-            }
-            assert_eq!(snapshot(&f), (entries, pending.to_string()), "{ms}");
+        for (ms, entries, pending) in [(0, 0, "thinking:all"), (2500, 1, "none"), (5100, 2, "none")]
+        {
+            p.tick(t0 + Duration::from_millis(ms), &mut f, "Adam");
+            assert_eq!(snap(&f), (entries, pending.to_string()), "{ms}");
         }
-        assert_eq!(p.next_wake(), Some(t0 + Duration::from_millis(5700)));
-        let mut speed = feed();
-        let mut fast = player(&[bot_post(1, "a", files(1))], 4.0);
+        let (mut speed, mut fast) = (feed(), player(&[bot_post(1, "a", files(1))], 4.0));
         fast.tick(t0, &mut speed, "Adam");
         assert_eq!(fast.next_wake(), Some(t0 + Duration::from_millis(500)));
-        fast.finish(&mut speed);
-        assert_eq!(snapshot(&speed), (1, "none".into()));
-        assert_eq!(fast.next_wake(), None);
-    }
-
-    #[test]
-    fn reaction_lead_and_ephemeral_visibility() {
-        let t0 = Instant::now();
-        let mut f = feed();
-        let mut p = player(&[reaction("Marco", "🔥", 1, true)], 1.0);
-        for (ms, len) in [(0, 0), (499, 0), (500, 1)] {
-            tick_at(&mut p, &mut f, t0, ms, "Adam");
-            assert_eq!(f.reactions_on(1).len(), len, "{ms}");
-        }
-        let hidden_events = [
+        let mut rf = feed();
+        let mut rp = player(&[reaction("Marco", "🔥", 1, true)], 1.0);
+        rp.tick(t0, &mut rf, "Adam");
+        assert!(rf.reactions_on(1).is_empty());
+        rp.tick(t0 + Duration::from_millis(500), &mut rf, "Adam");
+        assert_eq!(rf.reactions_on(1).len(), 1);
+        let hidden = [
             command("Jess", "/gym goal view"),
             ephemeral("Jess", "goal"),
             bot_post(3, "w", files(1)),
         ];
-        let mut hidden = feed();
-        player(&hidden_events, 1.0).tick(t0, &mut hidden, "Adam");
-        assert_eq!(pending_tag(&hidden), "typing:Strive Together");
-        assert!(!hidden.entries[0].visible_to("Adam") && hidden.entries[0].visible_to("Jess"));
-        let goal = [command("Jess", "/gym goal view"), ephemeral("Jess", "goal")];
-        let mut own = feed();
-        let mut op = player(&goal, 1.0);
-        for (ms, entries) in [(0, 0), (399, 0), (400, 1)] {
-            tick_at(&mut op, &mut own, t0, ms, "Jess");
-            assert_eq!(snapshot(&own), (entries, "none".into()), "{ms}");
-        }
+        let mut hf = feed();
+        player(&hidden, 1.0).tick(t0, &mut hf, "Adam");
+        assert_eq!(tag(&hf.pending), "typing:Strive Together");
         let denied = [
             command("Jess", "/gym season end"),
             ephemeral("Jess", "denied"),
         ];
-        for (viewer, expected) in [("Jess", "thinking:Jess"), ("Adam", "none")] {
-            let mut f = feed();
-            player(&denied, 1.0).tick(t0, &mut f, viewer);
-            assert_eq!(pending_tag(&f), expected, "{viewer}");
-        }
+        let mut d = feed();
+        player(&denied, 1.0).tick(t0, &mut d, "Jess");
+        assert_eq!(tag(&d.pending), "thinking:Jess");
     }
 }

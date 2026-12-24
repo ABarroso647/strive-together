@@ -12,7 +12,7 @@ use ratatui_image::picker::{Picker, ProtocolType};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
-use crate::feed::{self, Entry, Feed, Invocation, Reply, Step};
+use crate::feed::{self, Audience, Body, Entry, Feed, Invocation, Pending, Reply};
 use crate::images::Images;
 use crate::layout::{self, Block, Ctx};
 use crate::player::Player;
@@ -90,27 +90,43 @@ pub fn post(content: &str, files: Vec<File>) -> Post {
 }
 
 pub fn invocation(line: &str) -> Invocation {
-    Invocation("Adam".into(), line.into())
+    Invocation {
+        user: "Adam".into(),
+        line: line.into(),
+    }
 }
 
 pub fn post_reply(id: usize, author: Author, content: &str) -> Reply {
-    Reply::Post(id, author, post(content, Vec::new()))
+    Reply::Post {
+        id,
+        author,
+        post: post(content, Vec::new()),
+    }
 }
 
 pub fn ephemeral_reply(user: &str, text: &str) -> Reply {
-    Reply::Ephemeral(user.into(), text.into())
+    Reply::Ephemeral {
+        user: user.into(),
+        text: text.into(),
+    }
 }
 
-pub fn entry(at: DateTime<Utc>, body: Step) -> Entry {
-    Entry(at, body)
+pub fn entry(at: DateTime<Utc>, body: Body) -> Entry {
+    Entry { at, body }
 }
 
 pub fn reply_entry(minute: u32, invoked: Option<&str>, reply: Reply) -> Entry {
-    entry(at(minute), Step::Reply(invoked.map(invocation), reply))
+    entry(
+        at(minute),
+        Body::Reply {
+            invoked: invoked.map(invocation),
+            reply,
+        },
+    )
 }
 
 pub fn command_entry(minute: u32, line: &str) -> Entry {
-    entry(at(minute), Step::Command(invocation(line)))
+    entry(at(minute), Body::Command(invocation(line)))
 }
 
 pub fn ephemeral_entry(minute: u32, user: &str, text: &str) -> Entry {
@@ -119,6 +135,10 @@ pub fn ephemeral_entry(minute: u32, user: &str, text: &str) -> Entry {
 
 pub fn post_event(id: usize, author: Author, post: Post) -> Event {
     Event::Post { id, author, post }
+}
+
+pub fn thinking(invoked: Invocation, audience: Audience) -> Pending {
+    Pending::Thinking { invoked, audience }
 }
 
 pub fn bot_post(id: usize, content: &str, files: Vec<File>) -> Event {
@@ -177,13 +197,9 @@ pub fn layout_texts(
         .iter()
         .map(|block| match block {
             Block::Text(line) => line.to_string().trim_end().to_string(),
-            Block::Image(_, _, cols, rows) => format!("[image {cols}x{rows}]"),
+            Block::Image { cols, rows, .. } => format!("[image {cols}x{rows}]"),
         })
         .collect()
-}
-
-pub fn assert_screen_has(app: &mut App, at: Instant, needle: &str) {
-    assert!(screen(app, at).contains(needle), "missing {needle}");
 }
 
 pub fn gif(width: u32, height: u32, frames: &[(u8, u32)]) -> Vec<u8> {
@@ -192,14 +208,8 @@ pub fn gif(width: u32, height: u32, frames: &[(u8, u32)]) -> Vec<u8> {
     encoder.set_repeat(Repeat::Infinite).unwrap();
     for &(shade, ms) in frames {
         let buffer = RgbaImage::from_pixel(width, height, Rgba([shade, 0, 255 - shade, 255]));
-        encoder
-            .encode_frame(Frame::from_parts(
-                buffer,
-                0,
-                0,
-                Delay::from_numer_denom_ms(ms, 1),
-            ))
-            .unwrap();
+        let frame = Frame::from_parts(buffer, 0, 0, Delay::from_numer_denom_ms(ms, 1));
+        encoder.encode_frame(frame).unwrap();
     }
     drop(encoder);
     bytes

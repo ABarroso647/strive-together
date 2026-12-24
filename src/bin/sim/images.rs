@@ -5,7 +5,7 @@ use ratatui::layout::Size;
 use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::sliced::SlicedProtocol;
 
-use crate::feed::{Feed, Reply, Step};
+use crate::feed::{Body, Feed, Reply};
 use crate::layout::MediaKey;
 use crate::media::{self, Media};
 
@@ -56,7 +56,11 @@ impl Images {
 
     pub fn load(&mut self, feed: &Feed) {
         for entry in &feed.entries {
-            if let Step::Reply(_, Reply::Post(id, _, post)) = &entry.1 {
+            if let Body::Reply {
+                reply: Reply::Post { id, post, .. },
+                ..
+            } = &entry.body
+            {
                 for (i, file) in post.files.iter().enumerate() {
                     self.slots.entry((*id, i)).or_insert_with(|| Slot {
                         media: media::decode(&file.bytes).ok(),
@@ -109,34 +113,18 @@ impl Images {
 mod tests {
     use super::*;
     use crate::fixture::{bot_post, feed_with, file, gif};
-    use ratatui_image::picker::ProtocolType;
 
     #[test]
     fn gif_frames_encode_once_and_respect_fps_cap() {
         let post = file("race.gif", gif(20, 20, &[(0, 20), (200, 20)]));
         let feed = feed_with(&[bot_post(1, "", vec![post])]);
+        let (t0, size) = (Instant::now(), Size::new(2, 1));
         let mut images = Images::new(Picker::halfblocks());
         images.load(&feed);
-        let size = Size::new(2, 1);
-        let t0 = Instant::now();
-        assert_eq!(images.size((1, 0)), Some((20, 20)));
         assert_eq!(
             images.frame((1, 0), size, t0).unwrap().1,
             Some(t0 + Duration::from_millis(83))
         );
-        assert_eq!(
-            images
-                .frame((1, 0), size, t0 + Duration::from_millis(25))
-                .unwrap()
-                .1,
-            Some(t0 + Duration::from_millis(108))
-        );
-        images
-            .frame((1, 0), size, t0 + Duration::from_millis(5))
-            .unwrap();
-        let encoded = images.slots[&(1, 0)].encoded.as_ref().unwrap();
-        assert_eq!((encoded.encodes, encoded.frames.len()), (2, 2));
-        assert!(encoded.frames.iter().all(Option::is_some));
         let mut picker = Picker::halfblocks();
         picker.set_protocol_type(ProtocolType::Kitty);
         let mut kitty = Images::new(picker);

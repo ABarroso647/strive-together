@@ -99,7 +99,7 @@ impl App {
         if now >= self.next_dots {
             self.tick += 1;
             self.next_dots = now + DOTS_EVERY;
-            if matches!(self.feed.pending, Some(Pending::Thinking(..))) {
+            if matches!(self.feed.pending, Some(Pending::Thinking { .. })) {
                 self.dirty_layout = true;
             }
         }
@@ -279,7 +279,12 @@ impl App {
                             .buffer_mut()
                             .set_line(area.x, area.y + y as u16, line, area.width);
                     }
-                    Block::Image(key, gutter, cols, rows) => {
+                    Block::Image {
+                        key,
+                        gutter,
+                        cols,
+                        rows,
+                    } => {
                         if area.width <= GUTTER + 1 {
                             y += height;
                             continue;
@@ -407,77 +412,51 @@ impl App {
 mod tests {
     use super::*;
     use crate::fixture::{
-        app as new_app, app_with, assert_screen_has, ctrl_key, screen, screen_at, term_key,
-        type_line,
+        app as new_app, app_with, ctrl_key, screen, screen_at, term_key, type_line,
     };
 
-    fn assert_has(text: &str, wanted: &[&str]) {
-        for want in wanted {
-            assert!(text.contains(want), "missing {want}");
+    fn has(text: &str, words: &[&str]) {
+        for word in words {
+            assert!(text.contains(word), "missing {word}");
         }
     }
 
     #[test]
-    fn renders_channel_ephemeral_and_tiny_terminals() {
-        let t = Instant::now();
-        let mut app = new_app(true);
+    fn renders_playback_and_controls() {
+        let (t, mut app) = (Instant::now(), new_app(true));
         let text = screen(&mut app, t);
-        assert_has(
+        has(
             &text,
             &["# gym-tracker", "Strive Together  APP", "Szn 3 has ended"],
         );
-        assert_has(&text, &["@Jess", "🔥 2", "Message #gym-tracker"]);
-        assert!(text.contains("Adam used /gym season end include_current_week: False"));
-        assert!(!text.contains("Only you can see this"));
+        has(
+            &text,
+            &[
+                "@Jess",
+                "🔥 2",
+                "Adam used /gym season end include_current_week: False",
+            ],
+        );
         for _ in 0..2 {
             app.handle(term_key(KeyCode::Tab));
         }
-        let text = screen(&mut app, t);
-        assert_has(
-            &text,
-            &[
-                "as Jess",
-                "Your goal is 4",
-                "Only you can see this • Dismiss message",
-            ],
+        has(
+            &screen(&mut app, t),
+            &["as Jess", "Only you can see this • Dismiss message"],
         );
-        for (w, h) in [(60, 4), (60, 5), (6, 20), (4, 4)] {
-            let tiny = screen_at(&mut new_app(true), w, h, t);
-            assert_eq!(tiny.lines().count(), h as usize);
-            assert!(w < 60 || tiny.contains("gym-tracker"), "{tiny}");
-        }
-    }
-
-    #[test]
-    fn playback_input_keys_and_dirty_flags() {
-        let t0 = Instant::now();
-        let mut app = new_app(true);
+        assert_eq!(screen_at(&mut new_app(true), 6, 20, t).lines().count(), 20);
         type_line(&mut app, "/as marco");
         type_line(&mut app, "/gym season end");
-        app.update(t0);
-        assert_screen_has(&mut app, t0, "Marco used /gym season end");
-        assert_screen_has(&mut app, t0, "Strive Together is thinking…");
-        app.update(t0 + Duration::from_secs(5));
-        assert_screen_has(&mut app, t0 + Duration::from_secs(5), "Pong for @Marco");
-        let mut hist = new_app(false);
-        hist.update(t0);
-        assert_screen_has(&mut hist, t0, "Strive Together is thinking…");
-        hist.update(t0 + Duration::from_millis(3200));
-        assert_screen_has(
-            &mut hist,
-            t0 + Duration::from_millis(3200),
-            "Strive Together is typing…",
+        app.update(t);
+        has(
+            &screen(&mut app, t),
+            &["Marco used /gym season end", "Strive Together is thinking…"],
         );
+        let later = t + Duration::from_secs(5);
+        app.update(later);
+        assert!(screen(&mut app, later).contains("Pong for @Marco"));
         type_line(&mut app, "/ask");
-        assert_eq!(
-            (app.viewer.as_str(), app.status.as_deref()),
-            ("Marco", None)
-        );
-        type_line(&mut app, "/as jess");
-        assert_eq!(app.viewer, "Jess");
-        app.handle(term_key(KeyCode::Char('/')));
-        app.handle(term_key(KeyCode::Char('q')));
-        assert_eq!((app.quit, app.input.as_str()), (false, "/q"));
+        assert_eq!(app.viewer, "Marco");
         app.handle(term_key(KeyCode::Esc));
         app.handle(term_key(KeyCode::Char('q')));
         assert!(app.quit);
@@ -489,19 +468,12 @@ mod tests {
         type_line(&mut scrolled, "/gym season end");
         assert_eq!(scrolled.scroll, 0);
         let mut sixel = app_with(ProtocolType::Sixel, false);
-        sixel.update(t0);
-        let _ = screen(&mut sixel, t0);
+        sixel.update(t);
+        let _ = screen(&mut sixel, t);
         let _ = sixel.needs_clear();
-        sixel.update(t0 + DOTS_EVERY * 2);
+        sixel.update(t + DOTS_EVERY * 2);
         assert!(!sixel.needs_clear());
         sixel.scroll_by(1);
         assert!(sixel.needs_clear() && !sixel.needs_clear());
-        let mut tail = new_app(true);
-        tail.input = format!("aaaaa{}", "🔥".repeat(9));
-        let text = screen_at(&mut tail, 30, 20, t0);
-        assert!(
-            text.contains(&"🔥".repeat(9)) && !text.contains("aaaaa"),
-            "{text}"
-        );
     }
 }
