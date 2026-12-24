@@ -9,7 +9,7 @@ pub mod season;
 pub mod vote;
 
 pub use people::{People, Person};
-pub use post::{File, Post};
+pub use post::{File, FileKind, Post};
 
 use crate::Error;
 

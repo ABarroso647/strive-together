@@ -391,10 +391,7 @@ impl Sim {
                 let mut post = logged.post;
                 if let (Some((_, filename)), Some(&log_id)) = (image, logged.log_ids.first()) {
                     let bytes = self.seeded.photo_for(logged.users[0], log_id);
-                    post.files.push(File {
-                        name: filename,
-                        bytes,
-                    });
+                    post.files.push(File::link_preview(filename, bytes));
                 }
                 self.post(post);
             }

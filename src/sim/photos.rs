@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use image::{Rgb, RgbImage};
+use image::{ImageEncoder, Rgb, RgbImage};
 use imageproc::drawing::draw_filled_circle_mut;
 use imageproc::noise::gaussian_noise;
 use imageproc::pixelops::interpolate;
@@ -11,7 +11,11 @@ use rand::{RngExt, SeedableRng};
 
 use super::people::Persona;
 
-const SIZE: u32 = 128;
+const WIDTH: u32 = 600;
+const HEIGHT: u32 = 800;
+const BASE_WIDTH: u32 = 150;
+const BASE_HEIGHT: u32 = 200;
+const NOISE_SCALE: f64 = 45.0;
 const PALETTES: [[[u8; 3]; 4]; 6] = [
     [[26, 16, 48], [107, 37, 84], [224, 88, 62], [255, 205, 112]],
     [[10, 32, 28], [24, 78, 52], [94, 142, 70], [214, 233, 160]],
@@ -62,20 +66,24 @@ fn render(rng: &mut StdRng, palette: &[[u8; 3]; 4], seed: u64) -> RgbImage {
     let field = Fbm::<Perlin>::new(seed as u32)
         .set_octaves(4)
         .set_frequency(2.0);
-    let mut img = RgbImage::from_fn(SIZE, SIZE, |x, y| {
-        let n = field.get([x as f64 / 48.0, y as f64 / 48.0]);
-        shade(palette, (y as f64 / SIZE as f64 * 0.65 + n * 0.45) as f32)
+    let mut img = RgbImage::from_fn(BASE_WIDTH, BASE_HEIGHT, |x, y| {
+        let n = field.get([x as f64 / NOISE_SCALE, y as f64 / NOISE_SCALE]);
+        shade(
+            palette,
+            (y as f64 / BASE_HEIGHT as f64 * 0.65 + n * 0.45) as f32,
+        )
     });
     for _ in 0..rng.random_range(4..9) {
         let at = (
-            rng.random_range(0..SIZE as i32),
-            rng.random_range(0..SIZE as i32),
+            rng.random_range(0..BASE_WIDTH as i32),
+            rng.random_range(0..BASE_HEIGHT as i32),
         );
         let tint = shade(palette, rng.random_range(0.7..1.0));
-        draw_filled_circle_mut(&mut img, at, rng.random_range(8..26), tint);
+        draw_filled_circle_mut(&mut img, at, rng.random_range(9..28), tint);
     }
-    let img = imageproc::filter::gaussian_blur_f32(&img, rng.random_range(1.5..3.0));
-    gaussian_noise(&img, 0.0, 3.0, seed)
+    let img = imageproc::filter::gaussian_blur_f32(&img, rng.random_range(0.8..1.8));
+    let img = gaussian_noise(&img, 0.0, 6.0, seed);
+    image::imageops::resize(&img, WIDTH, HEIGHT, image::imageops::FilterType::Triangle)
 }
 
 pub(crate) fn generate(persona: Option<&Persona>, log_id: i64) -> Vec<u8> {
@@ -84,9 +92,14 @@ pub(crate) fn generate(persona: Option<&Persona>, log_id: i64) -> Vec<u8> {
     let mut rng = StdRng::seed_from_u64(seed);
     let palette = &PALETTES[rng.random_range(0..PALETTES.len())];
     let mut out = Vec::new();
-    image::DynamicImage::ImageRgb8(render(&mut rng, palette, seed))
-        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-        .expect("failed to encode seed photo");
+    let img = render(&mut rng, palette, seed);
+    image::codecs::png::PngEncoder::new_with_quality(
+        &mut out,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::NoFilter,
+    )
+    .write_image(img.as_raw(), WIDTH, HEIGHT, image::ExtendedColorType::Rgb8)
+    .expect("failed to encode seed photo");
     out
 }
 
@@ -105,7 +118,13 @@ mod tests {
                 let png = generate(Some(persona), log_id);
                 assert_eq!(png, generate(Some(persona), log_id));
                 assert!(seen.insert(png.clone()), "duplicate photo");
-                let img = image::load_from_memory(&png).unwrap().to_luma8();
+                let decoded = image::load_from_memory(&png).unwrap();
+                assert_eq!(
+                    (decoded.width(), decoded.height()),
+                    (600, 800),
+                    "photo is not phone-sized"
+                );
+                let img = decoded.to_luma8();
                 let values: Vec<f64> = img.pixels().map(|p| f64::from(p.0[0])).collect();
                 let mean = values.iter().sum::<f64>() / values.len() as f64;
                 let variance =

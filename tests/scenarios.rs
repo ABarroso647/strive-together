@@ -1,6 +1,7 @@
 #![cfg(feature = "sim")]
 
 use chrono::{DateTime, Utc};
+use gym_tracker_bot::core::FileKind;
 use gym_tracker_bot::db::gym::queries as q;
 use gym_tracker_bot::sim::testing::{at, mentioned, post_at};
 use gym_tracker_bot::sim::{Driver, Event, Sim, scenarios};
@@ -69,6 +70,7 @@ fn scenarios_run_their_scripts() {
     let (_, weekly) = post_at(&events, roll, "**Weekly Summary — Dec 20 to Dec 27**");
     assert_eq!(mentioned(&driver, &weekly.content), driver.users());
     assert_eq!(weekly.files[0].name, "weekly_summary.png");
+    assert_eq!(weekly.files[0].kind, FileKind::Attachment);
     assert_eq!(
         post_at(&events, roll, "**Szn 3 Stats — totals through Dec 27**")
             .1
@@ -113,6 +115,11 @@ fn scenarios_run_their_scripts() {
     let (_, push) = post_at(&events, 0, "💪 **push**");
     assert_eq!(push.react_with, ["🔥"]);
     assert_eq!(push.files[0].name, "incline.png");
+    assert!(
+        push.content
+            .contains("[📷](https://cdn.discordapp.com/attachments/")
+    );
+    assert_eq!(push.files[0].kind, FileKind::LinkPreview);
     let roll = rollover(&events);
     let (_, weekly) = post_at(&events, roll, "**Weekly Summary — Dec 20 to Dec 27**");
     assert_eq!(mentioned(&driver, &weekly.content), driver.users());
