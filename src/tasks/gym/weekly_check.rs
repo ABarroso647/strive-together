@@ -161,7 +161,7 @@ async fn post_rollover_with(
     http: &Http,
     data: &Data,
     guild_config: &GuildConfig,
-    rollover: impl FnOnce(&People) -> Result<Vec<Post>, Error>,
+    rollover: impl FnOnce(&People, chrono::DateTime<Utc>) -> Result<Vec<Post>, Error>,
     io: &impl VoteIo,
 ) -> Result<(), Error> {
     let guild_id = guild_config.guild_id;
@@ -204,9 +204,15 @@ mod tests {
                 q::get_guild_config(&conn, GUILD).unwrap().unwrap()
             };
             let io = FixedVoteIo::new(yes, no);
-            post_rollover_with(&Http::new("t"), &fx.data, &config, |_| Ok(Vec::new()), &io)
-                .await
-                .unwrap();
+            post_rollover_with(
+                &Http::new("t"),
+                &fx.data,
+                &config,
+                |_, _| Ok(Vec::new()),
+                &io,
+            )
+            .await
+            .unwrap();
             let conn = fx.data.db.conn();
             assert!(q::get_pending_disputes(&conn, GUILD).unwrap().is_empty());
             let left = q::get_disputed_users(&conn, &fx.posting.key).unwrap().len();

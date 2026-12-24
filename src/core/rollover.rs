@@ -159,7 +159,7 @@ mod tests {
     use super::*;
     use crate::db::gym::models::LoaStatus;
     use crate::db::gym::queries as q;
-    use crate::db::testing::{self, GUILD};
+    use crate::db::testing::{self, GUILD, LOGGED_AT};
     use std::collections::HashMap;
 
     #[test]
@@ -170,23 +170,11 @@ mod tests {
         q::initialize_activity_defaults(&conn, GUILD).unwrap();
         for uid in [10, 11] {
             for _ in 0..2 {
-                q::insert_log(&conn, GUILD, uid, period.id, "push", "2025-06-02T10:00:00Z")
-                    .unwrap();
+                q::insert_log(&conn, GUILD, uid, period.id, "push", LOGGED_AT).unwrap();
             }
         }
-        let loa = q::insert_loa_request(
-            &conn,
-            GUILD,
-            11,
-            "2025-06-01T00:00:00Z",
-            1,
-            99,
-            "2025-06-02T00:00:00Z",
-            &period.start_time,
-            &period.end_time,
-        )
-        .unwrap();
-        q::resolve_loa(&conn, loa, LoaStatus::Approved).unwrap();
+        let vote = testing::open_leave_request(&conn, 11, 500);
+        q::resolve_loa(&conn, vote.id, LoaStatus::Approved).unwrap();
         let archived = archive_period(&conn, GUILD, &period).unwrap();
         assert_eq!(archived.len(), 3);
         let results: HashMap<u64, _> = q::get_period_results(&conn, period.id)
