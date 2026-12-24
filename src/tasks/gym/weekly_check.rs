@@ -355,6 +355,7 @@ pub async fn rollover_period(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::gym::queries as q;
     use crate::db::testing::{self, GUILD, LOGGED_AT, VOTE_ENDS_AT};
 
     #[tokio::test]
@@ -363,28 +364,19 @@ mod tests {
         let data = crate::Data { db };
         let (config, period, key, id) = {
             let conn = data.db.conn();
-            queries::insert_log(&conn, GUILD, 1, period_id, "push", LOGGED_AT).unwrap();
-            let posting = queries::get_disputable_postings(&conn, GUILD)
-                .unwrap()
-                .remove(0);
+            q::insert_log(&conn, GUILD, 1, period_id, "push", LOGGED_AT).unwrap();
+            let posting = q::get_disputable_postings(&conn, GUILD).unwrap().remove(0);
             let key = posting.key.clone();
-            let id = queries::insert_dispute(&conn, &posting, 2, "t", 99, VOTE_ENDS_AT).unwrap();
-            (
-                queries::get_guild_config(&conn, GUILD).unwrap().unwrap(),
-                queries::get_current_period(&conn, GUILD).unwrap().unwrap(),
-                key,
-                id,
-            )
+            let id = q::insert_dispute(&conn, &posting, 2, "t", 99, VOTE_ENDS_AT).unwrap();
+            let config = q::get_guild_config(&conn, GUILD).unwrap().unwrap();
+            let period = q::get_current_period(&conn, GUILD).unwrap().unwrap();
+            (config, period, key, id)
         };
         settle_period(&Http::new("t"), &data, &config, &period, None, Some(None))
             .await
             .unwrap();
         let conn = data.db.conn();
-        assert!(
-            queries::get_pending_disputes(&conn, GUILD)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(q::get_pending_disputes(&conn, GUILD).unwrap().is_empty());
         let status: String = conn
             .query_row(
                 "SELECT status FROM gym_log_disputes WHERE id = ?",
@@ -393,6 +385,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(status, "kept");
-        assert_eq!(queries::get_disputed_users(&conn, &key).unwrap(), [1]);
+        assert_eq!(q::get_disputed_users(&conn, &key).unwrap(), [1]);
     }
 }

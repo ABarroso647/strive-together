@@ -64,13 +64,11 @@ pub(crate) mod testing {
     pub(crate) const LOGGED_AT: &str = "2025-06-02T10:00:00Z";
     pub(crate) const VOTE_ENDS_AT: &str = "2025-06-03T10:00:00Z";
 
-    fn base(configured: bool, users: &[(u64, i32)]) -> (Database, i64) {
+    pub(crate) fn configured_guild(users: &[(u64, i32)]) -> (Database, i64) {
         let db = Database::new(":memory:").unwrap();
         db.init_schema().unwrap();
         let conn = db.conn();
-        if configured {
-            q::insert_guild_config(&conn, GUILD, 99).unwrap();
-        }
+        q::insert_guild_config(&conn, GUILD, 99).unwrap();
         for &(user, goal) in users {
             q::insert_user(&conn, GUILD, user, goal).unwrap();
         }
@@ -80,14 +78,7 @@ pub(crate) mod testing {
     }
 
     pub(crate) fn guild_with_users(count: u64) -> (Database, i64) {
-        base(
-            false,
-            &(1..=count).map(|user| (user, 3)).collect::<Vec<_>>(),
-        )
-    }
-
-    pub(crate) fn configured_guild(users: &[(u64, i32)]) -> (Database, i64) {
-        base(true, users)
+        configured_guild(&(1..=count).map(|user| (user, 3)).collect::<Vec<_>>())
     }
 
     pub(crate) fn open_dispute(
