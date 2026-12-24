@@ -8,6 +8,7 @@ use tokio::time::Duration;
 use crate::Data;
 use crate::db::gym::models::{GuildConfig, Period};
 use crate::db::gym::queries;
+use crate::tasks::gym::votes::VoteIo;
 use crate::util::time::{
     get_period_end_time, get_period_start_time, parse_datetime, short_date_str,
 };
@@ -145,17 +146,16 @@ async fn check_and_rollover_periods(
 }
 
 pub(crate) async fn settle_period(
-    http: &Http,
+    io: &impl VoteIo,
     data: &Data,
     guild_config: &GuildConfig,
     period: &Period,
     new_period_start: Option<chrono::DateTime<Utc>>,
     new_period_season_override: Option<Option<i64>>,
-    offline: bool,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let guild_id = guild_config.guild_id;
 
-    super::votes::close_open_disputes(http, data, guild_id, offline).await?;
+    super::votes::close_open_disputes(data, guild_id, io).await?;
 
     // Gather per-user results
     let users_data = {
@@ -270,14 +270,14 @@ pub async fn rollover_period(
     new_period_season_override: Option<Option<i64>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let guild_id = guild_config.guild_id;
+    let io = super::votes::HttpVoteIo::new(http);
     let mentions = settle_period(
-        http,
+        &io,
         data,
         guild_config,
         period,
         new_period_start,
         new_period_season_override,
-        false,
     )
     .await?;
 
@@ -359,32 +359,39 @@ mod tests {
     use super::*;
     use crate::db::gym::queries as q;
     use crate::db::testing::{GUILD, dispute_fixture, status};
+    use crate::tasks::gym::votes::FixedVoteIo;
 
     #[tokio::test]
     async fn settle_period_closes_pending_disputes() {
-        let fx = dispute_fixture(&[1], &[1], 555);
-        let (config, period) = {
+        for (yes, no, removed) in [(2, 0, true), (1, 1, false)] {
+            let fx = dispute_fixture(&[1, 2, 3], &[1], 555);
+            let (config, period) = {
+                let conn = fx.data.db.conn();
+                (
+                    q::get_guild_config(&conn, GUILD).unwrap().unwrap(),
+                    q::get_current_period(&conn, GUILD).unwrap().unwrap(),
+                )
+            };
+            let io = FixedVoteIo::new(yes, no);
+            settle_period(&io, &fx.data, &config, &period, None, Some(None))
+                .await
+                .unwrap();
             let conn = fx.data.db.conn();
-            (
-                q::get_guild_config(&conn, GUILD).unwrap().unwrap(),
-                q::get_current_period(&conn, GUILD).unwrap().unwrap(),
-            )
-        };
-        settle_period(
-            &Http::new("t"),
-            &fx.data,
-            &config,
-            &period,
-            None,
-            Some(None),
-            true,
-        )
-        .await
-        .unwrap();
-        let conn = fx.data.db.conn();
-        assert!(q::get_pending_disputes(&conn, GUILD).unwrap().is_empty());
-        assert_eq!(q::get_disputed_users(&conn, &fx.posting.key).unwrap(), [1]);
-        drop(conn);
-        assert_eq!(status(&fx.data, "gym_log_disputes", fx.vote.id), "kept");
+            assert!(q::get_pending_disputes(&conn, GUILD).unwrap().is_empty());
+            let left = q::get_disputed_users(&conn, &fx.posting.key).unwrap().len();
+            assert_eq!(left, usize::from(!removed), "yes={yes} no={no}");
+            drop(conn);
+            assert_eq!(
+                status(&fx.data, "gym_log_disputes", fx.vote.id),
+                if removed { "removed" } else { "kept" }
+            );
+            let sent = io.announced();
+            let phrase = if removed {
+                "Workout Removed"
+            } else {
+                "Workout Kept"
+            };
+            assert!(sent.iter().any(|reply| reply.contains(phrase)), "{sent:?}");
+        }
     }
 }

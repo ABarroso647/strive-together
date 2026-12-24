@@ -2,6 +2,8 @@ use chrono::Utc;
 use poise::serenity_prelude::{self as serenity, ChannelId, Http, MessageId, ReactionType};
 use rusqlite::Connection;
 use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use tokio::time::{self, Duration};
 
@@ -22,7 +24,7 @@ pub enum ReactionChange {
 const VOTE_EMOJIS: [&str; 2] = ["✅", "❌"];
 
 #[derive(Debug, Default, Clone, Copy)]
-struct Tally {
+pub(crate) struct Tally {
     yes: usize,
     no: usize,
 }
@@ -45,6 +47,88 @@ impl Tally {
         self.yes * 2 > voters
             || self.no * 2 > voters
             || (voters > 0 && self.yes + self.no == voters)
+    }
+}
+
+pub(crate) trait VoteIo {
+    fn tally<'a>(
+        &'a self,
+        vote: &'a VoteRecord,
+        voters: &'a [u64],
+    ) -> Pin<Box<dyn Future<Output = Tally> + Send + 'a>>;
+    fn announce<'a>(
+        &'a self,
+        vote: &'a VoteRecord,
+        reply: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
+}
+
+pub(crate) struct HttpVoteIo<'a>(&'a Http);
+
+impl<'a> HttpVoteIo<'a> {
+    pub(crate) fn new(http: &'a Http) -> Self {
+        Self(http)
+    }
+}
+
+impl VoteIo for HttpVoteIo<'_> {
+    fn tally<'a>(
+        &'a self,
+        vote: &'a VoteRecord,
+        voters: &'a [u64],
+    ) -> Pin<Box<dyn Future<Output = Tally> + Send + 'a>> {
+        Box::pin(tally(self.0, vote, voters))
+    }
+
+    fn announce<'a>(
+        &'a self,
+        vote: &'a VoteRecord,
+        reply: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
+        Box::pin(send_reply(self.0, vote, reply))
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct FixedVoteIo {
+    tally: Tally,
+    announced: std::sync::Mutex<Vec<String>>,
+}
+
+#[cfg(test)]
+impl FixedVoteIo {
+    pub(crate) fn new(yes: usize, no: usize) -> Self {
+        Self {
+            tally: Tally { yes, no },
+            announced: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn announced(&self) -> Vec<String> {
+        self.announced.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+impl VoteIo for FixedVoteIo {
+    fn tally<'a>(
+        &'a self,
+        _vote: &'a VoteRecord,
+        _voters: &'a [u64],
+    ) -> Pin<Box<dyn Future<Output = Tally> + Send + 'a>> {
+        let tally = self.tally;
+        Box::pin(async move { tally })
+    }
+
+    fn announce<'a>(
+        &'a self,
+        _vote: &'a VoteRecord,
+        reply: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
+        Box::pin(async move {
+            self.announced.lock().unwrap().push(reply);
+            Ok(())
+        })
     }
 }
 
@@ -288,40 +372,45 @@ pub async fn handle_vote_reaction(
 }
 
 pub async fn close_vote(http: &Http, data: &Data, vote: &VoteRecord) -> Result<(), Error> {
+    close_vote_with(data, vote, &HttpVoteIo::new(http)).await
+}
+
+async fn close_vote_with(data: &Data, vote: &VoteRecord, io: &impl VoteIo) -> Result<(), Error> {
     let voters = vote.voters(&data.db.conn())?;
-    let tally = tally(http, vote, &voters).await;
-    resolve(http, data, vote, tally).await
+    let tally = io.tally(vote, &voters).await;
+    if let Some(text) = resolve_vote(data, vote, tally)? {
+        io.announce(vote, text).await?;
+    }
+    Ok(())
+}
+
+async fn send_reply(http: &Http, vote: &VoteRecord, text: String) -> Result<(), Error> {
+    ChannelId::new(vote.channel_id)
+        .send_message(http, serenity::CreateMessage::new().content(text))
+        .await?;
+    Ok(())
 }
 
 async fn resolve(http: &Http, data: &Data, vote: &VoteRecord, tally: Tally) -> Result<(), Error> {
     if let Some(text) = resolve_vote(data, vote, tally)? {
-        ChannelId::new(vote.channel_id)
-            .send_message(http, serenity::CreateMessage::new().content(text))
-            .await?;
+        send_reply(http, vote, text).await?;
     }
     Ok(())
 }
 
 pub async fn close_open_disputes(
-    http: &Http,
     data: &Data,
     guild_id: u64,
-    offline: bool,
+    io: &impl VoteIo,
 ) -> Result<(), Error> {
     let disputes = queries::get_pending_disputes(&data.db.conn(), guild_id)?;
-    if offline {
-        for vote in disputes {
-            resolve_vote(data, &vote, Tally::default())?;
-        }
-    } else {
-        close_all(http, data, disputes.into_iter()).await;
-    }
+    close_all(data, disputes.into_iter(), io).await;
     Ok(())
 }
 
-async fn close_all(http: &Http, data: &Data, votes: impl Iterator<Item = VoteRecord>) {
+async fn close_all(data: &Data, votes: impl Iterator<Item = VoteRecord>, io: &impl VoteIo) {
     for vote in votes {
-        if let Err(e) = close_vote(http, data, &vote).await {
+        if let Err(e) = close_vote_with(data, &vote, io).await {
             tracing::error!("Failed to close vote {:?}: {}", vote, e);
         }
     }
@@ -348,7 +437,7 @@ pub fn start_vote_check_task(http: Arc<Http>, data: Arc<Data>) {
 async fn close_expired_votes(http: &Http, data: &Data) -> Result<(), Error> {
     let now = format_datetime(&Utc::now());
     let votes = queries::get_expired_pending_votes(&data.db.conn(), &now)?;
-    close_all(http, data, votes.into_iter()).await;
+    close_all(data, votes.into_iter(), &HttpVoteIo::new(http)).await;
     Ok(())
 }
 
