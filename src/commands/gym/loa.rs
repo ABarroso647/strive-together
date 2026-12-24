@@ -1,11 +1,12 @@
+use crate::db::gym::models::VoteTable;
 use crate::db::gym::queries;
-use crate::tasks::gym::votes::{VOTE_HOURS, Vote, add_vote_reactions, close_vote};
+use crate::tasks::gym::votes::{VOTE_HOURS, close_vote, post_vote_message};
 use crate::util::loa;
 use crate::util::mention::join_comma;
 use crate::util::time::{format_datetime, format_utc_short, parse_datetime};
 use crate::{Data, Error};
 use chrono::{Duration, NaiveDate, TimeZone, Utc};
-use poise::serenity_prelude::{self as serenity, ChannelId};
+use poise::serenity_prelude::{self as serenity};
 
 type Context<'a> = poise::Context<'a, Data, Error>;
 
@@ -334,15 +335,8 @@ pub async fn loa_request(ctx: poise::ApplicationContext<'_, Data, Error>) -> Res
         vote_ends_unix
     );
 
-    let channel = ChannelId::new(db_result.channel_id);
-    let vote_msg = channel
-        .send_message(
-            ctx.serenity_context,
-            serenity::CreateMessage::new().content(vote_content),
-        )
-        .await?;
-
-    add_vote_reactions(ctx.serenity_context, &vote_msg).await?;
+    let vote_msg =
+        post_vote_message(ctx.serenity_context(), db_result.channel_id, vote_content).await?;
 
     // --- Persist ---
     let loa_start_str = format_datetime(&loa_start);
@@ -361,7 +355,7 @@ pub async fn loa_request(ctx: poise::ApplicationContext<'_, Data, Error>) -> Res
             &loa_start_str,
             &loa_end_str,
         )?;
-        queries::set_loa_vote_message(&conn, id, vote_msg.id.get())?;
+        queries::set_vote_message(&conn, VoteTable::Loa, id, vote_msg.id.get())?;
         id
     };
 
@@ -405,7 +399,7 @@ pub async fn loa_resolve(
         }
     };
 
-    close_vote(&ctx.serenity_context().http, ctx.data(), &Vote::Loa(loa)).await?;
+    close_vote(&ctx.serenity_context().http, ctx.data(), &loa).await?;
 
     ctx.say("LOA vote resolved.").await?;
     Ok(())

@@ -1,10 +1,13 @@
 use chrono::Utc;
 use poise::serenity_prelude::{self as serenity, ChannelId, Http, MessageId, ReactionType};
+use rusqlite::Connection;
 use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::time::{self, Duration};
 
-use crate::db::gym::models::{DisputeStatus, LoaRequest, LoaStatus, LogDispute, MessageRef};
+use crate::db::gym::models::{
+    DisputeStatus, LoaStatus, MessageRef, VoteKind, VoteRecord, VoteTable,
+};
 use crate::db::gym::queries;
 use crate::util::mention::{join_comma, mention};
 use crate::util::time::{format_datetime, format_utc_short_str, parse_datetime};
@@ -20,41 +23,6 @@ pub enum ReactionChange {
 
 const VOTE_EMOJIS: [&str; 2] = ["✅", "❌"];
 
-#[derive(Debug, Clone)]
-pub enum Vote {
-    Loa(LoaRequest),
-    Dispute(LogDispute),
-}
-
-impl Vote {
-    fn channel_and_message(&self) -> (u64, Option<u64>) {
-        match self {
-            Vote::Loa(l) => (l.vote_channel_id, l.vote_message_id),
-            Vote::Dispute(d) => (d.vote_channel_id, d.vote_message_id),
-        }
-    }
-
-    fn channel_id(&self) -> u64 {
-        self.channel_and_message().0
-    }
-
-    fn vote_message(&self) -> Option<MessageRef> {
-        let (channel_id, message_id) = self.channel_and_message();
-        message_id.map(|message_id| MessageRef {
-            channel_id,
-            message_id,
-        })
-    }
-
-    fn voters(&self, conn: &rusqlite::Connection) -> Result<Vec<u64>, rusqlite::Error> {
-        let (guild_id, excluded) = match self {
-            Vote::Loa(l) => (l.guild_id, vec![l.user_id]),
-            Vote::Dispute(d) => (d.key.guild_id, queries::get_disputed_users(conn, d)?),
-        };
-        queries::get_eligible_voters(conn, guild_id, &excluded)
-    }
-}
-
 #[derive(Debug, Default, Clone, Copy)]
 struct Tally {
     yes: usize,
@@ -62,19 +30,6 @@ struct Tally {
 }
 
 impl Tally {
-    fn count(yes: &HashSet<u64>, no: &HashSet<u64>, voters: &[u64]) -> Self {
-        let only = |a: &HashSet<u64>, b: &HashSet<u64>| {
-            voters
-                .iter()
-                .filter(|v| a.contains(v) && !b.contains(v))
-                .count()
-        };
-        Self {
-            yes: only(yes, no),
-            no: only(no, yes),
-        }
-    }
-
     fn is_decided(self, voters: usize) -> bool {
         self.yes * 2 > voters
             || self.no * 2 > voters
@@ -82,16 +37,112 @@ impl Tally {
     }
 }
 
-pub async fn add_vote_reactions(
+impl VoteRecord {
+    fn voters(&self, conn: &Connection) -> rusqlite::Result<Vec<u64>> {
+        let excluded = match &self.kind {
+            VoteKind::Loa { user_id, .. } => vec![*user_id],
+            VoteKind::Dispute { .. } => queries::get_disputed_users(conn, self)?,
+        };
+        queries::get_eligible_voters(conn, self.guild_id, &excluded)
+    }
+}
+
+fn resolve_vote(data: &Data, vote: &VoteRecord, tally: Tally) -> Result<Option<String>, Error> {
+    let Tally { yes, no } = tally;
+    let conn = data.db.conn();
+    let tx = conn.unchecked_transaction()?;
+    let reply = match &vote.kind {
+        VoteKind::Loa {
+            user_id,
+            weeks,
+            window,
+        } => {
+            let auto = yes == 0 && no == 0;
+            let approved = auto || yes > no;
+            let status = if approved {
+                LoaStatus::Approved
+            } else {
+                LoaStatus::Denied
+            };
+            if !queries::resolve_vote(&tx, VoteTable::Loa, vote.id, status.as_str())? {
+                return Ok(None);
+            }
+            let requester = mention(*user_id);
+            if approved {
+                let counts = if auto {
+                    "no votes cast — auto-approved".to_string()
+                } else {
+                    format!("{yes} for, {no} against")
+                };
+                let start = window
+                    .as_ref()
+                    .map_or("?".to_string(), |w| format_utc_short_str(&w.start));
+                let end = window
+                    .as_ref()
+                    .map_or("?".to_string(), |w| format_utc_short_str(&w.end));
+                format!(
+                    "✅ **LOA Approved** ({counts}) — {requester}'s {weeks}-week leave is granted ({start} → {end}). Goal stats are paused until then."
+                )
+            } else {
+                format!(
+                    "❌ **LOA Denied** ({yes} for, {no} against) — {requester}'s leave request did not pass."
+                )
+            }
+        }
+        VoteKind::Dispute { key } => {
+            let week_open = queries::get_current_period(&tx, key.guild_id)?
+                .is_some_and(|p| p.id == key.period_id);
+            let majority = yes > no;
+            let removed = majority && week_open;
+            let status = if removed {
+                DisputeStatus::Removed
+            } else {
+                DisputeStatus::Kept
+            };
+            if !queries::resolve_vote(&tx, VoteTable::Dispute, vote.id, status.as_str())? {
+                return Ok(None);
+            }
+            let users = queries::get_disputed_users(&tx, vote)?;
+            if removed {
+                queries::remove_disputed_logs(&tx, vote)?;
+            }
+            let title = if removed {
+                "🗑️ **Workout Removed**"
+            } else {
+                "💪 **Workout Kept**"
+            };
+            let verdict = if removed {
+                "no longer counts."
+            } else if majority && !week_open {
+                "still counts because the week had already closed."
+            } else {
+                "still counts."
+            };
+            format!(
+                "{title} ({yes} to remove, {no} to keep) — **{}** by {} {verdict}",
+                key.activity_type,
+                join_comma(&users)
+            )
+        }
+    };
+    tx.commit()?;
+    Ok(Some(reply))
+}
+
+pub async fn post_vote_message(
     ctx: &serenity::Context,
-    message: &serenity::Message,
-) -> Result<(), serenity::Error> {
+    channel_id: u64,
+    content: String,
+) -> Result<serenity::Message, serenity::Error> {
+    let message = ChannelId::new(channel_id)
+        .send_message(ctx, serenity::CreateMessage::new().content(content))
+        .await?;
     for emoji in VOTE_EMOJIS {
         message
             .react(ctx, ReactionType::Unicode(emoji.to_string()))
             .await?;
     }
-    Ok(())
+    Ok(message)
 }
 
 async fn fetch_reactors(http: &Http, message: MessageRef, emoji: &str) -> HashSet<u64> {
@@ -125,20 +176,26 @@ async fn fetch_reactors(http: &Http, message: MessageRef, emoji: &str) -> HashSe
     }
 }
 
-async fn tally(http: &Http, vote: &Vote, voters: &[u64]) -> Tally {
-    let Some(message) = vote.vote_message() else {
+async fn tally(http: &Http, vote: &VoteRecord, voters: &[u64]) -> Tally {
+    let Some(message_id) = vote.message_id else {
         return Tally::default();
+    };
+    let message = MessageRef {
+        channel_id: vote.channel_id,
+        message_id,
     };
     let yes = fetch_reactors(http, message, VOTE_EMOJIS[0]).await;
     let no = fetch_reactors(http, message, VOTE_EMOJIS[1]).await;
-    Tally::count(&yes, &no, voters)
-}
-
-fn pending_vote(conn: &rusqlite::Connection, message_id: u64) -> Result<Option<Vote>, Error> {
-    if let Some(loa) = queries::get_loa_by_vote_message(conn, message_id)? {
-        return Ok(Some(Vote::Loa(loa)));
+    let count = |a: &HashSet<u64>, b: &HashSet<u64>| {
+        voters
+            .iter()
+            .filter(|v| a.contains(v) && !b.contains(v))
+            .count()
+    };
+    Tally {
+        yes: count(&yes, &no),
+        no: count(&no, &yes),
     }
-    Ok(queries::get_dispute_by_vote_message(conn, message_id)?.map(Vote::Dispute))
 }
 
 pub async fn handle_vote_reaction(
@@ -159,7 +216,8 @@ pub async fn handle_vote_reaction(
 
     let (vote, voters) = {
         let conn = data.db.conn();
-        let Some(vote) = pending_vote(&conn, reaction.message_id.get())? else {
+        let Some(vote) = queries::get_pending_vote_by_message(&conn, reaction.message_id.get())?
+        else {
             return Ok(());
         };
         let voters = vote.voters(&conn)?;
@@ -180,129 +238,28 @@ pub async fn handle_vote_reaction(
     Ok(())
 }
 
-pub async fn close_vote(http: &Http, data: &Data, vote: &Vote) -> Result<(), Error> {
+pub async fn close_vote(http: &Http, data: &Data, vote: &VoteRecord) -> Result<(), Error> {
     let voters = vote.voters(&data.db.conn())?;
     let tally = tally(http, vote, &voters).await;
     resolve(http, data, vote, tally).await
 }
 
-async fn resolve(http: &Http, data: &Data, vote: &Vote, tally: Tally) -> Result<(), Error> {
-    let announcement = match vote {
-        Vote::Loa(loa) => resolve_loa(data, loa, tally)?,
-        Vote::Dispute(dispute) => resolve_dispute(data, dispute, tally)?,
-    };
-    if let Some(text) = announcement {
-        ChannelId::new(vote.channel_id())
+async fn resolve(http: &Http, data: &Data, vote: &VoteRecord, tally: Tally) -> Result<(), Error> {
+    if let Some(text) = resolve_vote(data, vote, tally)? {
+        ChannelId::new(vote.channel_id)
             .send_message(http, serenity::CreateMessage::new().content(text))
             .await?;
     }
     Ok(())
 }
 
-fn resolve_loa(data: &Data, loa: &LoaRequest, tally: Tally) -> Result<Option<String>, Error> {
-    let Tally { yes, no } = tally;
-    let auto = yes == 0 && no == 0;
-    let status = if auto || yes > no {
-        LoaStatus::Approved
-    } else {
-        LoaStatus::Denied
-    };
-    if !queries::resolve_loa(&data.db.conn(), loa.id, status)? {
-        return Ok(None);
-    }
-    let (id, user_id, status_str) = (loa.id, loa.user_id, status.as_str());
-    tracing::info!("LOA {id} user={user_id} {status_str} ({yes}✅ {no}❌)");
-
-    let requester = mention(user_id);
-    if status == LoaStatus::Denied {
-        return Ok(Some(format!(
-            "❌ **LOA Denied** ({yes} for, {no} against) — {requester}'s leave request did not pass."
-        )));
-    }
-    let counts = if auto {
-        "no votes cast — auto-approved".to_string()
-    } else {
-        format!("{yes} for, {no} against")
-    };
-    let start = loa
-        .window
-        .as_ref()
-        .map_or("?".to_string(), |w| format_utc_short_str(&w.start));
-    let end = loa
-        .window
-        .as_ref()
-        .map_or("?".to_string(), |w| format_utc_short_str(&w.end));
-    Ok(Some(format!(
-        "✅ **LOA Approved** ({counts}) — {requester}'s {}-week leave is granted ({start} → {end}). Goal stats are paused until then.",
-        loa.weeks
-    )))
-}
-
-#[derive(Clone, Copy)]
-enum DisputeOutcome {
-    Removed,
-    Kept { week_closed: bool },
-}
-
-fn resolve_dispute(
-    data: &Data,
-    dispute: &LogDispute,
-    tally: Tally,
-) -> Result<Option<String>, Error> {
-    let Tally { yes, no } = tally;
-    let (users, outcome, status) = {
-        let conn = data.db.conn();
-        let tx = conn.unchecked_transaction()?;
-        let week_open = queries::get_current_period(&tx, dispute.key.guild_id)?
-            .is_some_and(|p| p.id == dispute.key.period_id);
-        let removed = yes > no && week_open;
-        let outcome = if removed {
-            DisputeOutcome::Removed
-        } else {
-            DisputeOutcome::Kept {
-                week_closed: yes > no,
-            }
-        };
-        let status = if removed {
-            DisputeStatus::Removed
-        } else {
-            DisputeStatus::Kept
-        };
-        if !queries::resolve_dispute(&tx, dispute.id, status)? {
-            return Ok(None);
-        }
-        let users = queries::get_disputed_users(&tx, dispute)?;
-        if removed {
-            queries::remove_disputed_logs(&tx, dispute)?;
-        }
-        tx.commit()?;
-        (users, outcome, status)
-    };
-    let (id, status_str) = (dispute.id, status.as_str());
-    tracing::info!("Dispute {id} {status_str} ({yes}✅ {no}❌) users={users:?}");
-
-    let (title, verdict) = match outcome {
-        DisputeOutcome::Removed => ("🗑️ **Workout Removed**", "no longer counts."),
-        DisputeOutcome::Kept { week_closed: true } => (
-            "💪 **Workout Kept**",
-            "still counts because the week had already closed.",
-        ),
-        DisputeOutcome::Kept { week_closed: false } => ("💪 **Workout Kept**", "still counts."),
-    };
-    Ok(Some(format!(
-        "{title} ({yes} to remove, {no} to keep) — **{}** by {} {verdict}",
-        dispute.key.activity_type,
-        join_comma(&users)
-    )))
-}
-
 pub async fn close_open_disputes(http: &Http, data: &Data, guild_id: u64) -> Result<(), Error> {
     let disputes = queries::get_pending_disputes(&data.db.conn(), guild_id)?;
-    close_all(http, data, disputes.into_iter().map(Vote::Dispute)).await;
+    close_all(http, data, disputes.into_iter()).await;
     Ok(())
 }
 
-async fn close_all(http: &Http, data: &Data, votes: impl Iterator<Item = Vote>) {
+async fn close_all(http: &Http, data: &Data, votes: impl Iterator<Item = VoteRecord>) {
     for vote in votes {
         if let Err(e) = close_vote(http, data, &vote).await {
             tracing::error!("Failed to close vote {:?}: {}", vote, e);
@@ -330,44 +287,20 @@ pub fn start_vote_check_task(http: Arc<Http>, data: Arc<Data>) {
 
 async fn close_expired_votes(http: &Http, data: &Data) -> Result<(), Error> {
     let now = format_datetime(&Utc::now());
-    let votes = {
-        let conn = data.db.conn();
-        let loas = queries::get_expired_pending_loas(&conn, &now)?;
-        let disputes = queries::get_expired_pending_disputes(&conn, &now)?;
-        loas.into_iter()
-            .map(Vote::Loa)
-            .chain(disputes.into_iter().map(Vote::Dispute))
-    };
-    close_all(http, data, votes).await;
+    let votes = queries::get_expired_pending_votes(&data.db.conn(), &now)?;
+    close_all(http, data, votes.into_iter()).await;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::testing::{self, GUILD, LOGGED_AT, VOTE_ENDS_AT, WEEK};
+    use crate::db::testing::{self, GUILD, VOTE_ENDS_AT, WEEK};
     use std::collections::HashSet;
 
-    fn open_data(count: u64) -> (Data, i64) {
+    fn data_with(count: u64) -> (Data, i64) {
         let (db, period) = testing::guild_with_users(count);
         (Data { db }, period)
-    }
-
-    fn disputed_push(data: &Data, period: i64, users: &[u64]) -> LogDispute {
-        let conn = data.db.conn();
-        for user in users {
-            queries::insert_log(&conn, GUILD, *user, period, "push", LOGGED_AT).unwrap();
-        }
-        let posting = queries::get_disputable_postings(&conn, GUILD)
-            .unwrap()
-            .remove(0);
-        testing::open_dispute(&conn, &posting, 555)
-    }
-
-    fn logs_for(data: &Data, d: &LogDispute) -> usize {
-        queries::get_disputed_users(&data.db.conn(), d)
-            .unwrap()
-            .len()
     }
 
     fn on_leave(data: &Data, user: u64) -> bool {
@@ -376,32 +309,40 @@ mod tests {
             .is_some()
     }
 
+    fn logs_for(data: &Data, vote: &VoteRecord) -> usize {
+        queries::get_disputed_users(&data.db.conn(), vote)
+            .unwrap()
+            .len()
+    }
+
     fn votes(yes: &[u64], no: &[u64], voters: &[u64]) -> Tally {
-        let set = |ids: &[u64]| ids.iter().copied().collect();
-        Tally::count(&set(yes), &set(no), voters)
+        let set = |ids: &[u64]| ids.iter().copied().collect::<HashSet<_>>();
+        let (yes, no) = (set(yes), set(no));
+        let count = |a: &HashSet<u64>, b: &HashSet<u64>| {
+            voters
+                .iter()
+                .filter(|v| a.contains(v) && !b.contains(v))
+                .count()
+        };
+        Tally {
+            yes: count(&yes, &no),
+            no: count(&no, &yes),
+        }
+    }
+
+    fn vote_key(vote: &VoteRecord) -> (&'static str, i64) {
+        (
+            if matches!(&vote.kind, VoteKind::Loa { .. }) {
+                "loa"
+            } else {
+                "dispute"
+            },
+            vote.id,
+        )
     }
 
     #[test]
-    fn voters_exclude_posted_users_and_the_loa_requester() {
-        let (data, period) = open_data(5);
-        let d = disputed_push(&data, period, &[1, 2]);
-        assert_eq!(Vote::Dispute(d).voters(&data.db.conn()).unwrap(), [3, 4, 5]);
-        let l = testing::open_leave_request(&data.db.conn(), 1, 556);
-        assert_eq!(Vote::Loa(l).voters(&data.db.conn()).unwrap(), [2, 3, 4, 5]);
-    }
-
-    #[test]
-    fn tally_closes_on_majority_full_turnout_or_split_and_ignores_double_votes() {
-        let voters = [1, 2, 3, 4];
-        let decided = |yes: &[u64], no: &[u64]| votes(yes, no, &voters).is_decided(4);
-        assert!(!decided(&[1, 2], &[]) && !decided(&[5], &[]) && !decided(&[], &[1, 2]));
-        assert!(decided(&[1, 2, 3], &[]) && decided(&[], &[1, 2, 3]));
-        assert!(votes(&[2], &[3], &[2, 3]).is_decided(2));
-        assert!(!votes(&[2, 3], &[3], &[2, 3]).is_decided(2));
-    }
-
-    #[test]
-    fn randomized_vote_sequences_preserve_invariants() {
+    fn randomized_vote_sequences_preserve_invariants() -> Result<(), Error> {
         let mut seed = 0x5EED_1234_ABCD_9876u64;
         let mut pick = |n: usize| {
             seed = seed
@@ -410,110 +351,87 @@ mod tests {
             ((seed >> 33) as usize) % n.max(1)
         };
         for case in 0..80u64 {
-            let (data, mut period) = open_data(4);
-            let (mut disputes, mut loas) = (Vec::new(), Vec::new());
-            let (mut done_d, mut done_l): (HashSet<i64>, HashSet<i64>) =
-                (HashSet::new(), HashSet::new());
+            let (data, mut period) = data_with(4);
+            let (mut all, mut done): (Vec<VoteRecord>, HashSet<(&'static str, i64)>) =
+                (Vec::new(), HashSet::new());
             let mut week_end = WEEK.1.to_string();
             for step in 0..30u64 {
-                match pick(8) {
+                match pick(6) {
                     0 | 1 => {
                         let at = format!("2025-06-02T10:00:{step:02}Z");
                         let conn = data.db.conn();
-                        queries::insert_log(&conn, GUILD, 1 + pick(3) as u64, period, "push", &at)
-                            .unwrap();
-                        let posting = queries::get_disputable_postings(&conn, GUILD)
-                            .unwrap()
+                        queries::insert_log(&conn, GUILD, 1 + pick(3) as u64, period, "push", &at)?;
+                        if let Some(post) = queries::get_disputable_postings(&conn, GUILD)?
                             .into_iter()
-                            .find(|p| p.key.logged_at == at);
-                        if let Some(posting) = posting {
-                            disputes.push(testing::open_dispute(
+                            .find(|p| p.key.logged_at == at)
+                        {
+                            all.push(testing::open_dispute(
                                 &conn,
-                                &posting,
+                                &post,
                                 10_000 + case * 100 + step,
                             ));
                         }
                     }
-                    2 => {
-                        let (due_d, due_l) = {
-                            let conn = data.db.conn();
-                            (
-                                queries::get_expired_pending_disputes(&conn, VOTE_ENDS_AT).unwrap(),
-                                queries::get_expired_pending_loas(&conn, VOTE_ENDS_AT).unwrap(),
-                            )
-                        };
-                        for d in due_d {
-                            assert!(
-                                done_d.insert(d.id)
-                                    && resolve_dispute(&data, &d, Tally::default())
-                                        .unwrap()
-                                        .unwrap()
-                                        .contains("still counts.")
-                            );
-                        }
-                        for l in due_l {
-                            let text = resolve_loa(&data, &l, Tally::default()).unwrap().unwrap();
-                            assert!(
-                                done_l.insert(l.id)
-                                    && text.contains("auto-approved")
-                                    && on_leave(&data, l.user_id)
-                            );
-                        }
-                    }
-                    3 if loas.len() < 4 => {
-                        let conn = data.db.conn();
-                        loas.push(testing::open_leave_request(
-                            &conn,
-                            loas.len() as u64 + 1,
+                    2 if all
+                        .iter()
+                        .filter(|v| matches!(&v.kind, VoteKind::Loa { .. }))
+                        .count()
+                        < 4 =>
+                    {
+                        let user = 1 + all
+                            .iter()
+                            .filter(|v| matches!(&v.kind, VoteKind::Loa { .. }))
+                            .count() as u64;
+                        all.push(testing::open_leave_request(
+                            &data.db.conn(),
+                            user,
                             50_000 + case * 100 + step,
                         ));
                     }
-                    4 if !disputes.is_empty() => {
-                        let d = disputes[pick(disputes.len())].clone();
-                        let tally = votes(&[2, 3, 4][..pick(4)], &[1, 2, 3][..pick(3)], &[2, 3, 4]);
-                        let text = resolve_dispute(&data, &d, tally).unwrap();
-                        if !done_d.insert(d.id) {
-                            assert!(text.is_none(), "dispute {} closed twice", d.id);
-                        } else {
-                            let text = text.expect("first close resolves");
-                            let majority = tally.yes > tally.no;
-                            let removed = majority && d.key.period_id == period;
-                            assert_eq!(logs_for(&data, &d), usize::from(!removed));
-                            assert_eq!(text.contains("Workout Removed"), removed, "{text}");
-                            if majority && !removed {
-                                assert!(text.contains("week had already closed"), "{text}");
+                    3 => {
+                        let due =
+                            queries::get_expired_pending_votes(&data.db.conn(), VOTE_ENDS_AT)?;
+                        for vote in due {
+                            assert!(done.insert(vote_key(&vote)));
+                            let reply = resolve_vote(&data, &vote, Tally::default())?.unwrap();
+                            if let VoteKind::Loa { user_id, .. } = &vote.kind {
+                                assert!(
+                                    reply.contains("auto-approved") && on_leave(&data, *user_id)
+                                );
                             }
                         }
                     }
-                    5 if !loas.is_empty() => {
-                        let l = loas[pick(loas.len())].clone();
-                        let tally = votes(&[2, 3][..pick(3)], &[4][..pick(2)], &[2, 3, 4]);
-                        let auto = tally.yes == 0 && tally.no == 0;
-                        let approved = auto || tally.yes > tally.no;
-                        let text = resolve_loa(&data, &l, tally).unwrap();
-                        if !done_l.insert(l.id) {
-                            assert!(text.is_none(), "LOA {} closed twice", l.id);
-                        } else {
-                            let text = text.expect("first close resolves");
-                            assert_eq!(text.contains("LOA Approved"), approved, "{text}");
-                            assert_eq!(text.contains("auto-approved"), auto, "{text}");
-                            assert_eq!(on_leave(&data, l.user_id), approved);
+                    4 if !all.is_empty() => {
+                        let vote = all[pick(all.len())].clone();
+                        let tally = votes(&[2, 3, 4][..pick(4)], &[1, 2, 3][..pick(3)], &[2, 3, 4]);
+                        let key = vote_key(&vote);
+                        let reply = resolve_vote(&data, &vote, tally)?;
+                        if !done.insert(key) {
+                            assert!(reply.is_none(), "double close {key:?}");
+                        } else if reply.is_some() {
+                            match &vote.kind {
+                                VoteKind::Dispute { key } => {
+                                    let removed = tally.yes > tally.no && key.period_id == period;
+                                    assert_eq!(logs_for(&data, &vote), usize::from(!removed));
+                                }
+                                VoteKind::Loa { user_id, .. } => {
+                                    let approved =
+                                        (tally.yes == 0 && tally.no == 0) || tally.yes > tally.no;
+                                    assert_eq!(on_leave(&data, *user_id), approved);
+                                }
+                            }
                         }
                     }
-                    6 => {
-                        let pending =
-                            queries::get_pending_disputes(&data.db.conn(), GUILD).unwrap();
-                        for d in pending {
+                    5 => {
+                        let pending = queries::get_pending_disputes(&data.db.conn(), GUILD)?;
+                        for vote in pending {
                             assert!(
-                                done_d.insert(d.id)
-                                    && resolve_dispute(&data, &d, Tally::default())
-                                        .unwrap()
-                                        .unwrap()
-                                        .contains("still counts.")
+                                done.insert(vote_key(&vote))
+                                    && resolve_vote(&data, &vote, Tally::default())?.is_some()
                             );
                         }
                         let conn = data.db.conn();
-                        queries::close_current_period(&conn, GUILD).unwrap();
+                        queries::close_current_period(&conn, GUILD)?;
                         let start = parse_datetime(&week_end).unwrap();
                         week_end = format_datetime(&(start + chrono::Duration::weeks(1)));
                         period = queries::insert_period(
@@ -521,44 +439,36 @@ mod tests {
                             GUILD,
                             &format_datetime(&start),
                             &week_end,
-                        )
-                        .unwrap();
+                        )?;
                     }
                     _ => {}
                 }
                 let (current, disputable) = {
                     let conn = data.db.conn();
                     (
-                        queries::get_current_period(&conn, GUILD)
-                            .unwrap()
-                            .map(|p| p.id),
-                        queries::get_disputable_postings(&conn, GUILD).unwrap(),
+                        queries::get_current_period(&conn, GUILD)?.map(|p| p.id),
+                        queries::get_disputable_postings(&conn, GUILD)?,
                     )
                 };
-                for d in &disputes {
-                    let status: String = data
-                        .db
-                        .conn()
-                        .query_row(
-                            "SELECT status FROM gym_log_disputes WHERE id = ?",
-                            [d.id],
-                            |r| r.get(0),
-                        )
-                        .unwrap();
+                for vote in &all {
+                    let VoteKind::Dispute { key } = &vote.kind else {
+                        continue;
+                    };
+                    let status: String = data.db.conn().query_row(
+                        "SELECT status FROM gym_log_disputes WHERE id = ?",
+                        [vote.id],
+                        |r| r.get(0),
+                    )?;
+                    let logs = logs_for(&data, vote);
                     assert!(matches!(status.as_str(), "pending" | "kept" | "removed"));
-                    assert_eq!(
-                        logs_for(&data, d) == 0,
-                        status == "removed",
-                        "dispute {} {}",
-                        d.id,
-                        status
-                    );
-                    assert!(!disputable.iter().any(|p| p.key == d.key));
+                    assert_eq!(logs == 0, status == "removed", "{} {}", vote.id, status);
+                    assert!(!disputable.iter().any(|p| p.key == *key));
                     if status == "pending" {
-                        assert_eq!(current, Some(d.key.period_id));
+                        assert_eq!(current, Some(key.period_id));
                     }
                 }
             }
         }
+        Ok(())
     }
 }

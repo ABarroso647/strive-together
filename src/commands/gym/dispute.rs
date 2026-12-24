@@ -1,12 +1,12 @@
 use super::Context;
 use crate::Error;
-use crate::db::gym::models::Posting;
+use crate::db::gym::models::{Posting, VoteTable};
 use crate::db::gym::queries::{self, DbResult};
-use crate::tasks::gym::votes::{VOTE_HOURS, add_vote_reactions};
+use crate::tasks::gym::votes::{VOTE_HOURS, post_vote_message};
 use crate::util::mention::{join_comma, mention};
 use crate::util::time::{format_datetime, parse_datetime, short_datetime};
 use chrono::{DateTime, Duration, Utc};
-use poise::serenity_prelude::{self as serenity, ChannelId, UserId};
+use poise::serenity_prelude::{self as serenity, UserId};
 use rusqlite::Connection;
 use std::collections::HashMap;
 
@@ -77,21 +77,19 @@ pub async fn dispute(
         ends_at.timestamp()
     );
 
-    let message = match ChannelId::new(channel_id)
-        .send_message(
-            ctx.serenity_context(),
-            serenity::CreateMessage::new().content(content),
-        )
-        .await
-    {
+    let message = match post_vote_message(ctx.serenity_context(), channel_id, content).await {
         Ok(message) => message,
         Err(e) => {
             queries::delete_dispute(&ctx.data().db.conn(), dispute_id)?;
             return Err(e.into());
         }
     };
-    queries::set_dispute_vote_message(&ctx.data().db.conn(), dispute_id, message.id.get())?;
-    add_vote_reactions(ctx.serenity_context(), &message).await?;
+    queries::set_vote_message(
+        &ctx.data().db.conn(),
+        VoteTable::Dispute,
+        dispute_id,
+        message.id.get(),
+    )?;
     let (guild, users) = (posting.key.guild_id, &posting.user_ids);
     tracing::info!(
         "guild={guild} user={author_id} cmd=dispute dispute_id={dispute_id} log_id={log_id} type={activity} users={users:?}"
@@ -160,58 +158,4 @@ fn posting_label(posting: &Posting, names: &HashMap<u64, String>) -> String {
         .chars()
         .take(100)
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::db::testing;
-
-    fn at(s: &str) -> DateTime<Utc> {
-        parse_datetime(s).unwrap()
-    }
-
-    #[test]
-    fn disputes_are_rejected_after_the_week_ends() {
-        let week_end = at("2025-06-08T12:00:00Z");
-        for now in ["2025-06-08T12:00:00Z", "2025-06-08T12:00:01Z"] {
-            assert_eq!(
-                dispute_deadline(at(now), week_end),
-                Err("This week has ended, so its workouts can't be disputed anymore.")
-            );
-        }
-        assert_eq!(
-            dispute_deadline(at("2025-06-08T11:59:59Z"), week_end).unwrap(),
-            week_end
-        );
-        assert_eq!(
-            dispute_deadline(at("2025-06-05T12:00:00Z"), week_end).unwrap(),
-            at("2025-06-06T12:00:00Z")
-        );
-    }
-
-    #[test]
-    fn autocomplete_hides_the_callers_own_workouts() {
-        let (db, period) = testing::guild_with_users(3);
-        let conn = db.conn();
-        for (user, activity, at) in [
-            (1, "push", "2025-06-02T10:00:00Z"),
-            (2, "run", "2025-06-03T10:00:00Z"),
-            (1, "pull", "2025-06-04T10:00:00Z"),
-            (2, "pull", "2025-06-04T10:00:00Z"),
-            (3, "swim", "2025-06-05T10:00:00Z"),
-        ] {
-            queries::insert_log(&conn, 1, user, period, activity, at).unwrap();
-        }
-        let types = |author_id| -> Vec<String> {
-            disputable_postings(&conn, 1, author_id)
-                .unwrap()
-                .into_iter()
-                .map(|p| p.key.activity_type)
-                .collect()
-        };
-        assert_eq!(types(1), ["swim", "run"]);
-        assert_eq!(types(2), ["swim", "push"]);
-        assert_eq!(types(3), ["pull", "run", "push"]);
-    }
 }

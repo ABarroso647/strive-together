@@ -52,20 +52,56 @@ pub struct LoaWindow {
 }
 
 #[derive(Debug, Clone)]
-pub struct LoaRequest {
+pub enum VoteKind {
+    Loa {
+        user_id: u64,
+        weeks: i64,
+        window: Option<LoaWindow>,
+    },
+    Dispute {
+        key: PostingKey,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct VoteRecord {
     pub id: i64,
     pub guild_id: u64,
-    pub user_id: u64,
-    pub weeks: i64,
-    pub vote_message_id: Option<u64>,
-    pub vote_channel_id: u64,
-    pub window: Option<LoaWindow>,
+    pub channel_id: u64,
+    pub message_id: Option<u64>,
+    pub kind: VoteKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MessageRef {
     pub channel_id: u64,
     pub message_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoteTable {
+    Loa,
+    Dispute,
+}
+
+impl VoteTable {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Loa => "gym_loa_requests",
+            Self::Dispute => "gym_log_disputes",
+        }
+    }
+
+    pub fn select(self) -> &'static str {
+        match self {
+            Self::Loa => {
+                "SELECT 0, id, guild_id, vote_message_id, vote_channel_id, user_id, weeks, loa_start, loa_end, NULL, NULL, NULL FROM gym_loa_requests"
+            }
+            Self::Dispute => {
+                "SELECT 1, id, guild_id, vote_message_id, vote_channel_id, NULL, NULL, NULL, NULL, period_id, activity_type, logged_at FROM gym_log_disputes"
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,12 +118,4 @@ pub struct Posting {
     pub key: PostingKey,
     pub message: Option<MessageRef>,
     pub user_ids: Vec<u64>,
-}
-
-#[derive(Debug, Clone)]
-pub struct LogDispute {
-    pub id: i64,
-    pub key: PostingKey,
-    pub vote_message_id: Option<u64>,
-    pub vote_channel_id: u64,
 }

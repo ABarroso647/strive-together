@@ -55,7 +55,7 @@ impl Database {
 #[cfg(test)]
 pub(crate) mod testing {
     use super::Database;
-    use crate::db::gym::models::{LoaRequest, LogDispute, Posting};
+    use crate::db::gym::models::{Posting, VoteRecord, VoteTable};
     use crate::db::gym::queries as q;
     use rusqlite::Connection;
 
@@ -64,23 +64,13 @@ pub(crate) mod testing {
     pub(crate) const LOGGED_AT: &str = "2025-06-02T10:00:00Z";
     pub(crate) const VOTE_ENDS_AT: &str = "2025-06-03T10:00:00Z";
 
-    pub(crate) fn guild_with_users(count: u64) -> (Database, i64) {
+    fn base(configured: bool, users: &[(u64, i32)]) -> (Database, i64) {
         let db = Database::new(":memory:").unwrap();
         db.init_schema().unwrap();
         let conn = db.conn();
-        for user in 1..=count {
-            q::insert_user(&conn, GUILD, user, 3).unwrap();
+        if configured {
+            q::insert_guild_config(&conn, GUILD, 99).unwrap();
         }
-        let period = q::insert_period(&conn, GUILD, WEEK.0, WEEK.1).unwrap();
-        drop(conn);
-        (db, period)
-    }
-
-    pub(crate) fn configured_guild(users: &[(u64, i32)]) -> (Database, i64) {
-        let db = Database::new(":memory:").unwrap();
-        db.init_schema().unwrap();
-        let conn = db.conn();
-        q::insert_guild_config(&conn, GUILD, 99).unwrap();
         for &(user, goal) in users {
             q::insert_user(&conn, GUILD, user, goal).unwrap();
         }
@@ -89,14 +79,25 @@ pub(crate) mod testing {
         (db, period)
     }
 
+    pub(crate) fn guild_with_users(count: u64) -> (Database, i64) {
+        base(
+            false,
+            &(1..=count).map(|user| (user, 3)).collect::<Vec<_>>(),
+        )
+    }
+
+    pub(crate) fn configured_guild(users: &[(u64, i32)]) -> (Database, i64) {
+        base(true, users)
+    }
+
     pub(crate) fn open_dispute(
         conn: &Connection,
         posting: &Posting,
         message_id: u64,
-    ) -> LogDispute {
+    ) -> VoteRecord {
         let id = q::insert_dispute(conn, posting, 20, LOGGED_AT, 99, VOTE_ENDS_AT).unwrap();
-        q::set_dispute_vote_message(conn, id, message_id).unwrap();
-        q::get_dispute_by_vote_message(conn, message_id)
+        q::set_vote_message(conn, VoteTable::Dispute, id, message_id).unwrap();
+        q::get_pending_vote_by_message(conn, message_id)
             .unwrap()
             .unwrap()
     }
@@ -105,7 +106,7 @@ pub(crate) mod testing {
         conn: &Connection,
         user_id: u64,
         message_id: u64,
-    ) -> LoaRequest {
+    ) -> VoteRecord {
         let id = q::insert_loa_request(
             conn,
             GUILD,
@@ -118,8 +119,8 @@ pub(crate) mod testing {
             WEEK.1,
         )
         .unwrap();
-        q::set_loa_vote_message(conn, id, message_id).unwrap();
-        q::get_loa_by_vote_message(conn, message_id)
+        q::set_vote_message(conn, VoteTable::Loa, id, message_id).unwrap();
+        q::get_pending_vote_by_message(conn, message_id)
             .unwrap()
             .unwrap()
     }
