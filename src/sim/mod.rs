@@ -4,7 +4,9 @@ mod photos;
 mod scenarios;
 pub mod seed;
 pub mod testing;
+mod votes;
 
+pub use actions::Vote;
 pub use people::Persona;
 pub use photos::Photos;
 
@@ -13,14 +15,18 @@ pub const DEMO_PEOPLE: usize = 7;
 pub(crate) const SEASON_WEEKS: usize = if cfg!(feature = "sim-fuzz") { 2 } else { 17 };
 
 use std::collections::HashSet;
+use std::sync::Mutex;
 
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 
 use crate::Error;
 use crate::core::log::WeeksAgo;
 use crate::core::rollover::{self, NextPeriod};
+use crate::core::vote::VOTE_EMOJIS;
 use crate::core::{self, File, Post, reactions, season};
+use crate::db::gym::models::VoteTable;
 use crate::db::gym::queries as q;
+use crate::tasks::gym::votes::ReactionChange;
 use crate::util::time::parse_datetime;
 use seed::Seeded;
 
@@ -67,7 +73,7 @@ pub trait Driver {
 pub struct Scenario {
     pub name: &'static str,
     pub about: &'static str,
-    pub build: fn() -> Box<dyn Driver>,
+    pub build: fn() -> Sim,
 }
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -107,10 +113,10 @@ fn opt<'a>(opts: &[(&str, &'a str)], key: &str) -> Option<&'a str> {
     opts.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Reaction {
     post_id: usize,
-    user: String,
+    user_id: u64,
     emoji: String,
 }
 
@@ -119,7 +125,7 @@ pub struct Sim {
     admins: Vec<u64>,
     history: Vec<Event>,
     post_count: usize,
-    reactions: HashSet<Reaction>,
+    reactions: Mutex<HashSet<Reaction>>,
 }
 
 impl Sim {
@@ -135,7 +141,7 @@ impl Sim {
             admins,
             history: vec![Event::Clock(now)],
             post_count: 0,
-            reactions: HashSet::new(),
+            reactions: Mutex::new(HashSet::new()),
         }
     }
 
@@ -178,13 +184,14 @@ impl Sim {
         });
     }
 
-    fn post(&mut self, post: Post) {
+    fn post(&mut self, post: Post) -> usize {
         self.post_count += 1;
         self.history.push(Event::Post {
             id: self.post_count,
             author: Author::Bot,
             post,
         });
+        self.post_count
     }
 
     fn clock(&mut self, at: DateTime<Utc>) {
@@ -208,33 +215,64 @@ impl Sim {
         }
         loop {
             let due = rollover::due(&self.seeded.db.conn(), target);
-            let next = match due {
+            let next_rollover = match due {
                 Ok(due) => due
                     .into_iter()
                     .filter_map(|(c, p)| Some((parse_datetime(&p.end_time).ok()?, c, p)))
                     .min_by_key(|(end, _, _)| *end),
                 Err(e) => return self.ephemeral(user, core::error_message(&e)),
             };
-            let Some((at, c, period)) = next else { break };
-            let at = at.max(self.seeded.now);
-            self.clock(at);
-            match rollover::rollover_period(
-                &self.seeded.db,
-                &c,
-                &period,
-                &self.seeded.people,
-                at,
-                NextPeriod::default(),
-            ) {
-                Ok(posts) => posts.into_iter().for_each(|p| self.post(p)),
-                Err(e) => return self.ephemeral(user, format!("Rollover failed: {e}")),
+            let next_vote = {
+                let conn = self.seeded.db.conn();
+                q::get_earliest_pending_vote_end(&conn).and_then(|end| parse_datetime(&end).ok())
             }
-            let next_end = q::get_current_period(&self.seeded.db.conn(), c.guild_id)
-                .ok()
-                .flatten()
-                .and_then(|p| parse_datetime(&p.end_time).ok());
-            if next_end.is_none_or(|end| end <= at) {
-                return self.ephemeral(user, "Rollover did not move time forward.");
+            .filter(|at| *at <= target);
+            let rollover_at = next_rollover.as_ref().map(|(at, _, _)| *at);
+            let rollover_first = match (rollover_at, next_vote) {
+                (Some(rollover), Some(vote)) => rollover <= vote,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if rollover_first {
+                let Some((at, config, period)) = next_rollover else {
+                    break;
+                };
+                let guild_id = config.guild_id;
+                let at = at.max(self.seeded.now);
+                self.clock(at);
+                if let Err(e) = votes::close_disputes(self, guild_id) {
+                    return self.ephemeral(user, format!("Vote close failed: {e}"));
+                }
+                match rollover::rollover_period(
+                    &self.seeded.db,
+                    &config,
+                    &period,
+                    &self.seeded.people,
+                    at,
+                    NextPeriod::default(),
+                ) {
+                    Ok(posts) => {
+                        for post in posts {
+                            self.post(post);
+                        }
+                    }
+                    Err(e) => return self.ephemeral(user, format!("Rollover failed: {e}")),
+                }
+                let next_end = q::get_current_period(&self.seeded.db.conn(), guild_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|p| parse_datetime(&p.end_time).ok());
+                if next_end.is_none_or(|end| end <= at) {
+                    return self.ephemeral(user, "Rollover did not move time forward.");
+                }
+            } else if let Some(at) = next_vote {
+                let at = at.max(self.seeded.now);
+                self.clock(at);
+                if let Err(e) = votes::close_expired(self, at) {
+                    return self.ephemeral(user, format!("Vote close failed: {e}"));
+                }
+            } else {
+                break;
             }
         }
         self.clock(target);
@@ -253,37 +291,49 @@ impl Sim {
         }
         let key = Reaction {
             post_id,
-            user: user.to_string(),
+            user_id,
             emoji: emoji.clone(),
         };
-        if self.reactions.contains(&key) == added {
+        let present = self.reactions.lock().unwrap().contains(&key);
+        if present == added {
             return;
         }
+        let message_id = Self::message_id(post_id);
         let recorded = {
             let conn = self.seeded.db.conn();
-            let id = Self::message_id(post_id);
             if added {
-                reactions::add(&conn, id, user_id, &emoji, self.seeded.now)
+                reactions::add(&conn, message_id, user_id, &emoji, self.seeded.now)
             } else {
-                reactions::remove(&conn, id, user_id, &emoji)
+                reactions::remove(&conn, message_id, user_id, &emoji)
             }
         };
-        match recorded {
-            Ok(true) => {
-                if added {
-                    self.reactions.insert(key);
-                } else {
-                    self.reactions.remove(&key);
-                }
-                self.history.push(Event::Reaction {
-                    user: user.to_string(),
-                    emoji,
-                    post_id,
-                    added,
-                });
+        let recorded = match recorded {
+            Ok(recorded) => recorded,
+            Err(e) => return self.ephemeral(user, core::error_message(&e.into())),
+        };
+        let vote_emoji = VOTE_EMOJIS.contains(&emoji.as_str());
+        if recorded || vote_emoji {
+            if added {
+                self.reactions.lock().unwrap().insert(key);
+            } else {
+                self.reactions.lock().unwrap().remove(&key);
             }
-            Ok(false) => {}
-            Err(e) => self.ephemeral(user, core::error_message(&e.into())),
+            self.history.push(Event::Reaction {
+                user: user.to_string(),
+                emoji: emoji.clone(),
+                post_id,
+                added,
+            });
+        }
+        if vote_emoji {
+            let change = if added {
+                ReactionChange::Added
+            } else {
+                ReactionChange::Removed
+            };
+            if let Err(e) = votes::handle_reaction(self, user_id, message_id, &emoji, change) {
+                self.ephemeral(user, core::error_message(&e));
+            }
         }
     }
 
@@ -371,6 +421,65 @@ impl Sim {
                 };
                 self.post(Post::text(reply));
             }
+            ["dispute", rest @ ..] => {
+                let (pos, opts) = parse_args(rest);
+                only(&opts, &[])?;
+                let raw = pos.first().copied().ok_or("Missing workout.")?;
+                if pos.len() > 1 {
+                    return Err("Too many arguments for dispute.".into());
+                }
+                let post: usize = raw.parse().map_err(|_| "Pick a workout from the list.")?;
+                let log_id = {
+                    let conn = self.seeded.db.conn();
+                    q::get_disputable_postings(&conn, g)?
+                        .into_iter()
+                        .find(|p| {
+                            p.message
+                                .is_some_and(|m| m.message_id == Self::message_id(post))
+                        })
+                        .map_or(-1, |p| p.log_id)
+                };
+                let opened = {
+                    let conn = self.seeded.db.conn();
+                    core::dispute::open(&conn, g, user_id, log_id, now)?
+                };
+                let post_id = self.post(opened.post);
+                {
+                    let conn = self.seeded.db.conn();
+                    core::vote::record_message(
+                        &conn,
+                        VoteTable::Dispute,
+                        opened.id,
+                        Self::message_id(post_id),
+                    )?;
+                }
+                let link = format!(
+                    "https://discord.com/channels/{g}/{ch}/{}",
+                    Self::message_id(post_id)
+                );
+                self.post(Post::text(format!("Vote posted: {link}")));
+            }
+            ["loa", "request", rest @ ..] => {
+                let (pos, opts) = parse_args(rest);
+                only(&opts, &[])?;
+                let raw_weeks = pos.first().copied().ok_or("Missing weeks.")?;
+                let weeks = core::loa::parse_weeks(raw_weeks)?;
+                let start_date = match pos.len() {
+                    1 => None,
+                    2 => pos.get(1).copied(),
+                    _ => return Err("Too many arguments for loa request.".into()),
+                };
+                let (request, draft) = {
+                    let conn = self.seeded.db.conn();
+                    let request = core::loa::request(&conn, g, user_id, weeks, start_date)?;
+                    let draft = request.vote(weeks, now)?;
+                    (request, draft)
+                };
+                let post_id = self.post(draft.post.clone());
+                let vote_message_id = Self::message_id(post_id);
+                let conn = self.seeded.db.conn();
+                core::loa::open(&conn, &request, &draft, vote_message_id)?;
+            }
             ["season", sub, rest @ ..] => {
                 only(&parse_args(rest).1, &[])?;
                 match *sub {
@@ -383,6 +492,9 @@ impl Sim {
                     }
                     "end" => {
                         let ending = season::prepare_end(&self.seeded.db.conn(), g)?;
+                        if matches!(ending.week, core::season::FinalWeek::Active(_)) {
+                            votes::close_disputes(self, g)?;
+                        }
                         let posts =
                             season::final_week(&self.seeded.db, &ending, &self.seeded.people, now)?;
                         let reply = season::close(&self.seeded.db.conn(), user_id, &ending, now)?;

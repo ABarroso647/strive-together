@@ -1,4 +1,4 @@
-use super::{Driver, Persona, Scenario, Sim};
+use super::{Persona, Scenario, Sim, Vote};
 
 fn demo() -> (Sim, Vec<Persona>) {
     let sim = Sim::demo();
@@ -6,7 +6,7 @@ fn demo() -> (Sim, Vec<Persona>) {
     (sim, cast)
 }
 
-fn week_in_the_life() -> Box<dyn Driver> {
+fn week_in_the_life() -> Sim {
     let (mut sim, p) = demo();
     let bench = sim
         .log(&p[1], "push", Some("bench.png"))
@@ -30,10 +30,10 @@ fn week_in_the_life() -> Box<dyn Driver> {
     sim.unreact(&p[6], hiit, "🔥");
     sim.react(&p[3], hiit, "🔥");
     sim.time(&p[0], "+4d");
-    Box::new(sim)
+    sim
 }
 
-fn season_end() -> Box<dyn Driver> {
+fn season_end() -> Sim {
     let (mut sim, p) = demo();
     let rows = sim
         .log(&p[1], "pull", Some("rows.png"))
@@ -43,10 +43,10 @@ fn season_end() -> Box<dyn Driver> {
     sim.season_end(&p[0]);
     sim.season_list(&p[0]);
     let _ = sim.log(&p[2], "run", None);
-    Box::new(sim)
+    sim
 }
 
-fn season_new() -> Box<dyn Driver> {
+fn season_new() -> Sim {
     let (mut sim, p) = demo();
     sim.season_new(&p[0]);
     sim.season_list(&p[0]);
@@ -55,10 +55,84 @@ fn season_new() -> Box<dyn Driver> {
         .expect("push should post");
     sim.react(&p[3], push, "🔥");
     sim.time(&p[0], "+7d");
-    Box::new(sim)
+    sim
 }
 
-fn scenario(name: &'static str, about: &'static str, build: fn() -> Box<dyn Driver>) -> Scenario {
+fn dispute_vote() -> Sim {
+    let (mut sim, p) = demo();
+
+    // Removed early by a majority; P1 owns the workout so their vote is removed.
+    let push = sim
+        .log(&p[1], "push", Some("bench.png"))
+        .expect("push should post");
+    sim.react(&p[3], push, "🔥");
+    let push_vote = sim.dispute(&p[2], push).expect("push dispute should post");
+    sim.vote(&p[1], push_vote, Vote::Yes);
+    for voter in [&p[2], &p[3], &p[4], &p[5]] {
+        sim.vote(voter, push_vote, Vote::Yes);
+    }
+
+    // Kept by a full-turnout tie.
+    let pull = sim
+        .log(&p[2], "pull", Some("rows.png"))
+        .expect("pull should post");
+    let pull_vote = sim.dispute(&p[1], pull).expect("pull dispute should post");
+    for voter in [&p[1], &p[3], &p[4]] {
+        sim.vote(voter, pull_vote, Vote::Yes);
+    }
+    for voter in [&p[0], &p[5], &p[6]] {
+        sim.vote(voter, pull_vote, Vote::No);
+    }
+
+    // Left open across the Sunday rollover and settled with the votes cast so far.
+    sim.time(&p[0], "2026-12-27T11:00");
+    let legs = sim
+        .log(&p[3], "legs", Some("squats.png"))
+        .expect("legs should post");
+    sim.react(&p[4], legs, "🔥");
+    let legs_vote = sim.dispute(&p[1], legs).expect("legs dispute should post");
+    for (voter, vote) in [(&p[1], Vote::Yes), (&p[2], Vote::Yes), (&p[0], Vote::No)] {
+        sim.vote(voter, legs_vote, vote);
+    }
+    sim.time(&p[0], "2026-12-27T12:30");
+    sim
+}
+
+fn loa_vote() -> Sim {
+    let (mut sim, p) = demo();
+
+    // P1: approved early by a majority.
+    let _ = sim
+        .log(&p[1], "push", Some("bench.png"))
+        .expect("push should post");
+    let p1_vote = sim
+        .loa_request(&p[1], 1, None)
+        .expect("LOA vote should post");
+    for voter in [&p[0], &p[2], &p[3], &p[4]] {
+        sim.vote(voter, p1_vote, Vote::Yes);
+    }
+
+    // P2: denied by a full-turnout tie.
+    let p2_vote = sim
+        .loa_request(&p[2], 1, None)
+        .expect("LOA vote should post");
+    for voter in [&p[0], &p[1], &p[3]] {
+        sim.vote(voter, p2_vote, Vote::Yes);
+    }
+    for voter in [&p[4], &p[5], &p[6]] {
+        sim.vote(voter, p2_vote, Vote::No);
+    }
+
+    // P3: nobody votes; auto-approved when the deadline passes.
+    let _ = sim
+        .loa_request(&p[3], 1, None)
+        .expect("LOA vote should post");
+    sim.time(&p[0], "+1d");
+    sim.time(&p[0], "+6d");
+    sim
+}
+
+fn scenario(name: &'static str, about: &'static str, build: fn() -> Sim) -> Scenario {
     Scenario { name, about, build }
 }
 
@@ -75,5 +149,15 @@ pub(super) fn all() -> Vec<Scenario> {
             season_end,
         ),
         scenario("season-new", "The admin starts Szn 4 mid-week", season_new),
+        scenario(
+            "dispute-vote",
+            "Disputes: early majority removal, a tie keeps, an ineligible vote is dropped, and rollover settles what is left",
+            dispute_vote,
+        ),
+        scenario(
+            "loa-vote",
+            "Leave votes: early approval, a denied tie, an expired auto-approval, and the LOA week in the rollover",
+            loa_vote,
+        ),
     ]
 }

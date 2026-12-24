@@ -1,7 +1,14 @@
 use super::people::Persona;
 use super::{Driver, Event, Sim};
+use crate::core::vote::VOTE_EMOJIS;
 
-fn post_id(events: &[Event]) -> Option<usize> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Vote {
+    Yes,
+    No,
+}
+
+fn first_post(events: &[Event]) -> Option<usize> {
     events.iter().find_map(|event| match event {
         Event::Post { id, .. } => Some(*id),
         _ => None,
@@ -32,16 +39,41 @@ impl Sim {
         if let Some(image) = image {
             line.push_str(&format!(" image:{image}"));
         }
-        post_id(&self.run_action(by, &line))
+        first_post(&self.run_action(by, &line))
     }
 
     pub fn log_past(&mut self, by: &Persona, activity: &str, weeks_ago: i32) -> Option<usize> {
         let line = format!("/gym log_past {activity} {weeks_ago}");
-        post_id(&self.run_action(by, &line))
+        first_post(&self.run_action(by, &line))
     }
 
     pub fn react(&mut self, by: &Persona, post_id: usize, emoji: &str) {
         self.run_action(by, &format!("/react {emoji} {post_id}"));
+    }
+
+    pub fn vote(&mut self, by: &Persona, post_id: usize, vote: Vote) {
+        let emoji = match vote {
+            Vote::Yes => VOTE_EMOJIS[0],
+            Vote::No => VOTE_EMOJIS[1],
+        };
+        self.react(by, post_id, emoji);
+    }
+
+    pub fn dispute(&mut self, by: &Persona, post_id: usize) -> Option<usize> {
+        first_post(&self.run_action(by, &format!("/gym dispute {post_id}")))
+    }
+
+    pub fn loa_request(
+        &mut self,
+        by: &Persona,
+        weeks: i32,
+        start_date: Option<&str>,
+    ) -> Option<usize> {
+        let mut line = format!("/gym loa request {weeks}");
+        if let Some(date) = start_date {
+            line.push_str(&format!(" {date}"));
+        }
+        first_post(&self.run_action(by, &line))
     }
 
     pub fn unreact(&mut self, by: &Persona, post_id: usize, emoji: &str) {

@@ -166,7 +166,7 @@ async fn post_rollover_with(
 ) -> Result<(), Error> {
     let guild_id = guild_config.guild_id;
 
-    super::votes::close_open_disputes(data, guild_id, io).await?;
+    super::votes::close_open_disputes(&data.db, guild_id, io).await?;
 
     let user_ids = {
         let conn = data.db.conn();

@@ -7,19 +7,19 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tokio::time::{self, Duration};
 
+use crate::core::vote::VOTE_EMOJIS;
+use crate::db::Database;
 use crate::db::gym::models::{DisputeStatus, LoaStatus, MessageRef, VoteKind, VoteRecord};
 use crate::db::gym::queries;
 use crate::util::mention::{join_comma, mention};
 use crate::util::time::{format_datetime, format_utc_short_str, parse_datetime};
 use crate::{Data, Error};
 
-pub const VOTE_HOURS: i64 = 24;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReactionChange {
     Added,
     Removed,
 }
-const VOTE_EMOJIS: [&str; 2] = ["✅", "❌"];
 
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Tally {
@@ -28,7 +28,7 @@ pub(crate) struct Tally {
 }
 
 impl Tally {
-    fn count(yes: &HashSet<u64>, no: &HashSet<u64>, voters: &[u64]) -> Self {
+    pub(crate) fn count(yes: &HashSet<u64>, no: &HashSet<u64>, voters: &[u64]) -> Self {
         let only = |a: &HashSet<u64>, b: &HashSet<u64>| {
             voters
                 .iter()
@@ -59,6 +59,12 @@ pub(crate) trait VoteIo {
         vote: &'a VoteRecord,
         reply: String,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
+    fn remove_user_reaction<'a>(
+        &'a self,
+        message: MessageRef,
+        user_id: u64,
+        emoji: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
 }
 
 pub(crate) struct HttpVoteIo<'a>(&'a Http);
@@ -84,6 +90,26 @@ impl VoteIo for HttpVoteIo<'_> {
         reply: String,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
         Box::pin(send_reply(self.0, vote, reply))
+    }
+
+    fn remove_user_reaction<'a>(
+        &'a self,
+        message: MessageRef,
+        user_id: u64,
+        emoji: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
+        let http = self.0;
+        let emoji = emoji.to_string();
+        Box::pin(async move {
+            http.delete_reaction(
+                ChannelId::new(message.channel_id),
+                MessageId::new(message.message_id),
+                serenity::UserId::new(user_id),
+                &ReactionType::Unicode(emoji),
+            )
+            .await?;
+            Ok(())
+        })
     }
 }
 
@@ -128,6 +154,15 @@ impl VoteIo for FixedVoteIo {
             Ok(())
         })
     }
+
+    fn remove_user_reaction<'a>(
+        &'a self,
+        _message: MessageRef,
+        _user_id: u64,
+        _emoji: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 fn should_remove_reaction(eligible: bool, change: ReactionChange) -> bool {
@@ -157,9 +192,13 @@ enum DisputeOutcome {
     Kept { week_closed: bool },
 }
 
-fn resolve_vote(data: &Data, vote: &VoteRecord, tally: Tally) -> Result<Option<String>, Error> {
+pub(crate) fn resolve_vote(
+    db: &Database,
+    vote: &VoteRecord,
+    tally: Tally,
+) -> Result<Option<String>, Error> {
     let Tally { yes, no } = tally;
-    let conn = data.db.conn();
+    let conn = db.conn();
     let tx = conn.unchecked_transaction()?;
     let (reply, status) = match &vote.kind {
         VoteKind::Loa {
@@ -336,40 +375,79 @@ pub async fn handle_vote_reaction(
     let Some(user_id) = reaction.user_id else {
         return Ok(());
     };
-    if !VOTE_EMOJIS.contains(&emoji.as_str()) || user_id == ctx.cache.current_user().id {
+    let bot_id = ctx.cache.current_user().id.get();
+    let io = HttpVoteIo::new(&ctx.http);
+    handle_vote_reaction_with(
+        &data.db,
+        bot_id,
+        reaction.message_id.get(),
+        user_id.get(),
+        emoji,
+        change,
+        &io,
+    )
+    .await
+}
+
+pub(crate) async fn handle_vote_reaction_with(
+    db: &Database,
+    bot_id: u64,
+    message_id: u64,
+    user_id: u64,
+    emoji: &str,
+    change: ReactionChange,
+    io: &impl VoteIo,
+) -> Result<(), Error> {
+    if !VOTE_EMOJIS.contains(&emoji) || user_id == bot_id {
         return Ok(());
     }
     let (vote, voters) = {
-        let conn = data.db.conn();
-        let Some(vote) = queries::get_pending_vote_by_message(&conn, reaction.message_id.get())?
-        else {
+        let conn = db.conn();
+        let Some(vote) = queries::get_pending_vote_by_message(&conn, message_id)? else {
             return Ok(());
         };
         let voters = vote.voters(&conn)?;
         (vote, voters)
     };
-    let eligible = voters.contains(&user_id.get());
+    let eligible = voters.contains(&user_id);
     if should_remove_reaction(eligible, change) {
-        let _ = reaction.delete(ctx).await;
+        let message = MessageRef {
+            channel_id: vote.channel_id,
+            message_id,
+        };
+        let _ = io.remove_user_reaction(message, user_id, emoji).await;
     }
     if !eligible {
         return Ok(());
     }
-    let tally = tally(&ctx.http, &vote, &voters).await;
+    let tally = io.tally(&vote, &voters).await;
     if tally.is_decided(voters.len()) {
-        resolve(&ctx.http, data, &vote, tally).await?;
+        announce_resolution(db, &vote, tally, io).await?;
     }
     Ok(())
 }
 
-pub async fn close_vote(http: &Http, data: &Data, vote: &VoteRecord) -> Result<(), Error> {
-    close_vote_with(data, vote, &HttpVoteIo::new(http)).await
+pub async fn close_vote(http: &Http, db: &Database, vote: &VoteRecord) -> Result<(), Error> {
+    close_vote_with(db, vote, &HttpVoteIo::new(http)).await
 }
 
-async fn close_vote_with(data: &Data, vote: &VoteRecord, io: &impl VoteIo) -> Result<(), Error> {
-    let voters = vote.voters(&data.db.conn())?;
+pub(crate) async fn close_vote_with(
+    db: &Database,
+    vote: &VoteRecord,
+    io: &impl VoteIo,
+) -> Result<(), Error> {
+    let voters = vote.voters(&db.conn())?;
     let tally = io.tally(vote, &voters).await;
-    if let Some(text) = resolve_vote(data, vote, tally)? {
+    announce_resolution(db, vote, tally, io).await
+}
+
+async fn announce_resolution(
+    db: &Database,
+    vote: &VoteRecord,
+    tally: Tally,
+    io: &impl VoteIo,
+) -> Result<(), Error> {
+    if let Some(text) = resolve_vote(db, vote, tally)? {
         io.announce(vote, text).await?;
     }
     Ok(())
@@ -382,26 +460,19 @@ async fn send_reply(http: &Http, vote: &VoteRecord, text: String) -> Result<(), 
     Ok(())
 }
 
-async fn resolve(http: &Http, data: &Data, vote: &VoteRecord, tally: Tally) -> Result<(), Error> {
-    if let Some(text) = resolve_vote(data, vote, tally)? {
-        send_reply(http, vote, text).await?;
-    }
-    Ok(())
-}
-
 pub(crate) async fn close_open_disputes(
-    data: &Data,
+    db: &Database,
     guild_id: u64,
     io: &impl VoteIo,
 ) -> Result<(), Error> {
-    let disputes = queries::get_pending_disputes(&data.db.conn(), guild_id)?;
-    close_all(data, disputes.into_iter(), io).await;
+    let disputes = queries::get_pending_disputes(&db.conn(), guild_id)?;
+    close_all(db, disputes.into_iter(), io).await;
     Ok(())
 }
 
-async fn close_all(data: &Data, votes: impl Iterator<Item = VoteRecord>, io: &impl VoteIo) {
+async fn close_all(db: &Database, votes: impl Iterator<Item = VoteRecord>, io: &impl VoteIo) {
     for vote in votes {
-        if let Err(e) = close_vote_with(data, &vote, io).await {
+        if let Err(e) = close_vote_with(db, &vote, io).await {
             tracing::error!("Failed to close vote {:?}: {}", vote, e);
         }
     }
@@ -411,7 +482,7 @@ pub fn start_vote_check_task(http: Arc<Http>, data: Arc<Data>) {
     tokio::spawn(async move {
         time::sleep(Duration::from_secs(90)).await;
         loop {
-            if let Err(e) = close_expired_votes(&http, &data).await {
+            if let Err(e) = close_expired_votes(&http, &data.db).await {
                 tracing::error!("Vote check error: {}", e);
             }
             let next_end = queries::get_earliest_pending_vote_end(&data.db.conn())
@@ -425,10 +496,10 @@ pub fn start_vote_check_task(http: Arc<Http>, data: Arc<Data>) {
     });
 }
 
-async fn close_expired_votes(http: &Http, data: &Data) -> Result<(), Error> {
+async fn close_expired_votes(http: &Http, db: &Database) -> Result<(), Error> {
     let now = format_datetime(&Utc::now());
-    let votes = queries::get_expired_pending_votes(&data.db.conn(), &now)?;
-    close_all(data, votes.into_iter(), &HttpVoteIo::new(http)).await;
+    let votes = queries::get_expired_pending_votes(&db.conn(), &now)?;
+    close_all(db, votes.into_iter(), &HttpVoteIo::new(http)).await;
     Ok(())
 }
 
@@ -567,7 +638,7 @@ mod tests {
             }
             let voters = f.vote.voters(&f.data.db.conn()).unwrap();
             let tally = Tally::count(&set(yes), &set(no), &voters);
-            let reply = resolve_vote(&f.data, &f.vote, tally).unwrap().unwrap();
+            let reply = resolve_vote(&f.data.db, &f.vote, tally).unwrap().unwrap();
             assert!(reply.contains(phrase), "{reply}");
             let table = ["gym_log_disputes", "gym_loa_requests"][usize::from(loa)];
             let expected = [["kept", "removed"], ["denied", "approved"]][usize::from(loa)]
@@ -575,7 +646,7 @@ mod tests {
             assert_eq!(status(&f.data, table, f.vote.id), expected);
             let states = [logs_for(&f.data, &f.posting.key) == 0, on_leave(&f.data, 1)];
             assert_eq!(states[usize::from(loa)], active);
-            assert!(resolve_vote(&f.data, &f.vote, tally).unwrap().is_none());
+            assert!(resolve_vote(&f.data.db, &f.vote, tally).unwrap().is_none());
         }
         let f = outcome_fixture(false);
         open_leave_request(&f.data.db.conn(), 1, 502);
@@ -645,7 +716,7 @@ mod tests {
                         assert_eq!(expired(&data, "2025-06-03T10:00:01Z")?, due.len());
                         for vote in due {
                             let tally = random_tally(&data, &vote, &mut pick);
-                            let reply = resolve_vote(&data, &vote, tally)?.unwrap();
+                            let reply = resolve_vote(&data.db, &vote, tally)?.unwrap();
                             assert!(done.insert(vote_key(&vote)));
                             check_resolution(&data, &vote, period, tally, &reply);
                         }
@@ -653,7 +724,7 @@ mod tests {
                     4 if !all.is_empty() => {
                         let vote = all[pick(all.len())].clone();
                         let tally = random_tally(&data, &vote, &mut pick);
-                        let reply = resolve_vote(&data, &vote, tally)?;
+                        let reply = resolve_vote(&data.db, &vote, tally)?;
                         let fresh = done.insert(vote_key(&vote));
                         assert!(fresh || reply.is_none(), "double close");
                         if fresh && let Some(reply) = reply {
@@ -665,7 +736,7 @@ mod tests {
                             let pending = q::get_pending_disputes(&data.db.conn(), GUILD)?;
                             for vote in pending {
                                 assert!(done.insert(vote_key(&vote)));
-                                assert!(resolve_vote(&data, &vote, Tally::default())?.is_some());
+                                assert!(resolve_vote(&data.db, &vote, Tally::default())?.is_some());
                             }
                         }
                         let conn = data.db.conn();
