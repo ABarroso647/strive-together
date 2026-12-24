@@ -8,6 +8,7 @@ use db::gym::queries;
 use poise::serenity_prelude as serenity;
 use rusqlite;
 use std::sync::Arc;
+use tasks::gym::votes::{ReactionChange, handle_vote_reaction};
 
 /// User data shared across all commands
 pub struct Data {
@@ -87,7 +88,8 @@ async fn main() {
                                     }
                                 }
                             }
-                            tasks::gym::votes::handle_vote_reaction(ctx, data, add_reaction, true).await?;
+                            handle_vote_reaction(ctx, data, add_reaction, ReactionChange::Added)
+                                .await?;
                         }
                         serenity::FullEvent::ReactionRemove { removed_reaction } => {
                             if let serenity::ReactionType::Unicode(emoji) = &removed_reaction.emoji {
@@ -102,7 +104,8 @@ async fn main() {
                                     }
                                 }
                             }
-                            tasks::gym::votes::handle_vote_reaction(ctx, data, removed_reaction, false).await?;
+                            handle_vote_reaction(ctx, data, removed_reaction, ReactionChange::Removed)
+                                .await?;
                         }
                         _ => {}
                     }

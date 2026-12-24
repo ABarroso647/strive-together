@@ -1,6 +1,7 @@
 use crate::db::gym::queries;
-use crate::tasks::gym::votes::{VOTE_HOURS, Vote, add_vote_reactions, close_vote, mention_all};
+use crate::tasks::gym::votes::{VOTE_HOURS, Vote, add_vote_reactions, close_vote};
 use crate::util::loa;
+use crate::util::mention::join_comma;
 use crate::util::time::{format_datetime, format_utc_short, parse_datetime};
 use crate::{Data, Error};
 use chrono::{Duration, NaiveDate, TimeZone, Utc};
@@ -323,7 +324,7 @@ pub async fn loa_request(ctx: poise::ApplicationContext<'_, Data, Error>) -> Res
         \nThey can still log workouts, but missed-goal weeks won't count against them.\
         \n\nReact ✅ to **approve** or ❌ to **deny** — closes when a majority of the \
         {} eligible member(s) agree, or <t:{}:R>.",
-        mention_all(&db_result.voters),
+        join_comma(&db_result.voters),
         user_id,
         format_utc_short(&loa_start),
         format_utc_short(&loa_end),

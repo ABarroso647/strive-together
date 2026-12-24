@@ -192,16 +192,11 @@ CREATE INDEX IF NOT EXISTS idx_gym_loa_requests_status ON gym_loa_requests(statu
 
 CREATE TABLE IF NOT EXISTS gym_log_disputes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    guild_id INTEGER NOT NULL,
-    period_id INTEGER NOT NULL,
-    activity_type TEXT NOT NULL,
-    logged_at TEXT NOT NULL,
-    opened_by INTEGER NOT NULL,
-    opened_at TEXT NOT NULL,
-    vote_message_id INTEGER,
-    vote_channel_id INTEGER NOT NULL,
-    vote_ends_at TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending',
+    guild_id INTEGER NOT NULL, period_id INTEGER NOT NULL,
+    activity_type TEXT NOT NULL, logged_at TEXT NOT NULL,
+    opened_by INTEGER NOT NULL, opened_at TEXT NOT NULL,
+    vote_message_id INTEGER, vote_channel_id INTEGER NOT NULL,
+    vote_ends_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
     UNIQUE (guild_id, period_id, activity_type, logged_at)
 );
 CREATE INDEX IF NOT EXISTS idx_gym_log_disputes_status ON gym_log_disputes(status, vote_ends_at);

@@ -268,23 +268,16 @@ Start a vote to remove a logged workout that shouldn't count.
 | `workout` | string | Workout from the current week (autocomplete, newest first; search by name or type) |
 
 - **Who can use**: Any tracked user, except on their own workout
-- The bot posts a vote in the tracker channel: ✅ removes the workout, ❌ keeps it. See [Voting](#voting)
-- A tie or no votes keeps it
+- The bot posts a vote in the tracker channel: ✅ removes the workout, ❌ keeps it; a tie or no votes keeps it. See [Voting](#voting)
 - If the post logged several people, it's removed for all of them
-- Workouts in closed weeks can't be disputed, including ones added with `/gym log_past`
-- A vote still open when the week rolls over is settled then, with the votes cast so far
-- Each workout can only be disputed once
-
----
+- Closed weeks can't be disputed (including `/gym log_past`); open votes settle at rollover with votes cast so far; each workout can only be disputed once
 
 ### Voting
 
-Disputes and leave of absence requests use the same vote:
+Disputes and LOA requests share one vote:
 
-- The vote post tags everyone who can vote
-- Only users registered with `/gym user add` can vote, and not on their own workout or request. Any other ✅/❌ reactions (including from people in the disputed post or the LOA requester) are removed
-- Voting closes as soon as a majority of those users agree (or all of them have voted), and after **24 hours** at the latest
-- After 24 hours, whichever side has more votes wins
+- The post tags everyone who can vote: users registered with `/gym user add`, excluding the workout's users or the LOA requester. Other ✅/❌ reactions are removed
+- Voting closes on a majority (or full turnout), and after **24 hours** at the latest whichever side has more votes wins
 
 ---
 

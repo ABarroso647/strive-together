@@ -31,6 +31,26 @@ pub struct Season {
     pub is_current: bool,
 }
 
+macro_rules! status_enum {
+    ($name:ident { $($variant:ident => $s:literal),+ }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum $name { $($variant),+ }
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $s),+ }
+            }
+        }
+    };
+}
+status_enum!(LoaStatus { Pending => "pending", Approved => "approved", Denied => "denied" });
+status_enum!(DisputeStatus { Pending => "pending", Removed => "removed", Kept => "kept" });
+
+#[derive(Debug, Clone)]
+pub struct LoaWindow {
+    pub start: String,
+    pub end: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct LoaRequest {
     pub id: i64,
@@ -39,28 +59,35 @@ pub struct LoaRequest {
     pub weeks: i64,
     pub vote_message_id: Option<u64>,
     pub vote_channel_id: u64,
-    pub loa_start: Option<String>,
-    pub loa_end: Option<String>,
+    pub window: Option<LoaWindow>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageRef {
+    pub channel_id: u64,
+    pub message_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostingKey {
+    pub guild_id: u64,
+    pub period_id: i64,
+    pub activity_type: String,
+    pub logged_at: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct Posting {
     pub log_id: i64,
-    pub period_id: i64,
-    pub activity_type: String,
-    pub logged_at: String,
-    pub channel_id: Option<u64>,
-    pub message_id: Option<u64>,
+    pub key: PostingKey,
+    pub message: Option<MessageRef>,
     pub user_ids: Vec<u64>,
 }
 
 #[derive(Debug, Clone)]
 pub struct LogDispute {
     pub id: i64,
-    pub guild_id: u64,
-    pub period_id: i64,
-    pub activity_type: String,
-    pub logged_at: String,
+    pub key: PostingKey,
     pub vote_message_id: Option<u64>,
     pub vote_channel_id: u64,
 }

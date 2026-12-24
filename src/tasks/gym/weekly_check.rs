@@ -7,15 +7,9 @@ use tokio::time::Duration;
 
 use crate::Data;
 use crate::db::gym::queries;
-use crate::util::time::{get_period_end_time, get_period_start_time, parse_datetime};
-
-/// Convert an RFC3339 datetime string to a short human-readable date like "Jan 6"
-fn format_short_date(dt_str: &str) -> String {
-    match parse_datetime(dt_str) {
-        Ok(dt) => dt.format("%b %-d").to_string(),
-        Err(_) => dt_str[..10].to_string(),
-    }
-}
+use crate::util::time::{
+    get_period_end_time, get_period_start_time, parse_datetime, short_date_str,
+};
 
 /// Find the earliest current period end_time across all started guilds.
 fn next_rollover_time(conn: &Connection) -> Option<chrono::DateTime<Utc>> {
@@ -259,8 +253,8 @@ pub async fn rollover_period(
     }
 
     // Format headers
-    let period_start = format_short_date(&period.start_time);
-    let period_end = format_short_date(&period.end_time);
+    let period_start = short_date_str(&period.start_time);
+    let period_end = short_date_str(&period.end_time);
     let season_name = {
         let conn = data.db.conn();
         queries::get_current_season(&conn, guild_id)?
