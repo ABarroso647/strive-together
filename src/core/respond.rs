@@ -60,6 +60,13 @@ pub trait Channel: Sync {
         message: MessageRef,
         emoji: &str,
     ) -> impl Future<Output = Result<(), Error>> + Send;
+    /// Downloads the most hyped workout photo when the closed season follows it with a wrapped.
+    fn hyped_photo(
+        &self,
+        _hyped: &crate::core::wrapped::Hyped,
+    ) -> impl Future<Output = Option<Vec<u8>>> + Send {
+        std::future::ready(None)
+    }
 }
 
 /// The responses to one command interaction, shown under the "used /command" line.

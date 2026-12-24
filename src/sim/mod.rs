@@ -531,12 +531,35 @@ impl Sim {
                 }
             }
             ["season", sub, rest @ ..] => {
-                only(&parse_args(rest).1, &[])?;
+                let (_, opts) = parse_args(rest);
                 match *sub {
-                    "new" | "end" if !self.admins.contains(&user_id) => return Ok(None),
-                    "new" => Command::SeasonNew,
-                    "end" => Command::SeasonEnd,
-                    "list" => Command::SeasonList,
+                    "new" | "end" => {
+                        only(&opts, &["include_current_week"])?;
+                        let include_current_week = match opt(&opts, "include_current_week") {
+                            Some(v) if v.eq_ignore_ascii_case("true") => true,
+                            Some(v) if v.eq_ignore_ascii_case("false") => false,
+                            Some(_) => {
+                                return Err("include_current_week must be true or false.".into());
+                            }
+                            None => return Err("Missing include_current_week.".into()),
+                        };
+                        if !self.admins.contains(&user_id) {
+                            return Ok(None);
+                        }
+                        if *sub == "new" {
+                            Command::SeasonNew {
+                                include_current_week,
+                            }
+                        } else {
+                            Command::SeasonEnd {
+                                include_current_week,
+                            }
+                        }
+                    }
+                    "list" => {
+                        only(&opts, &[])?;
+                        Command::SeasonList
+                    }
                     _ => return Err(format!("Unknown command /gym season {sub}.").into()),
                 }
             }
@@ -783,8 +806,8 @@ mod tests {
             Command::LogPast { .. } => "log_past",
             Command::Dispute { .. } => "dispute",
             Command::LoaRequest { .. } => "loa request",
-            Command::SeasonNew => "season new",
-            Command::SeasonEnd => "season end",
+            Command::SeasonNew { .. } => "season new",
+            Command::SeasonEnd { .. } => "season end",
             Command::SeasonList => "season list",
         }
     }
@@ -829,10 +852,10 @@ mod tests {
             ),
             (4, loa::CANCEL, Vec::new()),
             (0, "season list", vec![Reply(Public)]),
-            (0, "season new", vec![Reply(Public)]),
+            (0, "season new include_current_week:false", vec![Reply(Public)]),
             (
                 0,
-                "season end",
+                "season end include_current_week:false",
                 [
                     vec![Defer(Public)],
                     settled_dispute,

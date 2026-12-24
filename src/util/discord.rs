@@ -16,22 +16,77 @@ use crate::core::{People, Person, Post};
 use crate::db::gym::models::MessageRef;
 use crate::{Data, Error};
 
+const REFRESH_URLS: &str = "https://discord.com/api/v10/attachments/refresh-urls";
+
 pub async fn fetch_people(http: &Http, guild_id: u64, user_ids: &[u64]) -> People {
+    fetch_people_with(http, guild_id, user_ids, None).await
+}
+
+/// Like [`fetch_people`], also downloading PNG avatars.
+pub async fn fetch_people_with_avatars(
+    http: &Http,
+    client: &reqwest::Client,
+    guild_id: u64,
+    user_ids: &[u64],
+) -> People {
+    fetch_people_with(http, guild_id, user_ids, Some(client)).await
+}
+
+async fn fetch_people_with(
+    http: &Http,
+    guild_id: u64,
+    user_ids: &[u64],
+    avatars: Option<&reqwest::Client>,
+) -> People {
     let guild = GuildId::new(guild_id);
     let mut people = People::default();
     for &uid in user_ids {
         if let Ok(member) = guild.member(http, UserId::new(uid)).await {
             let name = member.display_name().to_string();
-            people.insert(
-                uid,
-                Person {
-                    name,
-                    avatar_png: None,
-                },
-            );
+            let hash = member.avatar.as_ref().or(member.user.avatar.as_ref());
+            let avatar_png = match (avatars, hash) {
+                (Some(client), Some(hash)) => {
+                    let base = if member.avatar.is_some() {
+                        format!("https://cdn.discordapp.com/guilds/{guild_id}/users/{uid}/avatars")
+                    } else {
+                        format!("https://cdn.discordapp.com/avatars/{uid}")
+                    };
+                    download(client, &format!("{base}/{hash}.png?size=128"))
+                        .await
+                        .ok()
+                }
+                _ => None,
+            };
+            people.insert(uid, Person { name, avatar_png });
         }
     }
     people
+}
+
+pub async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, Error> {
+    let response = client.get(url).send().await?.error_for_status()?;
+    Ok(response.bytes().await?.to_vec())
+}
+
+async fn refreshed_download(
+    http: &Http,
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Vec<u8>, Error> {
+    let body = serde_json::json!({ "attachment_urls": [url] }).to_string();
+    let response = client
+        .post(REFRESH_URLS)
+        .header("Authorization", http.token())
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await?
+        .error_for_status()?;
+    let refreshed: serde_json::Value = serde_json::from_slice(&response.bytes().await?)?;
+    let fresh = refreshed["refreshed_urls"][0]["refreshed"]
+        .as_str()
+        .ok_or("no refreshed URL in the response")?;
+    download(client, fresh).await
 }
 
 /// Channel effects through the Discord HTTP API.
@@ -43,7 +98,23 @@ impl Channel for HttpIo<'_> {
     }
 
     async fn people(&self, guild_id: u64, user_ids: &[u64]) -> People {
-        fetch_people(self.0, guild_id, user_ids).await
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        fetch_people_with_avatars(self.0, &client, guild_id, user_ids).await
+    }
+
+    async fn hyped_photo(&self, hyped: &crate::core::wrapped::Hyped) -> Option<Vec<u8>> {
+        let url = hyped.photo_url.as_deref()?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .ok()?;
+        refreshed_download(self.0, &client, url)
+            .await
+            .map_err(|e| tracing::warn!("hyped photo unavailable: {e}"))
+            .ok()
     }
 
     async fn send(&self, channel_id: u64, post: Post) -> Result<MessageRef, Error> {
