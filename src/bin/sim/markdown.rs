@@ -138,7 +138,18 @@ mod tests {
     #[test]
     fn inline_markup_mentions_and_timestamps() {
         let base = palette::fg(palette::TEXT);
-        assert_eq!(spans("**Szn 3** ok")[0].0, "Szn 3");
+        assert_eq!(
+            spans("**Szn 3** ok")[0],
+            ("Szn 3".into(), base.add_modifier(Modifier::BOLD))
+        );
+        assert_eq!(
+            spans("[**Szn 2**](https://x.y)")[0],
+            (
+                "Szn 2".into(),
+                base.fg(palette::LINK).add_modifier(Modifier::BOLD)
+            )
+        );
+        assert_eq!(render("a\n\nb", base, &names).len(), 3);
         assert_eq!(spans("2 ** 3")[0], ("2 ** 3".into(), base));
         assert_eq!(spans("Use `/gym season new` now")[1].0, "/gym season new");
         assert_eq!(
