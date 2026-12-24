@@ -195,8 +195,9 @@ impl Driver for Fixture {
         let reply = if line == "/gym season end" {
             let id = self.next_id;
             self.next_id += 1;
-            let mention = USERS.iter().position(|u| *u == user).map_or(0, |i| i + 1);
-            bot_post(id, &format!("Pong for <@{mention}>"), Vec::new())
+            let target = USERS.iter().position(|u| *u == user).map_or(0, |i| i + 1);
+            let mention = gym_tracker_bot::util::mention::mention(target as u64);
+            bot_post(id, &format!("Pong for {mention}"), Vec::new())
         } else {
             ephemeral(user, &format!("Unknown command `{line}`"))
         };
