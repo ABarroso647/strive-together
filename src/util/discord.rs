@@ -159,6 +159,7 @@ impl<'a> Interaction<'a> {
 
     pub async fn run(&self, command: Command) -> Result<Ran, Error> {
         let guild_id = self.ctx.guild_id().ok_or("Must be used in a guild")?.get();
+        let channel_id = self.ctx.channel_id().get();
         let http = HttpIo(self.ctx.http());
         let user_id = self.ctx.author().id.get();
         command::run(
@@ -167,6 +168,7 @@ impl<'a> Interaction<'a> {
             &http,
             &self.ctx.data().db,
             guild_id,
+            channel_id,
             user_id,
             command,
         )

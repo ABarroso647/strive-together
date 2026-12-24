@@ -61,6 +61,7 @@ pub(crate) async fn run(
     votes: &impl VoteIo,
     db: &Database,
     guild_id: u64,
+    command_channel_id: u64,
     user_id: u64,
     command: Command,
 ) -> Result<Ran, Error> {
@@ -184,6 +185,7 @@ pub(crate) async fn run(
                 db,
                 guild_id,
                 user_id,
+                command_channel_id,
                 season::After::NextSeason,
                 include_current_week,
             )
@@ -199,6 +201,7 @@ pub(crate) async fn run(
                 db,
                 guild_id,
                 user_id,
+                command_channel_id,
                 season::After::OffSeason,
                 include_current_week,
             )
@@ -220,6 +223,7 @@ async fn close_season(
     db: &Database,
     guild_id: u64,
     user_id: u64,
+    command_channel_id: u64,
     after: season::After,
     include_current_week: bool,
 ) -> Result<Ran, Error> {
@@ -231,6 +235,7 @@ async fn close_season(
     )?;
     let now = channel.now();
     if closing.needs_rollover(now) {
+        reply.defer(Visibility::Public).await?;
         post_rollover(channel, votes, db, &closing.config, |people, now| {
             season::final_week(db, &closing, people, now)
         })
@@ -238,7 +243,7 @@ async fn close_season(
     }
     let (closed, members) = {
         let conn = db.conn();
-        let closed = season::close(&conn, user_id, &closing, now)?;
+        let closed = season::close(&conn, user_id, &closing, command_channel_id, now)?;
         let members = match closed.season_id {
             Some(season_id) => {
                 crate::core::wrapped::stats::participants(&conn, guild_id, season_id)?
@@ -256,8 +261,7 @@ async fn close_season(
     let (reply_text, wrapped) = recap.into_parts();
     reply.reply(reply_text, Visibility::Public).await?;
     if let Some(wrapped) = wrapped {
-        let posts =
-            crate::core::wrapped::wrapped_posts(&wrapped, &people, photo.as_deref())?;
+        let posts = crate::core::wrapped::wrapped_posts(&wrapped, &people, photo.as_deref())?;
         for post in posts {
             channel.send(closing.config.channel_id, post).await?;
         }

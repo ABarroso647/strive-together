@@ -576,11 +576,12 @@ impl Sim {
             })) => Some(image.filename.clone()),
             _ => None,
         };
+        let channel_id = self.seeded.channel_id;
         let io = SimIo::new(self, user, Some(line));
         let ran = match parsed {
             Ok(Some(command)) => {
                 let (db, guild_id) = (&self.seeded.db, self.seeded.guild_id);
-                let run = command::run(&io, &io, &io, db, guild_id, user_id, command);
+                let run = command::run(&io, &io, &io, db, guild_id, channel_id, user_id, command);
                 block_on(run).map(Some)
             }
             Ok(None) => Ok(None),
@@ -821,7 +822,6 @@ mod tests {
         let cast = sim.cast();
         let react = |emoji: &str| Step::React(emoji.to_string());
         let vote = || VOTE_EMOJIS.map(react);
-        let (settled_dispute, rollover_posts) = (vec![Send], vec![Send, Send]);
         let rows: [(usize, &str, Vec<Step>); 10] = [
             (1, "log push", vec![Reply(Public), react(FIRE)]),
             (1, "log_past pull 1", vec![Reply(Public)]),
@@ -852,17 +852,15 @@ mod tests {
             ),
             (4, loa::CANCEL, Vec::new()),
             (0, "season list", vec![Reply(Public)]),
-            (0, "season new include_current_week:false", vec![Reply(Public)]),
+            (
+                0,
+                "season new include_current_week:false",
+                [vec![Reply(Public)], vec![Send; 9]].concat(),
+            ),
             (
                 0,
                 "season end include_current_week:false",
-                [
-                    vec![Defer(Public)],
-                    settled_dispute,
-                    rollover_posts,
-                    vec![Reply(Public)],
-                ]
-                .concat(),
+                vec![Reply(Public)],
             ),
         ];
         let rec = Recorder {
@@ -881,7 +879,16 @@ mod tests {
                 let args: Vec<_> = line.split_whitespace().collect();
                 let parsed = sim.parse(user_id, &args).unwrap().unwrap();
                 covered.insert(variant(&parsed));
-                let ran = command::run(&rec, &rec, &rec, db, guild, user_id, parsed);
+                let ran = command::run(
+                    &rec,
+                    &rec,
+                    &rec,
+                    db,
+                    guild,
+                    sim.seeded.channel_id,
+                    user_id,
+                    parsed,
+                );
                 if let Ran::Asked(a) = block_on(ran).unwrap() {
                     asked = Some(a);
                 }
