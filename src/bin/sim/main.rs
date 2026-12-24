@@ -158,6 +158,14 @@ fn spawn_input() -> std::io::Result<mpsc::Receiver<Vec<u8>>> {
     Ok(rx)
 }
 
+fn input_wait(pending_esc: bool, next_wake: Duration) -> Duration {
+    if pending_esc {
+        Duration::from_millis(25)
+    } else {
+        next_wake
+    }
+}
+
 fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Result<()> {
     let input = spawn_input()?;
     let mut decoder = Decoder::new();
@@ -170,11 +178,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Resul
         }
         terminal.draw(|frame| app.draw(frame, now))?;
         let timeout = app.next_wake().saturating_duration_since(Instant::now());
-        let timeout = if decoder.pending_esc() {
-            Duration::from_millis(25)
-        } else {
-            timeout
-        };
+        let timeout = input_wait(decoder.pending_esc(), timeout);
         match input.recv_timeout(timeout) {
             Ok(bytes) => {
                 for event in decoder.feed(&bytes) {
@@ -216,6 +220,19 @@ mod tests {
         let mut out = decoder.feed(bytes);
         out.extend(decoder.flush());
         out
+    }
+
+    #[test]
+    fn split_escape_waits_full_25ms() {
+        assert_eq!(input_wait(true, Duration::ZERO), Duration::from_millis(25));
+        assert_eq!(
+            input_wait(true, Duration::from_secs(1)),
+            Duration::from_millis(25)
+        );
+        assert_eq!(
+            input_wait(false, Duration::from_millis(3)),
+            Duration::from_millis(3)
+        );
     }
 
     #[test]
