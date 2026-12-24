@@ -122,6 +122,8 @@ mod tests {
             joined("Here's the wrapped recap for everyone", 16),
             "Here's the|wrapped recap|for everyone"
         );
+        assert_eq!(joined("abcdefghij xy", 4), "abcd|efgh|ij|xy");
+        assert_eq!(joined("🔥🔥🔥 hype", 6), "🔥🔥🔥|hype");
         assert_eq!(joined("🔥🔥🔥 hype", 5), "🔥🔥|🔥|hype");
         let bold = Style::default().add_modifier(Modifier::BOLD);
         let lines = wrap(

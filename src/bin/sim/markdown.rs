@@ -141,6 +141,10 @@ mod tests {
         assert_eq!(spans("**Szn 3** ok")[0].0, "Szn 3");
         assert_eq!(spans("2 ** 3")[0], ("2 ** 3".into(), base));
         assert_eq!(spans("Use `/gym season new` now")[1].0, "/gym season new");
+        assert_eq!(
+            spans("[x](ftp://example.com)")[0].0,
+            "[x](ftp://example.com)"
+        );
         let mention = palette::chip(palette::MENTION_FG, palette::MENTION_BG);
         let got = spans("<@1> <@!2> <#9> <#8>");
         for (i, want) in ["@Adam", "@unknown-user", "#gym-tracker", "#unknown"]

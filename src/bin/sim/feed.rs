@@ -329,6 +329,7 @@ mod tests {
     fn pairing_reactions_and_grouping() {
         for (line, defers) in [
             ("/gym season end", true),
+            ("/gym season list", false),
             ("/gym log push image:x.png", false),
         ] {
             let got = steps(&[command("Adam", line), bot_post(1, "reply", Vec::new())]);
@@ -342,6 +343,9 @@ mod tests {
             &got[..],
             [Step::Command(_), Step::Reply { invoked: None, .. }]
         ));
+        assert!(got[1].visible_to("Jess") && !got[1].visible_to("Adam"));
+        let eph_entry = ephemeral_entry(5, "Jess", "x");
+        assert!(eph_entry.visible_to("Jess") && !eph_entry.visible_to("Adam"));
         assert_eq!(
             post_reply(1, Author::Bot, "x").audience(),
             Audience::Everyone
@@ -362,7 +366,10 @@ mod tests {
         };
         let r = |u, e, add| reaction(u, e, 4, add);
         for (events, want) in [
-            (vec![r("Jess", "✅", true)], "✅:Strive Together,Jess"),
+            (
+                vec![r("Jess", "✅", true), r("Jess", "✅", true)],
+                "✅:Strive Together,Jess",
+            ),
             (
                 vec![r("Marco", "🔥", true)],
                 "✅:Strive Together,Jess|🔥:Marco",
@@ -378,12 +385,18 @@ mod tests {
         assert_eq!((clocked.entries[1].at, clocked.clock), (at(10), at(10)));
         let reply = |id| post_reply(id, Author::Bot, "x");
         let base = reply_entry(5, None, reply(6));
+        let within = reply_entry(11, None, reply(6));
+        let seven = reply_entry(12, None, reply(6));
+        let after = reply_entry(13, None, reply(6));
         let invoked = reply_entry(5, Some("/gym log push"), reply(6));
         let other = reply_entry(5, None, post_reply(6, Author::User("Jess".into()), "x"));
         let cmd = command_entry(5, "/time +1h");
         let eph = ephemeral_entry(5, "Jess", "x");
         for (prev, next, want) in [
             (None, &base, true),
+            (Some(&base), &within, false),
+            (Some(&base), &seven, false),
+            (Some(&base), &after, true),
             (Some(&base), &invoked, true),
             (Some(&base), &other, true),
             (Some(&cmd), &base, true),
