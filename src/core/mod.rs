@@ -7,6 +7,7 @@ pub mod reactions;
 pub mod rollover;
 pub mod season;
 pub mod vote;
+pub mod wrapped;
 
 pub use people::{People, Person};
 pub use post::{File, FileKind, Post};

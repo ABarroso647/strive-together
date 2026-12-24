@@ -84,12 +84,16 @@ impl Sim {
         self.run_action(by, &format!("/time {arg}"));
     }
 
-    pub fn season_new(&mut self, by: &Persona) {
-        self.run_action(by, "/gym season new");
+    /// Starts a new season as `by` (admin only), counting the current week when `include_current_week`.
+    pub fn season_new(&mut self, by: &Persona, include_current_week: bool) {
+        let line = format!("/gym season new include_current_week:{include_current_week}");
+        self.run_action(by, &line);
     }
 
-    pub fn season_end(&mut self, by: &Persona) {
-        self.run_action(by, "/gym season end");
+    /// Ends the current season as `by` (admin only), counting the current week when `include_current_week`.
+    pub fn season_end(&mut self, by: &Persona, include_current_week: bool) {
+        let line = format!("/gym season end include_current_week:{include_current_week}");
+        self.run_action(by, &line);
     }
 
     pub fn season_list(&mut self, by: &Persona) {

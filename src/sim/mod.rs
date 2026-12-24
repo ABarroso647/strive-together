@@ -22,6 +22,7 @@ use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use crate::Error;
 use crate::core::log::WeeksAgo;
 use crate::core::rollover::{self, NextPeriod};
+use crate::core::season::{After, CurrentWeek};
 use crate::core::vote::VOTE_EMOJIS;
 use crate::core::{self, File, Post, reactions, season};
 use crate::db::gym::models::VoteTable;
@@ -477,36 +478,73 @@ impl Sim {
                 let conn = self.seeded.db.conn();
                 core::loa::open(&conn, &request, &draft, vote_message_id)?;
             }
-            ["season", sub, rest @ ..] => {
-                only(&parse_args(rest).1, &[])?;
-                match *sub {
-                    "new" | "end" if !self.admins.contains(&user_id) => {
+            ["season", sub, rest @ ..] => match *sub {
+                "new" | "end" => {
+                    let (_, opts) = parse_args(rest);
+                    only(&opts, &["include_current_week"])?;
+                    let include_current_week = match opt(&opts, "include_current_week") {
+                        Some(v) if v.eq_ignore_ascii_case("true") => true,
+                        Some(v) if v.eq_ignore_ascii_case("false") => false,
+                        Some(_) => return Err("include_current_week must be true or false.".into()),
+                        None => return Err("Missing include_current_week.".into()),
+                    };
+                    if !self.admins.contains(&user_id) {
                         self.ephemeral(user, NO_RESPONSE);
-                    }
-                    "new" => {
-                        let reply = season::new(&self.seeded.db.conn(), g, user_id, now)?;
-                        self.post(Post::text(reply));
-                    }
-                    "end" => {
-                        let ending = season::prepare_end(&self.seeded.db.conn(), g)?;
-                        if matches!(ending.week, core::season::FinalWeek::Active(_)) {
+                    } else {
+                        let after = if *sub == "new" {
+                            After::NextSeason
+                        } else {
+                            After::OffSeason
+                        };
+                        let closing = {
+                            let conn = self.seeded.db.conn();
+                            season::prepare(
+                                &conn,
+                                g,
+                                after,
+                                CurrentWeek::from(include_current_week),
+                            )?
+                        };
+                        if closing.needs_rollover(now) {
                             votes::close_disputes(self, g)?;
                         }
-                        let posts =
-                            season::final_week(&self.seeded.db, &ending, &self.seeded.people, now)?;
-                        let reply = season::close(&self.seeded.db.conn(), user_id, &ending, now)?;
+                        let rollover = season::final_week(
+                            &self.seeded.db,
+                            &closing,
+                            &self.seeded.people,
+                            now,
+                        )?;
+                        let recap = {
+                            let conn = self.seeded.db.conn();
+                            let closed = season::close(&conn, user_id, &closing, now)?;
+                            season::recap(&conn, closed, &self.seeded.people)?
+                        };
+                        let photo = recap
+                            .hyped()
+                            .and_then(|h| self.seeded.photos.get(&h.log_id));
+                        let (reply, wrapped) = recap.into_parts();
+                        let wrapped = wrapped
+                            .map(|w| {
+                                core::wrapped::wrapped_posts(
+                                    &w,
+                                    &self.seeded.people,
+                                    photo.as_deref(),
+                                )
+                            })
+                            .transpose()?
+                            .unwrap_or_default();
                         self.post(Post::text(reply));
-                        for post in posts {
-                            self.post(post);
-                        }
+                        rollover.into_iter().for_each(|post| self.post(post));
+                        wrapped.into_iter().for_each(|post| self.post(post));
                     }
-                    "list" => {
-                        let reply = season::list(&self.seeded.db.conn(), g)?;
-                        self.post(Post::text(reply));
-                    }
-                    _ => return Err(format!("Unknown command /gym season {sub}.").into()),
                 }
-            }
+                "list" => {
+                    only(&parse_args(rest).1, &[])?;
+                    let reply = season::list(&self.seeded.db.conn(), g)?;
+                    self.post(Post::text(reply));
+                }
+                _ => return Err(format!("Unknown command /gym season {sub}.").into()),
+            },
             _ => return Err(format!("Unknown command /gym {}.", args.join(" ")).into()),
         }
         Ok(())

@@ -961,6 +961,28 @@ pub fn set_period_season(
     Ok(())
 }
 
+/// Shorten a period (used when a week is closed early).
+pub fn update_period_end(
+    conn: &Connection,
+    period_id: i64,
+    end_time: &str,
+) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "UPDATE gym_periods SET end_time = ? WHERE id = ?",
+        params![end_time, period_id],
+    )?;
+    Ok(())
+}
+
+/// Take a period out of any season (it becomes off-season).
+pub fn clear_period_season(conn: &Connection, period_id: i64) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "UPDATE gym_periods SET season_id = NULL WHERE id = ?",
+        [period_id],
+    )?;
+    Ok(())
+}
+
 /// Tag all periods for a guild that have no season yet (retroactive Szn 1 assignment).
 pub fn tag_unassigned_periods(
     conn: &Connection,
