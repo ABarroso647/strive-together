@@ -13,6 +13,7 @@ use crate::palette;
 use crate::wrap::wrap;
 
 pub const GUTTER: u16 = 8;
+const NO_RESPONSE: &str = "The application did not respond";
 pub type MediaKey = (usize, usize);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -62,6 +63,7 @@ enum Kind<'a> {
         reactions: &'a [Reactions],
     },
     Ephemeral,
+    Notice,
     Thinking(Audience),
 }
 
@@ -82,7 +84,7 @@ impl Kind<'_> {
 
     fn ephemeral(&self) -> bool {
         match self {
-            Kind::Post { .. } => false,
+            Kind::Post { .. } | Kind::Notice => false,
             Kind::Ephemeral => true,
             Kind::Thinking(audience) => !matches!(audience, Audience::Everyone),
         }
@@ -136,6 +138,13 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Vec<Block> {
                             reactions: feed.reactions_on(*id),
                         },
                         new_day || starts_group(previous, entry),
+                    ),
+                    Reply::Ephemeral { text, .. } if text == NO_RESPONSE => (
+                        Actor::Bot,
+                        vec![Line::from(palette::span(text.clone(), palette::muted()))],
+                        Vec::new(),
+                        Kind::Notice,
+                        true,
                     ),
                     Reply::Ephemeral { text, .. } => (
                         Actor::Bot,
@@ -211,6 +220,7 @@ impl Out<'_> {
     }
 
     fn message(&mut self, message: Message) {
+        let notice = matches!(message.kind, Kind::Notice);
         if message.first {
             self.blank();
         }
@@ -229,7 +239,7 @@ impl Out<'_> {
         };
         let avatar = name_color;
         let mut rows = Vec::new();
-        if message.first {
+        if message.first && !notice {
             let mut header = vec![palette::span(name.clone(), palette::bold(name_color))];
             if bot {
                 header.push(Span::raw(" "));
@@ -258,22 +268,26 @@ impl Out<'_> {
                 rows.extend(wrap(line, content_width));
             }
         }
-        let avatar_text = if bot {
-            let text: String = self.bot.avatar.chars().take(4).collect();
-            format!("{text:^4}")
+        let avatar_letters: String = if bot {
+            self.bot.avatar.chars().take(4).collect()
         } else {
-            initials(&name)
+            name.split_whitespace()
+                .filter_map(|word| word.chars().next())
+                .take(2)
+                .flat_map(char::to_uppercase)
+                .collect()
         };
         let gutter = |row: usize| -> Line<'static> {
+            if notice {
+                return Line::from(" ".repeat(GUTTER as usize));
+            }
             match (message.first, row) {
-                (true, 0) => Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(
-                        avatar_text.clone(),
-                        palette::bold(palette::WHITE).bg(avatar),
-                    ),
-                    Span::raw("  "),
-                ]),
+                (true, 0) => {
+                    let mut spans = vec![Span::raw("  ")];
+                    spans.extend(avatar_spans(&avatar_letters, avatar));
+                    spans.push(Span::raw("  "));
+                    Line::from(spans)
+                }
                 (true, 1) => Line::from(vec![
                     Span::raw("  "),
                     Span::styled("▀▀▀▀", palette::fg(avatar)),
@@ -338,7 +352,7 @@ impl Out<'_> {
                     palette::chip(palette::TEXT, palette::CHIP_BG)
                 };
                 spans.push(palette::span(
-                    format!(" {} {} ", reaction.emoji, reaction.users.len()),
+                    format!("{} {} ", reaction.emoji, reaction.users.len()),
                     style,
                 ));
             }
@@ -347,21 +361,35 @@ impl Out<'_> {
         }
         if message.kind.ephemeral() {
             let mut spans = gutter(row).spans;
-            spans.push(Span::styled("👁 Only you can see this • ", palette::muted()));
+            spans.push(Span::styled("Only you can see this • ", palette::muted()));
             spans.push(Span::styled("Dismiss message", palette::fg(palette::LINK)));
             self.text(Line::from(spans));
         }
     }
 }
 
-fn initials(name: &str) -> String {
-    let letters: String = name
-        .split_whitespace()
-        .filter_map(|w| w.chars().next())
-        .take(2)
-        .flat_map(char::to_uppercase)
-        .collect();
-    format!("{letters:^4}")
+fn avatar_spans(letters: &str, color: ratatui::style::Color) -> Vec<Span<'static>> {
+    let len = letters.chars().count().min(4);
+    let text: String = letters.chars().take(len).collect();
+    let pad = 4usize.saturating_sub(len);
+    let (left, right) = (pad / 2, pad - pad / 2);
+    let mut spans = Vec::new();
+    if left > 0 {
+        spans.push(palette::span(
+            "▀".repeat(left),
+            palette::fg(color).bg(color),
+        ));
+    }
+    if !text.is_empty() {
+        spans.push(palette::span(text, palette::bold(palette::WHITE).bg(color)));
+    }
+    if right > 0 {
+        spans.push(palette::span(
+            "▀".repeat(right),
+            palette::fg(color).bg(color),
+        ));
+    }
+    spans
 }
 
 fn timestamp(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
@@ -402,7 +430,9 @@ pub fn invocation_spans(invocation: &Invocation) -> Vec<Span<'static>> {
         .next()
         .unwrap_or('?');
     vec![
-        palette::span("  ╭── ", palette::fg(palette::DIVIDER)),
+        Span::raw("   "),
+        palette::span("╭──", palette::fg(palette::DIVIDER)),
+        Span::raw("  "),
         palette::span(
             format!("{initial} "),
             palette::bold(palette::WHITE).bg(color),
@@ -437,8 +467,8 @@ mod tests {
         let expected = [
             "  ─── December 20, 2026 ────",
             "",
-            "  ╭── A Adam used ⌗ gym season end",
-            "   TB   Test Bot  APP   Today at 12:05 PM  #1",
+            "   ╭──  A Adam used ⌗ gym season end",
+            "  ▀TB▀  Test Bot  APP   Today at 12:05 PM  #1",
             "  ▀▀▀▀  Szn 3 has ended for",
             "        @Jess",
             "    #2  🏁 Wrapped",
@@ -491,7 +521,7 @@ mod tests {
         };
         assert_eq!(
             line("/gym log push note:big day out"),
-            "  ╭── A Adam used ⌗ gym log"
+            "   ╭──  A Adam used ⌗ gym log"
         );
         for (text, want) in [
             (
@@ -536,7 +566,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(line.to_string().trim_end(), "  ╭── A Adam used ⌗ gym log");
+        assert_eq!(line.to_string().trim_end(), "   ╭──  A Adam used ⌗ gym log");
         let span = |text: &str| line.spans.iter().find(|s| s.content == text).unwrap();
         let color = palette::avatar("Adam");
         let avatar = span("A ");
@@ -584,13 +614,19 @@ mod tests {
             .unwrap();
         assert_eq!(
             header.to_string().trim_end(),
-            "   TB   Tester Bot  APP   Today at 12:05 PM  #1"
+            "  ▀TB▀  Tester Bot  APP   Today at 12:05 PM  #1"
         );
         let span = |text: &str| header.spans.iter().find(|s| s.content == text).unwrap();
         let name = span("Tester Bot");
         assert_eq!(name.style.fg, Some(fake));
         assert!(name.style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(span(" TB ").style.bg, Some(fake));
+        let pad = span("▀");
+        assert_eq!((pad.style.fg, pad.style.bg), (Some(fake), Some(fake)));
+        let letters = span("TB");
+        assert_eq!(
+            (letters.style.fg, letters.style.bg),
+            (Some(palette::WHITE), Some(fake))
+        );
         let badge = span(" APP ");
         assert_eq!(
             badge.style,

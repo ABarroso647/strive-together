@@ -507,7 +507,7 @@ mod tests {
             app_with_bot(ProtocolType::Halfblocks, true, bot),
         );
         let text = screen(&mut app, t);
-        has(&text, &["Tester Bot  APP", "TB   Tester Bot"]);
+        has(&text, &["Tester Bot  APP", "▀TB▀  Tester Bot"]);
         assert!(!text.contains("Test Bot"));
         let mut terminal = TestTerminal::new(TestBackend::new(100, 40)).unwrap();
         terminal.draw(|frame| app.draw(frame, t)).unwrap();
@@ -577,5 +577,278 @@ mod tests {
                 "width {width}"
             );
         }
+    }
+
+    #[test]
+    fn every_scenario_keeps_the_same_message_columns() {
+        use crate::feed::{Body, Reply, starts_group};
+        use gym_tracker_bot::sim::scenarios;
+
+        let height = 500u16;
+        for scenario in scenarios() {
+            let mut app = {
+                let mut picker = ratatui_image::picker::Picker::halfblocks();
+                picker.set_protocol_type(ProtocolType::Halfblocks);
+                App::new(
+                    Box::new((scenario.build)()),
+                    Images::new(picker),
+                    1.0,
+                    true,
+                    Bot::default(),
+                )
+            };
+            for width in [100u16, 140, 162] {
+                let mut terminal = TestTerminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| app.draw(frame, Instant::now()))
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                let sym = |x: u16, y: u16| buffer[(x, y)].symbol();
+                let is_space = |x: u16, y: u16| sym(x, y).trim().is_empty();
+                let total: u16 = app.blocks.iter().map(Block::height).sum();
+                let body_height = height - 6;
+                assert!(
+                    total <= body_height,
+                    "{} {width}: feed needs {total} rows, body is {body_height}",
+                    scenario.name
+                );
+                let mut image_rows = vec![false; usize::from(height)];
+                let mut cursor = 2 + (body_height - total);
+                for block in &app.blocks {
+                    let rows = block.height();
+                    if matches!(block, Block::Image { .. }) {
+                        for y in cursor..cursor + rows {
+                            image_rows[usize::from(y)] = true;
+                        }
+                    }
+                    cursor += rows;
+                }
+                let cell_char = |x: u16, y: u16| {
+                    let s = sym(x, y);
+                    let mut chars = s.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(c), None) => Some(c),
+                        _ => None,
+                    }
+                };
+                let row_text =
+                    |y: u16| -> String { (0..width).map(|x| sym(x, y)).collect::<String>() };
+                let feed = 2..height - 4;
+                for y in feed.clone() {
+                    let non: Vec<u16> = (0..width).filter(|&x| !is_space(x, y)).collect();
+                    if non.is_empty() || sym(2, y) == "─" {
+                        continue;
+                    }
+                    for bad in [0u16, 1, 6, 7] {
+                        assert!(
+                            is_space(bad, y),
+                            "{} {width}: y={y} glyph at col {bad}: {:?}",
+                            scenario.name,
+                            row_text(y)
+                        );
+                    }
+                    if image_rows[usize::from(y)] {
+                        let cell = &buffer[(super::GUTTER, y)];
+                        let style = cell.style();
+                        assert!(
+                            !cell.symbol().trim().is_empty()
+                                || style.fg != Some(palette::TEXT)
+                                || style.bg != Some(palette::BG),
+                            "{} {width}: y={y} image missing at col {}: {:?}",
+                            scenario.name,
+                            super::GUTTER,
+                            row_text(y)
+                        );
+                    } else if let Some(&first) = non.iter().find(|&&x| x >= 6) {
+                        assert_eq!(
+                            first,
+                            super::GUTTER,
+                            "{} {width}: y={y} content starts at col {first}: {:?}",
+                            scenario.name,
+                            row_text(y)
+                        );
+                    }
+                }
+
+                let bot_color = palette::avatar(&Bot::default().name);
+                let mut avatars = 0;
+                for y in feed.clone() {
+                    if (2..=5).all(|x| buffer[(x, y)].style().bg == Some(bot_color)) {
+                        avatars += 1;
+                        for x in 2..=5 {
+                            assert!(
+                                !is_space(x, y),
+                                "{} {width}: avatar top row gap at col {x}: {:?}",
+                                scenario.name,
+                                row_text(y)
+                            );
+                        }
+                        assert!(buffer[(1, y)].style().bg != Some(bot_color));
+                        assert!(buffer[(6, y)].style().bg != Some(bot_color));
+                        let next = y + 1;
+                        for x in 2..=5 {
+                            assert_eq!(
+                                sym(x, next),
+                                "▀",
+                                "{} {width}: avatar bottom row at col {x}: {:?}",
+                                scenario.name,
+                                row_text(next)
+                            );
+                        }
+                        assert!(is_space(1, next) && is_space(6, next));
+                    }
+                }
+
+                let mut expected = Vec::new();
+                let mut previous: Option<&crate::feed::Entry> = None;
+                for entry in app
+                    .feed
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.visible_to(&app.viewer))
+                {
+                    let new_day =
+                        previous.is_none_or(|p| p.at.date_naive() != entry.at.date_naive());
+                    if let Body::Reply {
+                        reply: Reply::Post { id, .. },
+                        ..
+                    } = &entry.body
+                    {
+                        expected.push((*id, new_day || starts_group(previous, entry)));
+                    }
+                    previous = Some(entry);
+                }
+                let bot_name = app.feed.bot.name.clone();
+                let mut headers = 0;
+                for (id, first) in &expected {
+                    let mut found = Vec::new();
+                    for y in feed.clone() {
+                        for x in 0..width {
+                            if sym(x, y) != "#" {
+                                continue;
+                            }
+                            let mut digits = String::new();
+                            let mut cx = x + 1;
+                            while cx < width && cell_char(cx, y).is_some_and(|c| c.is_ascii_digit())
+                            {
+                                digits.push_str(sym(cx, y));
+                                cx += 1;
+                            }
+                            if digits == id.to_string()
+                                && (cx >= width
+                                    || !cell_char(cx, y).is_some_and(|c| c.is_ascii_digit()))
+                            {
+                                found.push((y, x));
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        found.len(),
+                        1,
+                        "{} {width}: post #{id} should appear once: {found:?}",
+                        scenario.name
+                    );
+                    let (y, x) = found[0];
+                    if *first {
+                        assert!(
+                            x > super::GUTTER,
+                            "{} {width}: first post #{id} id belongs in the header: {x}",
+                            scenario.name
+                        );
+                        for (i, ch) in bot_name.chars().enumerate() {
+                            assert_eq!(
+                                sym(super::GUTTER + i as u16, y),
+                                ch.to_string(),
+                                "{} {width}: bot name at col {}: {:?}",
+                                scenario.name,
+                                super::GUTTER + i as u16,
+                                row_text(y)
+                            );
+                        }
+                        headers += 1;
+                    } else {
+                        assert!(
+                            x <= 5,
+                            "{} {width}: continuation #{id} id belongs in the gutter: {x}",
+                            scenario.name
+                        );
+                    }
+                }
+                assert_eq!(
+                    avatars, headers,
+                    "{} {width}: one avatar block per header",
+                    scenario.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ephemeral_replies_and_system_notices_render_cleanly() {
+        use gym_tracker_bot::sim::Sim;
+
+        let t = Instant::now();
+        let mut picker = ratatui_image::picker::Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Halfblocks);
+        let mut app = App::new(
+            Box::new(Sim::demo()),
+            Images::new(picker),
+            1.0,
+            true,
+            Bot::default(),
+        );
+        type_line(&mut app, "/gym log yoga");
+        app.update(t);
+        let later = t + Duration::from_millis(600);
+        app.update(later);
+        let text = screen_at(&mut app, 120, 20, later);
+        assert!(
+            text.contains("Activity type 'yoga' doesn't exist."),
+            "{text}"
+        );
+        assert!(text.contains("Test Bot  APP"), "{text}");
+        let footer = text
+            .lines()
+            .find(|line| line.contains("Only you can see this"))
+            .unwrap();
+        assert!(footer.contains("Dismiss message"), "{footer}");
+        assert_eq!(
+            footer.len() - footer.trim_start().len(),
+            super::GUTTER as usize,
+            "{footer}"
+        );
+        let header = text
+            .lines()
+            .find(|line| line.contains("Test Bot  APP"))
+            .unwrap();
+        assert!(!header.contains('#'), "{header}");
+
+        let mut picker = ratatui_image::picker::Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Halfblocks);
+        let mut denied = App::new(
+            Box::new(Sim::demo()),
+            Images::new(picker),
+            1.0,
+            true,
+            Bot::default(),
+        );
+        denied.handle(term_key(KeyCode::Tab));
+        type_line(&mut denied, "/gym season end");
+        denied.update(t);
+        let later = t + Duration::from_secs(10);
+        denied.update(later);
+        let text = screen_at(&mut denied, 120, 20, later);
+        assert!(text.contains("The application did not respond"), "{text}");
+        assert!(!text.contains("Test Bot"), "{text}");
+        assert!(!text.contains("Only you can see this"), "{text}");
+        let notice = text
+            .lines()
+            .find(|line| line.contains("The application did not respond"))
+            .unwrap();
+        assert_eq!(
+            notice.len() - notice.trim_start().len(),
+            super::GUTTER as usize,
+            "{notice}"
+        );
     }
 }
