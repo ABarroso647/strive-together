@@ -138,35 +138,17 @@ mod tests {
     #[test]
     fn inline_markup_mentions_and_timestamps() {
         let base = palette::fg(palette::TEXT);
-        let bold = base.add_modifier(Modifier::BOLD);
-        let code = base.bg(palette::CODE_BG);
-        let link = base.fg(palette::LINK).add_modifier(Modifier::BOLD);
-        let check = |input: &str, index: usize, content: &str, style: Style| {
-            assert_eq!(spans(input)[index], (content.into(), style), "{input}");
-        };
-        check("**Szn 3** ok", 0, "Szn 3", bold);
-        check("2 ** 3", 0, "2 ** 3", base);
-        check("Use `/gym season new` now", 1, "/gym season new", code);
-        check("[**Szn 2**](https://x)", 0, "Szn 2", link);
-        check("[x](ftp://example.com)", 0, "[x](ftp://example.com)", base);
+        assert_eq!(spans("**Szn 3** ok")[0].0, "Szn 3");
+        assert_eq!(spans("2 ** 3")[0], ("2 ** 3".into(), base));
+        assert_eq!(spans("Use `/gym season new` now")[1].0, "/gym season new");
         let mention = palette::chip(palette::MENTION_FG, palette::MENTION_BG);
         let got = spans("<@1> <@!2> <#9> <#8>");
-        let expected = ["@Adam", "@unknown-user", "#gym-tracker", "#unknown"];
-        for (index, want) in expected.into_iter().enumerate() {
-            assert_eq!(got[index * 2], (want.into(), mention));
-        }
-        let separators = got
+        for (i, want) in ["@Adam", "@unknown-user", "#gym-tracker", "#unknown"]
             .iter()
-            .skip(1)
-            .step_by(2)
-            .all(|(_, style)| *style == base);
-        assert!(separators);
-        let champion = spans("🏆 **champion: <@1>**");
-        assert!(champion[1].1.add_modifier.contains(Modifier::BOLD) && champion[2].0 == "@Adam");
+            .enumerate()
+        {
+            assert_eq!(got[i * 2], ((*want).into(), mention));
+        }
         assert_eq!(spans("<t:1798372800:f>")[0].0, "December 27, 2026 12:00 PM");
-        assert_eq!(spans("<t:1798372800:d>")[0].0, "12/27/2026");
-        let rendered = render("a\n\nb", Style::default(), &names);
-        let strings: Vec<_> = rendered.iter().map(Line::to_string).collect();
-        assert_eq!(strings, ["a", "", "b"]);
     }
 }

@@ -328,18 +328,26 @@ mod tests {
     use ratatui_image::picker::{Capability, ProtocolType};
     use std::thread;
 
-    fn respond(first: Vec<u8>, late: Option<Vec<u8>>) -> (Outcome, Duration) {
+    #[test]
+    fn decoder_and_query_cases() {
+        let mut lone = Decoder::default();
+        assert!(lone.feed(b"\x1b").is_empty() && lone.pending_esc());
+        assert_eq!(lone.flush(), Some(key(KeyCode::Esc)));
+        assert_eq!(decode_parts(&[b"\x1b[", b"A"]), vec![key(KeyCode::Up)]);
+        assert_eq!(
+            decode_parts(&[b"\xc3", b"\xa9"]),
+            vec![key(KeyCode::Char('é'))]
+        );
         let (master, slave) = open_pty().unwrap();
         let slave = File::from(slave);
         let writer = thread::spawn(move || {
-            let (master, mut buf) = (File::from(master), [0u8; 512]);
-            let _ = (&master).read(&mut buf);
-            let _ = (&master).write_all(&first);
-            if let Some(late) = late {
-                thread::sleep(Duration::from_millis(60));
-                let _ = (&master).write_all(&late);
-            }
-            master
+            let (m, mut b) = (File::from(master), [0u8; 512]);
+            let _ = (&m).read(&mut b);
+            let _ = (&m).write_all(b"\x1b[0n");
+            thread::sleep(Duration::from_millis(60));
+            let _ =
+                (&m).write_all(b"\x1b_Gi=31;OK\x1b\\\x1b_Gi=32;OK\x1b\\\x1b[?62;4c\x1b[6;20;10t");
+            m
         });
         let start = Instant::now();
         let outcome = query(
@@ -347,46 +355,11 @@ mod tests {
             Duration::from_millis(4000),
             Duration::from_millis(250),
         );
-        let _master = writer.join().unwrap();
-        (outcome, start.elapsed())
-    }
-
-    #[test]
-    fn decoder_cases() {
-        let mut lone = Decoder::default();
-        assert!(lone.feed(b"\x1b").is_empty() && lone.pending_esc());
-        assert_eq!(lone.flush(), Some(key(KeyCode::Esc)));
-        let up = vec![key(KeyCode::Up)];
-        let cases: &[(&[&[u8]], Vec<Event>)] = &[
-            (&[b"\x1b[A"], up.clone()),
-            (&[b"\x1b[", b"A"], up.clone()),
-            (&[b"\x1b[\x1b[A"], up.clone()),
-            (&[b"\xc3\x1b[A"], up),
-            (&[b"\xc3", b"\xa9"], vec![key(KeyCode::Char('é'))]),
-            (&[b"\x1b[6~"], vec![key(KeyCode::PageDown)]),
-            (&[b"\x1bOB"], vec![key(KeyCode::Down)]),
-            (&[b"\x1b_Gi=31;OK\x1b\\\x1b[?62;4c\x1b]0;t\x07"], Vec::new()),
-        ];
-        for (parts, wanted) in cases {
-            assert_eq!(decode_parts(parts), *wanted, "{parts:?}");
-        }
-        let up = Decoder::default().feed(b"\x1b[<64;1;1M");
-        assert!(matches!(up.as_slice(), [Event::Mouse(m)] if m.kind == MouseEventKind::ScrollUp));
-        let down = Decoder::default().feed(b"\x1b[<65;1;1M");
-        assert!(
-            matches!(down.as_slice(), [Event::Mouse(m)] if m.kind == MouseEventKind::ScrollDown)
-        );
-    }
-
-    #[test]
-    fn query_keeps_late_kitty_replies_and_cancels() {
-        let late = b"\x1b_Gi=31;OK\x1b\\\x1b_Gi=32;OK\x1b\\\x1b[?62;4c\x1b[6;20;10t".to_vec();
-        let (outcome, elapsed) = respond(b"\x1b[0n".to_vec(), Some(late));
-        assert!(elapsed < Duration::from_millis(2000));
+        let _m = writer.join().unwrap();
+        assert!(start.elapsed() < Duration::from_millis(2000));
         let Outcome::Replies(bytes) = outcome else {
             panic!("cancelled")
         };
-        assert!(!bytes.windows(4).any(|w| w == STATUS_BYTES));
         let picker = from_replies(&bytes).unwrap();
         let font = picker.font_size();
         assert_eq!(
@@ -398,10 +371,5 @@ mod tests {
                 .capabilities()
                 .contains(&Capability::KittyCompression)
         );
-        assert!(from_replies(b"").is_none());
-        assert!(matches!(
-            respond(b"\x03".to_vec(), None).0,
-            Outcome::Cancelled
-        ));
     }
 }

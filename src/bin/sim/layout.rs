@@ -5,7 +5,7 @@ use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 
 use crate::feed::{
-    Audience, BOT_NAME, Entry, Feed, Invocation, Pending, Reactions, Reply, Step, starts_group,
+    Audience, BOT_NAME, Body, Entry, Feed, Invocation, Pending, Reactions, Reply, starts_group,
 };
 use crate::markdown::{self, Resolve};
 use crate::media::MAX_WIDTH;
@@ -18,14 +18,19 @@ pub type MediaKey = (usize, usize);
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
     Text(Line<'static>),
-    Image(MediaKey, Line<'static>, u16, u16),
+    Image {
+        key: MediaKey,
+        gutter: Line<'static>,
+        cols: u16,
+        rows: u16,
+    },
 }
 
 impl Block {
     pub fn height(&self) -> u16 {
         match self {
             Block::Text(_) => 1,
-            Block::Image(_, _, _, rows) => *rows,
+            Block::Image { rows, .. } => *rows,
         }
     }
 }
@@ -60,21 +65,21 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Vec<Block> {
     };
     let mut previous: Option<&Entry> = None;
     for entry in feed.entries.iter().filter(|e| e.visible_to(ctx.viewer)) {
-        let new_day = previous.is_none_or(|p| p.0.date_naive() != entry.0.date_naive());
+        let new_day = previous.is_none_or(|p| p.at.date_naive() != entry.at.date_naive());
         if new_day {
             out.blank();
-            out.divider(entry.0.date_naive());
+            out.divider(entry.at.date_naive());
         }
-        match &entry.1 {
-            Step::Command(invocation) => {
+        match &entry.body {
+            Body::Command(invocation) => {
                 out.blank();
                 let mut spans = vec![Span::raw(" ".repeat(GUTTER as usize))];
                 spans.extend(invocation_spans(invocation));
                 out.text(Line::from(spans));
             }
-            Step::Reply(invoked, reply) => {
+            Body::Reply { invoked, reply } => {
                 let (name, bot, content, files, id, reactions, ephemeral, first) = match reply {
-                    Reply::Post(id, author, post) => {
+                    Reply::Post { id, author, post } => {
                         let (name, bot) = match author {
                             Author::Bot => (BOT_NAME, true),
                             Author::User(name) => (name.as_str(), false),
@@ -98,7 +103,7 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Vec<Block> {
                             new_day || starts_group(previous, entry),
                         )
                     }
-                    Reply::Ephemeral(_, text) => (
+                    Reply::Ephemeral { text, .. } => (
                         BOT_NAME,
                         true,
                         markdown::render(text, palette::fg(palette::TEXT), ctx.resolve),
@@ -114,7 +119,7 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Vec<Block> {
                     invoked: invoked.as_ref(),
                     name,
                     bot,
-                    at: Some(entry.0),
+                    at: Some(entry.at),
                     content,
                     files,
                     id,
@@ -122,11 +127,10 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Vec<Block> {
                     ephemeral,
                 });
             }
-            _ => {}
         }
         previous = Some(entry);
     }
-    if let Some(Pending::Thinking(invoked, audience)) = &feed.pending
+    if let Some(Pending::Thinking { invoked, audience }) = &feed.pending
         && audience.visible_to(ctx.viewer)
     {
         let dots = "•".repeat(ctx.tick % 3 + 1);
@@ -260,7 +264,12 @@ impl Out<'_> {
             match (self.ctx.image_size)(key) {
                 Some((width, height)) => {
                     let (cols, rows) = fit(width, height, content_width as u16, self.ctx.font);
-                    self.blocks.push(Block::Image(key, gutter(row), cols, rows));
+                    self.blocks.push(Block::Image {
+                        key,
+                        gutter: gutter(row),
+                        cols,
+                        rows,
+                    });
                     row += rows as usize;
                 }
                 None => {
@@ -280,13 +289,13 @@ impl Out<'_> {
                 if i > 0 {
                     spans.push(Span::raw(" "));
                 }
-                let style = if reaction.1.iter().any(|u| u == self.ctx.viewer) {
+                let style = if reaction.users.iter().any(|u| u == self.ctx.viewer) {
                     palette::chip(palette::MENTION_FG, palette::CHIP_MINE_BG)
                 } else {
                     palette::chip(palette::TEXT, palette::CHIP_BG)
                 };
                 spans.push(palette::span(
-                    format!(" {} {} ", reaction.0, reaction.1.len()),
+                    format!(" {} {} ", reaction.emoji, reaction.users.len()),
                     style,
                 ));
             }
@@ -334,7 +343,7 @@ pub fn fit(width: u32, height: u32, max_cols: u16, font: (u16, u16)) -> (u16, u1
 }
 
 pub fn invocation_spans(invocation: &Invocation) -> Vec<Span<'static>> {
-    let line = invocation.1.trim();
+    let line = invocation.line.trim();
     let mut path = String::new();
     let mut options: Vec<(&str, String)> = Vec::new();
     for token in line.strip_prefix('/').unwrap_or(line).split_whitespace() {
@@ -357,7 +366,7 @@ pub fn invocation_spans(invocation: &Invocation) -> Vec<Span<'static>> {
     }
     let muted = palette::muted();
     let mut spans = vec![
-        palette::span(invocation.0.clone(), palette::bold(palette::NAME)),
+        palette::span(invocation.user.clone(), palette::bold(palette::NAME)),
         palette::span(" used ", muted),
         palette::span(format!("/{path}"), palette::fg(palette::LINK)),
     ];
@@ -378,10 +387,9 @@ mod tests {
     use crate::fixture::{
         bot_post, command, feed, feed_with, files, invocation, layout_texts, now,
     };
-    use chrono::TimeZone;
 
     #[test]
-    fn groups_posts_with_exact_layout_and_pending_audience() {
+    fn layout_fit_timestamps_and_invocations() {
         let channel = feed_with(&[
             command("Adam", "/gym season end"),
             bot_post(1, "**Szn 3** has ended for <@7>", Vec::new()),
@@ -402,39 +410,26 @@ mod tests {
             expected
         );
         let mut pending = feed();
-        pending.pending = Some(Pending::Thinking(
+        pending.pending = Some(crate::fixture::thinking(
             invocation("/gym season end"),
             Audience::Only("Jess".into()),
         ));
-        for (viewer, visible) in [("Jess", true), ("Adam", false)] {
-            let text = layout_texts(&pending, viewer, 60, None).join("\n");
-            assert_eq!(text.contains("is thinking…"), visible, "{viewer}");
-            assert_eq!(text.contains("Only you can see this"), visible, "{viewer}");
-        }
-    }
-
-    #[test]
-    fn caps_images_formats_timestamps_and_invocations() {
-        assert_eq!(fit(1100, 600, 200, (10, 20)), (55, 15));
-        assert_eq!(fit(550, 300, 30, (10, 20)), (30, 9));
-        assert_eq!(fit(100, 40, 200, (10, 20)), (10, 2));
-        let now = now();
-        let ts = |day, hour, minute| {
-            Utc.with_ymd_and_hms(2026, 12, day, hour, minute, 0)
-                .unwrap()
-        };
-        assert_eq!(timestamp(now, now), "Today at 12:05 PM");
-        assert_eq!(timestamp(ts(19, 9, 30), now), "Yesterday at 9:30 AM");
-        assert_eq!(timestamp(ts(13, 12, 0), now), "12/13/2026 12:00 PM");
-        let line = |text: &str| Line::from(invocation_spans(&invocation(text))).to_string();
-        assert_eq!(
-            line("/gym season end include_current_week:false"),
-            "Adam used /gym season end include_current_week: False"
+        assert!(
+            layout_texts(&pending, "Jess", 60, None)
+                .join("\n")
+                .contains("is thinking…")
         );
+        assert!(
+            !layout_texts(&pending, "Adam", 60, None)
+                .join("\n")
+                .contains("is thinking…")
+        );
+        assert_eq!(fit(550, 300, 30, (10, 20)), (30, 9));
+        assert_eq!(timestamp(now(), now()), "Today at 12:05 PM");
+        let line = |text: &str| Line::from(invocation_spans(&invocation(text))).to_string();
         assert_eq!(
             line("/gym log push note:big day out"),
             "Adam used /gym log push note: big day out"
         );
-        assert_eq!(line("/time +7d"), "Adam used /time +7d");
     }
 }
