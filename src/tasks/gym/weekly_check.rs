@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tokio::time::Duration;
 
 use crate::Data;
+use crate::db::gym::models::{GuildConfig, Period};
 use crate::db::gym::queries;
 use crate::util::time::{
     get_period_end_time, get_period_start_time, parse_datetime, short_date_str,
@@ -152,14 +153,14 @@ async fn check_and_rollover_periods(
 /// `new_period_season_override`: `None` = auto-assign to current season (normal weekly
 ///   rollover), `Some(None)` = leave the new period unassigned (caller will assign it),
 ///   `Some(Some(id))` = assign to a specific season.
-pub async fn rollover_period(
+pub(crate) async fn settle_period(
     http: &Http,
     data: &Data,
-    guild_config: &crate::db::gym::models::GuildConfig,
-    period: &crate::db::gym::models::Period,
+    guild_config: &GuildConfig,
+    period: &Period,
     new_period_start: Option<chrono::DateTime<Utc>>,
     new_period_season_override: Option<Option<i64>>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let guild_id = guild_config.guild_id;
 
     super::votes::close_open_disputes(http, data, guild_id).await?;
@@ -252,6 +253,32 @@ pub async fn rollover_period(
         }
     }
 
+    Ok(users_data
+        .iter()
+        .map(|(user_id, _, _, _)| format!("<@{user_id}>"))
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+pub async fn rollover_period(
+    http: &Http,
+    data: &Data,
+    guild_config: &GuildConfig,
+    period: &Period,
+    new_period_start: Option<chrono::DateTime<Utc>>,
+    new_period_season_override: Option<Option<i64>>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let guild_id = guild_config.guild_id;
+    let mentions = settle_period(
+        http,
+        data,
+        guild_config,
+        period,
+        new_period_start,
+        new_period_season_override,
+    )
+    .await?;
+
     // Format headers
     let period_start = short_date_str(&period.start_time);
     let period_end = short_date_str(&period.end_time);
@@ -287,11 +314,6 @@ pub async fn rollover_period(
 
     let channel = ChannelId::new(guild_config.channel_id);
 
-    let mentions = users_data
-        .iter()
-        .map(|(uid, _, _, _)| format!("<@{}>", uid))
-        .collect::<Vec<_>>()
-        .join(" ");
     let summary_header = format!(
         "**Weekly Summary — {} to {}**\n{}",
         period_start, period_end, mentions
@@ -328,4 +350,49 @@ pub async fn rollover_period(
         guild_config.guild_id
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::testing::{self, GUILD, LOGGED_AT, VOTE_ENDS_AT};
+
+    #[tokio::test]
+    async fn settle_period_closes_pending_disputes() {
+        let (db, period_id) = testing::configured_guild(&[(1, 1)]);
+        let data = crate::Data { db };
+        let (config, period, key, id) = {
+            let conn = data.db.conn();
+            queries::insert_log(&conn, GUILD, 1, period_id, "push", LOGGED_AT).unwrap();
+            let posting = queries::get_disputable_postings(&conn, GUILD)
+                .unwrap()
+                .remove(0);
+            let key = posting.key.clone();
+            let id = queries::insert_dispute(&conn, &posting, 2, "t", 99, VOTE_ENDS_AT).unwrap();
+            (
+                queries::get_guild_config(&conn, GUILD).unwrap().unwrap(),
+                queries::get_current_period(&conn, GUILD).unwrap().unwrap(),
+                key,
+                id,
+            )
+        };
+        settle_period(&Http::new("t"), &data, &config, &period, None, Some(None))
+            .await
+            .unwrap();
+        let conn = data.db.conn();
+        assert!(
+            queries::get_pending_disputes(&conn, GUILD)
+                .unwrap()
+                .is_empty()
+        );
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM gym_log_disputes WHERE id = ?",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "kept");
+        assert_eq!(queries::get_disputed_users(&conn, &key).unwrap(), [1]);
+    }
 }

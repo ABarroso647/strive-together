@@ -1,6 +1,6 @@
 use crate::db::gym::models::VoteTable;
 use crate::db::gym::queries;
-use crate::tasks::gym::votes::{VOTE_HOURS, close_vote, post_vote_message};
+use crate::tasks::gym::votes::{VOTE_HOURS, add_vote_reactions, close_vote, send_vote_message};
 use crate::util::loa;
 use crate::util::mention::join_comma;
 use crate::util::time::{format_datetime, format_utc_short, parse_datetime};
@@ -336,7 +336,7 @@ pub async fn loa_request(ctx: poise::ApplicationContext<'_, Data, Error>) -> Res
     );
 
     let vote_msg =
-        post_vote_message(ctx.serenity_context(), db_result.channel_id, vote_content).await?;
+        send_vote_message(ctx.serenity_context(), db_result.channel_id, vote_content).await?;
 
     // --- Persist ---
     let loa_start_str = format_datetime(&loa_start);
@@ -358,6 +358,7 @@ pub async fn loa_request(ctx: poise::ApplicationContext<'_, Data, Error>) -> Res
         queries::set_vote_message(&conn, VoteTable::Loa, id, vote_msg.id.get())?;
         id
     };
+    add_vote_reactions(ctx.serenity_context(), &vote_msg).await?;
 
     tracing::info!(
         "guild={} user={} cmd=loa_request weeks={} start={} end={} loa_id={}",

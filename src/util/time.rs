@@ -50,17 +50,14 @@ pub fn format_utc_short(dt: &DateTime<Utc>) -> String {
     dt.format("%a %b %-d %H:%M UTC").to_string()
 }
 
-/// Format an RFC3339 datetime string like `format_utc_short`, or `?` if unparseable.
 pub fn format_utc_short_str(s: &str) -> String {
     parse_datetime(s).map_or_else(|_| "?".to_string(), |dt| format_utc_short(&dt))
 }
 
-/// Short human-readable date like "Jun 8".
 pub fn short_date(dt: &DateTime<Utc>) -> String {
     dt.format("%b %-d").to_string()
 }
 
-/// Short date from an RFC3339 string, falling back to its first 10 characters.
 pub fn short_date_str(s: &str) -> String {
     parse_datetime(s).map_or_else(
         |_| s.get(..10).unwrap_or(s).to_string(),
@@ -68,7 +65,6 @@ pub fn short_date_str(s: &str) -> String {
     )
 }
 
-/// Short date and time like "Jun 8 14:05 UTC".
 pub fn short_datetime(dt: &DateTime<Utc>) -> String {
     dt.format("%b %-d %H:%M UTC").to_string()
 }
