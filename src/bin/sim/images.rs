@@ -112,25 +112,42 @@ mod tests {
     use crate::feed::steps;
     use crate::fixture::{bot_post, feed, gif};
     use gym_tracker_bot::core::File;
-    #[test]
-    fn gif_frames_encode_once_and_respect_fps_cap() {
+    use ratatui_image::picker::ProtocolType;
+
+    fn gif_feed() -> Feed {
         let mut feed = feed();
         let bytes = gif(20, 20, &[(0, 20), (200, 20)]);
-        feed.apply(
-            &steps(&[bot_post(
-                1,
-                "",
-                vec![File {
-                    name: "race.gif".into(),
-                    bytes,
-                }],
-            )])[0],
-        );
+        let post = File {
+            name: "race.gif".into(),
+            bytes,
+        };
+        feed.apply(&steps(&[bot_post(1, "", vec![post])])[0]);
+        feed
+    }
+
+    #[test]
+    fn gif_frames_encode_once_and_respect_fps_cap() {
+        let feed = gif_feed();
         let mut images = Images::new(Picker::halfblocks());
         images.load(&feed);
+        let size = Size::new(2, 1);
         let t0 = Instant::now();
         assert_eq!(images.size((1, 0)), Some((20, 20)));
-        let (_, next) = images.frame((1, 0), Size::new(2, 1), t0).unwrap();
+        let (_, next) = images.frame((1, 0), size, t0).unwrap();
         assert_eq!(next, Some(t0 + Duration::from_millis(83)));
+        let (_, next) = images
+            .frame((1, 0), size, t0 + Duration::from_millis(25))
+            .unwrap();
+        assert_eq!(next, Some(t0 + Duration::from_millis(108)));
+        let frames = &images.slots[&(1, 0)].encoded.as_ref().unwrap().frames;
+        assert_eq!(frames.len(), 2);
+        assert!(frames.iter().all(Option::is_some));
+
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Kitty);
+        let mut kitty = Images::new(picker);
+        kitty.load(&feed);
+        let (_, next) = kitty.frame((1, 0), size, t0).unwrap();
+        assert_eq!(next, Some(t0 + Duration::from_millis(41)));
     }
 }

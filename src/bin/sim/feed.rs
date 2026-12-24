@@ -32,6 +32,15 @@ pub enum Reply {
     },
 }
 
+impl Reply {
+    pub fn audience(&self) -> Audience {
+        match self {
+            Reply::Post { .. } => Audience::Everyone,
+            Reply::Ephemeral { user, .. } => Audience::Only(user.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
     Clock(DateTime<Utc>),
@@ -51,10 +60,7 @@ pub enum Step {
 impl Step {
     pub fn visible_to(&self, viewer: &str) -> bool {
         match self {
-            Step::Reply {
-                reply: Reply::Ephemeral { user, .. },
-                ..
-            } => user == viewer,
+            Step::Reply { reply, .. } => reply.audience().visible_to(viewer),
             Step::Clock(_) => false,
             _ => true,
         }
@@ -147,7 +153,10 @@ pub struct Entry {
 
 impl Entry {
     pub fn visible_to(&self, viewer: &str) -> bool {
-        !matches!(&self.body, Body::Reply { reply: Reply::Ephemeral { user, .. }, .. } if user != viewer)
+        match &self.body {
+            Body::Reply { reply, .. } => reply.audience().visible_to(viewer),
+            Body::Command(_) => true,
+        }
     }
 
     pub fn author(&self) -> Option<&str> {
@@ -313,41 +322,170 @@ pub fn starts_group(previous: Option<&Entry>, entry: &Entry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixture::{at, bot_post, command, ephemeral, files, post};
+    use crate::fixture::{
+        at, bot_post, clock, command, ephemeral, feed, files, now, post, reaction,
+    };
+
+    fn apply(feed: &mut Feed, events: &[Event]) {
+        for step in steps(events) {
+            feed.apply(&step);
+        }
+    }
+
+    fn reply_entry(at: DateTime<Utc>, invoked: Option<Invocation>, author: Author) -> Entry {
+        Entry {
+            at,
+            body: Body::Reply {
+                invoked,
+                reply: Reply::Post {
+                    id: 6,
+                    author,
+                    post: post("x", Vec::new()),
+                },
+            },
+        }
+    }
+
     #[test]
-    fn pairs_commands_and_groups_messages() {
+    fn pairs_commands_and_respects_deferral_rules() {
         let got = steps(&[
             command("Adam", "/gym season end"),
             bot_post(1, "ended", Vec::new()),
-            bot_post(2, "w", files(1)),
+            command("Adam", "/gym log push image:x.png"),
+            bot_post(2, "logged", files(1)),
+            command("Adam", "/gym season list"),
+            bot_post(3, "seasons", Vec::new()),
             command("Jess", "/gym goal view"),
             ephemeral("Jess", "goal"),
-            command("Adam", "/time +7d"),
-            Event::Clock(at(0)),
+            command("Adam", "/gym season new"),
+            ephemeral("Jess", "wrong user"),
         ]);
-        assert_eq!(got.len(), 5);
+        assert_eq!(got.len(), 6);
         assert!(
             matches!(&got[0], Step::Reply { invoked: Some(i), reply: Reply::Post { id: 1, .. } } if i.defers())
         );
         assert!(
-            matches!(&got[1], Step::Reply { invoked: None, .. })
-                && matches!(&got[2], Step::Reply { invoked: Some(i), .. } if !i.defers())
+            matches!(&got[1], Step::Reply { invoked: Some(i), reply: Reply::Post { id: 2, .. } } if !i.defers())
         );
         assert!(
-            matches!(&got[3], Step::Command(i) if i.line == "/time +7d")
-                && matches!(&got[4], Step::Clock(_))
+            matches!(&got[2], Step::Reply { invoked: Some(i), reply: Reply::Post { id: 3, .. } } if !i.defers())
         );
-        let entry = |minute| Entry {
-            at: at(minute),
+        assert!(
+            matches!(&got[3], Step::Reply { invoked: Some(i), reply: Reply::Ephemeral { user, .. } } if user == "Jess" && !i.defers())
+        );
+        assert!(
+            matches!(&got[4], Step::Command(i) if i.user == "Adam" && i.line == "/gym season new")
+        );
+        assert!(
+            matches!(&got[5], Step::Reply { invoked: None, reply: Reply::Ephemeral { user, .. } } if user == "Jess")
+        );
+        assert!(matches!(&got[5], step if step.visible_to("Jess") && !step.visible_to("Adam")));
+        assert_eq!(
+            Reply::Ephemeral {
+                user: "Jess".into(),
+                text: "x".into()
+            }
+            .audience(),
+            Audience::Only("Jess".into())
+        );
+        let post_reply = Reply::Post {
+            id: 1,
+            author: Author::Bot,
+            post: post("x", Vec::new()),
+        };
+        assert_eq!(post_reply.audience(), Audience::Everyone);
+    }
+
+    #[test]
+    fn reactions_dedupe_and_drop_empty_groups() {
+        let mut vote = post("vote", Vec::new());
+        vote.react_with = vec!["✅".into()];
+        let mut f = feed();
+        f.apply(&Step::Reply {
+            invoked: None,
+            reply: Reply::Post {
+                id: 4,
+                author: Author::Bot,
+                post: vote,
+            },
+        });
+        apply(
+            &mut f,
+            &[
+                reaction("Jess", "✅", 4, true),
+                reaction("Jess", "✅", 4, true),
+                reaction("Marco", "🔥", 4, true),
+                reaction("Marco", "🔥", 4, false),
+            ],
+        );
+        assert_eq!(
+            f.reactions_on(4),
+            &[Reactions {
+                emoji: "✅".into(),
+                users: vec![BOT_NAME.into(), "Jess".into()]
+            }]
+        );
+        apply(
+            &mut f,
+            &[
+                reaction("Jess", "✅", 4, false),
+                reaction(BOT_NAME, "✅", 4, false),
+            ],
+        );
+        assert!(f.reactions_on(4).is_empty());
+    }
+
+    #[test]
+    fn clock_stamps_entries_and_grouping_follows_discord_rules() {
+        let mut f = feed();
+        apply(&mut f, &[bot_post(1, "a", Vec::new())]);
+        assert_eq!(f.entries[0].at, now());
+        apply(&mut f, &[clock(at(10)), bot_post(2, "b", Vec::new())]);
+        assert_eq!((f.entries[1].at, f.clock), (at(10), at(10)));
+        let base = reply_entry(at(5), None, Author::Bot);
+        assert!(starts_group(None, &base));
+        assert!(!starts_group(
+            Some(&base),
+            &reply_entry(at(11), None, Author::Bot)
+        ));
+        assert!(!starts_group(
+            Some(&base),
+            &reply_entry(at(12), None, Author::Bot)
+        ));
+        assert!(starts_group(
+            Some(&base),
+            &reply_entry(at(13), None, Author::Bot)
+        ));
+        let invoked = Some(Invocation {
+            user: "Adam".into(),
+            line: "/gym log push".into(),
+        });
+        assert!(starts_group(
+            Some(&base),
+            &reply_entry(at(5), invoked, Author::Bot)
+        ));
+        assert!(starts_group(
+            Some(&base),
+            &reply_entry(at(5), None, Author::User("Jess".into()))
+        ));
+        let cmd = Entry {
+            at: at(5),
+            body: Body::Command(Invocation {
+                user: "Adam".into(),
+                line: "/time +1h".into(),
+            }),
+        };
+        assert!(starts_group(Some(&cmd), &base));
+        let eph = Entry {
+            at: at(5),
             body: Body::Reply {
                 invoked: None,
-                reply: Reply::Post {
-                    id: 6,
-                    author: Author::Bot,
-                    post: post("x", Vec::new()),
+                reply: Reply::Ephemeral {
+                    user: "Jess".into(),
+                    text: "x".into(),
                 },
             },
         };
-        assert!(starts_group(None, &entry(5)) && !starts_group(Some(&entry(5)), &entry(11)));
+        assert!(starts_group(Some(&base), &eph) && starts_group(Some(&eph), &base));
     }
 }

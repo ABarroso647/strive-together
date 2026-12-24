@@ -8,7 +8,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui_image::picker::Picker;
 use ratatui_image::picker::cap_parser::{Parser, QueryStdioOptions};
-use rustix::event::{PollFd, PollFlags, poll};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 use rustix::pty::{OpenptFlags, openpt, ptsname, unlockpt};
@@ -79,9 +79,9 @@ fn read_replies(tty: &File, total: Duration, grace: Duration) -> Outcome {
         if now >= deadline {
             break;
         }
-        let wait = (deadline - now).as_millis().clamp(1, i32::MAX as u128) as i32;
+        let wait = Timespec::try_from(deadline - now).unwrap_or_default();
         let mut fds = [PollFd::new(&tty, PollFlags::IN)];
-        match poll(&mut fds, wait) {
+        match poll(&mut fds, Some(&wait)) {
             Ok(0) => continue,
             Ok(_) => {}
             Err(Errno::INTR) => continue,
@@ -211,9 +211,19 @@ fn escape(bytes: &[u8], out: &mut Vec<Event>) -> Option<usize> {
     let next = *bytes.get(1)?;
     match next {
         b'[' => {
-            let end = bytes[2..].iter().position(|b| (0x40..=0x7e).contains(b))? + 2;
-            csi(&bytes[2..end], bytes[end], out);
-            Some(end + 1)
+            for (offset, &byte) in bytes[2..].iter().enumerate() {
+                if byte == 0x1b {
+                    return Some(offset + 2);
+                }
+                if !(0x20..=0x7e).contains(&byte) {
+                    return Some(offset + 3);
+                }
+                if (0x40..=0x7e).contains(&byte) {
+                    csi(&bytes[2..offset + 2], byte, out);
+                    return Some(offset + 3);
+                }
+            }
+            None
         }
         b'O' => {
             let b = *bytes.get(2)?;
@@ -273,12 +283,15 @@ fn ground(byte: u8, rest: &[u8], out: &mut Vec<Event>) -> usize {
             let Some(slice) = rest.get(..len) else {
                 return 0;
             };
-            if let Ok(text) = std::str::from_utf8(slice)
-                && let Some(ch) = text.chars().next()
-            {
-                out.push(key(KeyCode::Char(ch)));
-            }
-            return len;
+            return match std::str::from_utf8(slice) {
+                Ok(text) => {
+                    if let Some(ch) = text.chars().next() {
+                        out.push(key(KeyCode::Char(ch)));
+                    }
+                    len
+                }
+                Err(_) => 1,
+            };
         }
         _ => {}
     }
@@ -345,6 +358,7 @@ mod tests {
     use super::*;
     use ratatui_image::picker::{Capability, ProtocolType};
     use std::thread;
+
     fn respond(first: Vec<u8>, late: Option<Vec<u8>>) -> (Outcome, Duration) {
         let (master, slave) = open_pty().unwrap();
         let slave = File::from(slave);
@@ -368,8 +382,9 @@ mod tests {
         let _master = responder.join().unwrap();
         (outcome, start.elapsed())
     }
+
     #[test]
-    fn decoder_drops_replies_and_keeps_split_keys() {
+    fn decoder_handles_splits_replies_and_edge_bytes() {
         let mut d = Decoder::new();
         assert!(d.feed(b"\x1b").is_empty() && d.pending_esc());
         assert_eq!(d.feed(b"[A"), vec![key(KeyCode::Up)]);
@@ -379,7 +394,35 @@ mod tests {
             d.feed(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;4c\x1b]0;t\x07")
                 .is_empty()
         );
+        assert_eq!(d.feed(b"\x1b[\x1b[A"), vec![key(KeyCode::Up)]);
+        assert_eq!(d.feed(&[0xc3, 0x1b, b'[', b'A']), vec![key(KeyCode::Up)]);
+        assert!(d.feed(b"\x1b[").is_empty());
+        assert_eq!(d.feed(b"A"), vec![key(KeyCode::Up)]);
+        let euro = "é".as_bytes();
+        assert!(d.feed(&euro[..1]).is_empty());
+        assert_eq!(d.feed(&euro[1..]), vec![key(KeyCode::Char('é'))]);
+        assert_eq!(
+            d.feed(b"\x1b[6~\x1bOB"),
+            vec![key(KeyCode::PageDown), key(KeyCode::Down)]
+        );
+        let up = d.feed(b"\x1b[<64;1;1M");
+        assert!(matches!(
+            up.as_slice(),
+            [Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                ..
+            })]
+        ));
+        let down = d.feed(b"\x1b[<65;1;1M");
+        assert!(matches!(
+            down.as_slice(),
+            [Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                ..
+            })]
+        ));
     }
+
     #[test]
     fn query_keeps_late_kitty_replies_and_cancels() {
         let late = b"\x1b_Gi=31;OK\x1b\\\x1b_Gi=32;OK\x1b\\\x1b[?62;4c\x1b[6;20;10t".to_vec();
@@ -391,14 +434,22 @@ mod tests {
         assert!(!bytes.windows(4).any(|w| w == STATUS_BYTES));
         let picker = from_replies(&bytes).unwrap();
         assert_eq!(
-            (picker.protocol_type(), picker.font_size().width),
-            (ProtocolType::Kitty, 10)
+            (
+                picker.protocol_type(),
+                picker.font_size().width,
+                picker.font_size().height
+            ),
+            (ProtocolType::Kitty, 10, 20)
         );
         assert!(
             picker
                 .capabilities()
                 .contains(&Capability::KittyCompression)
-                && from_replies(b"").is_none()
         );
+        assert!(from_replies(b"").is_none());
+        assert!(matches!(
+            respond(b"\x03".to_vec(), None).0,
+            Outcome::Cancelled
+        ));
     }
 }

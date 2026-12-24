@@ -22,7 +22,7 @@ use crate::player::Player;
 const CHANNEL: &str = "gym-tracker";
 const DOTS_EVERY: Duration = Duration::from_millis(400);
 
-/// `layout` redraws the block list; `moved` also clears for protocos whose pixels persist.
+/// `layout` redraws the block list; `moved` also clears for protocols whose pixels persist.
 #[derive(Default)]
 struct Dirty {
     layout: bool,
@@ -441,6 +441,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::fixture;
+
     #[test]
     fn renders_channel_ephemeral_and_tiny_terminals() {
         let mut app = fixture::app(true);
@@ -461,43 +462,67 @@ mod tests {
             app.handle(fixture::term_key(KeyCode::Tab));
         }
         let text = fixture::screen(&mut app, Instant::now());
+        assert!(text.contains("as Jess") && text.contains("Your goal is 4"));
         assert!(
-            text.contains("as Jess")
-                && text.contains("Your goal is 4")
-                && text.contains("Only you can see this • Dismiss message"),
+            text.contains("Only you can see this • Dismiss message"),
             "{text}"
         );
-        for (width, height) in [(60, 4), (6, 20), (4, 4)] {
-            assert!(
-                !fixture::screen_at(&mut fixture::app(true), width, height, Instant::now())
-                    .is_empty()
-            );
+        for (width, height) in [(60, 4), (60, 5), (6, 20), (4, 4)] {
+            let mut small = fixture::app(true);
+            let screen = fixture::screen_at(&mut small, width, height, Instant::now());
+            assert_eq!(screen.lines().count(), height as usize);
+            if width >= 60 {
+                assert!(screen.contains("gym-tracker"), "{width}x{height}: {screen}");
+            }
         }
     }
+
     #[test]
-    fn playback_input_and_dirty_flags() {
+    fn playback_input_keys_and_dirty_flags() {
         let mut app = fixture::app(true);
         fixture::type_line(&mut app, "/as marco");
         fixture::type_line(&mut app, "/gym season end");
         let t0 = Instant::now();
         app.update(t0);
-        assert!(
-            fixture::screen(&mut app, t0).contains("Marco used /gym season end")
-                && fixture::screen(&mut app, t0).contains("Strive Together is thinking…")
-        );
-        app.update(t0 + Duration::from_secs(5));
-        assert!(fixture::screen(&mut app, t0 + Duration::from_secs(5)).contains("Pong for @Marco"));
+        let thinking = fixture::screen(&mut app, t0);
+        assert!(thinking.contains("Marco used /gym season end"));
+        assert!(thinking.contains("Strive Together is thinking…"));
+        let later = t0 + Duration::from_secs(5);
+        app.update(later);
+        assert!(fixture::screen(&mut app, later).contains("Pong for @Marco"));
         let mut hist = fixture::app(false);
         hist.update(t0);
         assert!(fixture::screen(&mut hist, t0).contains("Strive Together is thinking…"));
         hist.update(t0 + Duration::from_millis(3200));
-        assert!(fixture::screen(&mut hist, t0 + Duration::from_millis(3200)).contains("typing"));
+        assert!(
+            fixture::screen(&mut hist, t0 + Duration::from_millis(3200))
+                .contains("Strive Together is typing…")
+        );
+
         let mut app = fixture::app(true);
         fixture::type_line(&mut app, "/ask");
+        assert_eq!((app.viewer.as_str(), app.status.as_deref()), ("Adam", None));
         fixture::type_line(&mut app, "/as jess");
         assert_eq!(app.viewer, "Jess");
+        app.handle(fixture::term_key(KeyCode::Char('/')));
+        app.handle(fixture::term_key(KeyCode::Char('q')));
+        assert_eq!((app.quit, app.input.as_str()), (false, "/q"));
+        app.handle(fixture::term_key(KeyCode::Esc));
         app.handle(fixture::term_key(KeyCode::Char('q')));
         assert!(app.quit);
+
+        let mut ctrl = fixture::app(true);
+        ctrl.handle(TermEvent::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(ctrl.quit);
+
+        let mut scrolled = fixture::app(true);
+        scrolled.scroll = 7;
+        fixture::type_line(&mut scrolled, "/gym season end");
+        assert_eq!(scrolled.scroll, 0);
+
         let mut app = fixture::app_with(ProtocolType::Sixel, false);
         app.update(t0);
         let _ = fixture::screen(&mut app, t0);
@@ -505,9 +530,15 @@ mod tests {
         app.update(t0 + DOTS_EVERY * 2);
         assert!(!app.needs_clear());
         app.scroll_by(1);
-        assert!(app.needs_clear() && !app.needs_clear());
+        assert!(app.needs_clear());
+        assert!(!app.needs_clear());
+
         let mut app = fixture::app(true);
         app.input = format!("aaaaa{}", "🔥".repeat(9));
-        assert!(fixture::screen_at(&mut app, 30, 20, t0).contains(&"🔥".repeat(9)));
+        let screen = fixture::screen_at(&mut app, 30, 20, t0);
+        assert!(
+            screen.contains(&"🔥".repeat(9)) && !screen.contains("aaaaa"),
+            "{screen}"
+        );
     }
 }

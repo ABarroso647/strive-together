@@ -43,6 +43,26 @@ pub fn ephemeral(user: &str, text: &str) -> Event {
     }
 }
 
+pub fn clock(at: DateTime<Utc>) -> Event {
+    Event::Clock(at)
+}
+
+pub fn reaction(user: &str, emoji: &str, post_id: usize, added: bool) -> Event {
+    Event::Reaction {
+        user: user.into(),
+        emoji: emoji.into(),
+        post_id,
+        added,
+    }
+}
+
+pub fn png(width: u32, height: u32) -> Vec<u8> {
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"><rect width="{width}" height="{height}" fill="#f5c542"/></svg>"##
+    );
+    gym_tracker_bot::images::render_svg_to_png(&svg, width, height).unwrap()
+}
+
 pub fn files(count: usize) -> Vec<File> {
     (0..count)
         .map(|i| File {
