@@ -6,16 +6,12 @@ use std::sync::Arc;
 use tokio::time::Duration;
 
 use crate::Data;
+use crate::db::gym::models::{GuildConfig, Period};
 use crate::db::gym::queries;
-use crate::util::time::{get_period_end_time, get_period_start_time, parse_datetime};
-
-/// Convert an RFC3339 datetime string to a short human-readable date like "Jan 6"
-fn format_short_date(dt_str: &str) -> String {
-    match parse_datetime(dt_str) {
-        Ok(dt) => dt.format("%b %-d").to_string(),
-        Err(_) => dt_str[..10].to_string(),
-    }
-}
+use crate::tasks::gym::votes::VoteIo;
+use crate::util::time::{
+    get_period_end_time, get_period_start_time, parse_datetime, short_date_str,
+};
 
 /// Find the earliest current period end_time across all started guilds.
 fn next_rollover_time(conn: &Connection) -> Option<chrono::DateTime<Utc>> {
@@ -149,24 +145,17 @@ async fn check_and_rollover_periods(
     Ok(())
 }
 
-/// Roll over a period: archive results, post images, create the next period.
-///
-/// `new_period_start`: override the start of the next period (e.g. `Utc::now()` when
-///   ending a season mid-week to get an extra-long next period). `None` uses the standard
-///   7-days-before-end calculation.
-///
-/// `new_period_season_override`: `None` = auto-assign to current season (normal weekly
-///   rollover), `Some(None)` = leave the new period unassigned (caller will assign it),
-///   `Some(Some(id))` = assign to a specific season.
-pub async fn rollover_period(
-    http: &Http,
+pub(crate) async fn settle_period(
+    io: &impl VoteIo,
     data: &Data,
-    guild_config: &crate::db::gym::models::GuildConfig,
-    period: &crate::db::gym::models::Period,
+    guild_config: &GuildConfig,
+    period: &Period,
     new_period_start: Option<chrono::DateTime<Utc>>,
     new_period_season_override: Option<Option<i64>>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let guild_id = guild_config.guild_id;
+
+    super::votes::close_open_disputes(data, guild_id, io).await?;
 
     // Gather per-user results
     let users_data = {
@@ -256,9 +245,45 @@ pub async fn rollover_period(
         }
     }
 
+    Ok(users_data
+        .iter()
+        .map(|(user_id, _, _, _)| format!("<@{user_id}>"))
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+/// Roll over a period: archive results, post images, create the next period.
+///
+/// `new_period_start`: override the start of the next period (e.g. `Utc::now()` when
+///   ending a season mid-week to get an extra-long next period). `None` uses the standard
+///   7-days-before-end calculation.
+///
+/// `new_period_season_override`: `None` = auto-assign to current season (normal weekly
+///   rollover), `Some(None)` = leave the new period unassigned (caller will assign it),
+///   `Some(Some(id))` = assign to a specific season.
+pub async fn rollover_period(
+    http: &Http,
+    data: &Data,
+    guild_config: &GuildConfig,
+    period: &Period,
+    new_period_start: Option<chrono::DateTime<Utc>>,
+    new_period_season_override: Option<Option<i64>>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let guild_id = guild_config.guild_id;
+    let io = super::votes::HttpVoteIo::new(http);
+    let mentions = settle_period(
+        &io,
+        data,
+        guild_config,
+        period,
+        new_period_start,
+        new_period_season_override,
+    )
+    .await?;
+
     // Format headers
-    let period_start = format_short_date(&period.start_time);
-    let period_end = format_short_date(&period.end_time);
+    let period_start = short_date_str(&period.start_time);
+    let period_end = short_date_str(&period.end_time);
     let season_name = {
         let conn = data.db.conn();
         queries::get_current_season(&conn, guild_id)?
@@ -291,11 +316,6 @@ pub async fn rollover_period(
 
     let channel = ChannelId::new(guild_config.channel_id);
 
-    let mentions = users_data
-        .iter()
-        .map(|(uid, _, _, _)| format!("<@{}>", uid))
-        .collect::<Vec<_>>()
-        .join(" ");
     let summary_header = format!(
         "**Weekly Summary — {} to {}**\n{}",
         period_start, period_end, mentions
@@ -332,4 +352,46 @@ pub async fn rollover_period(
         guild_config.guild_id
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::gym::queries as q;
+    use crate::db::testing::{GUILD, dispute_fixture, status};
+    use crate::tasks::gym::votes::FixedVoteIo;
+
+    #[tokio::test]
+    async fn settle_period_closes_pending_disputes() {
+        for (yes, no, removed) in [(2, 0, true), (1, 1, false)] {
+            let fx = dispute_fixture(&[1, 2, 3], &[1], 555);
+            let (config, period) = {
+                let conn = fx.data.db.conn();
+                (
+                    q::get_guild_config(&conn, GUILD).unwrap().unwrap(),
+                    q::get_current_period(&conn, GUILD).unwrap().unwrap(),
+                )
+            };
+            let io = FixedVoteIo::new(yes, no);
+            settle_period(&io, &fx.data, &config, &period, None, Some(None))
+                .await
+                .unwrap();
+            let conn = fx.data.db.conn();
+            assert!(q::get_pending_disputes(&conn, GUILD).unwrap().is_empty());
+            let left = q::get_disputed_users(&conn, &fx.posting.key).unwrap().len();
+            assert_eq!(left, usize::from(!removed), "yes={yes} no={no}");
+            drop(conn);
+            assert_eq!(
+                status(&fx.data, "gym_log_disputes", fx.vote.id),
+                if removed { "removed" } else { "kept" }
+            );
+            let sent = io.announced();
+            let phrase = if removed {
+                "Workout Removed"
+            } else {
+                "Workout Kept"
+            };
+            assert!(sent.iter().any(|reply| reply.contains(phrase)), "{sent:?}");
+        }
+    }
 }
