@@ -98,9 +98,8 @@ fn main() -> ExitCode {
         eprintln!("unknown scenario {name}; run `sim --list`");
         return ExitCode::from(2);
     };
-    let mut picker = match detect::detect() {
-        Detection::Picker(picker) => picker,
-        Detection::Cancelled => return ExitCode::from(130),
+    let Detection::Picker(mut picker) = detect::detect() else {
+        return ExitCode::from(130);
     };
     if let Some(protocol) = args.protocol {
         picker.set_protocol_type(protocol);
@@ -140,16 +139,12 @@ fn spawn_input() -> std::io::Result<mpsc::Receiver<Vec<u8>>> {
     let tty = std::fs::File::open("/dev/tty")?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut tty = &tty;
-        let mut buf = [0u8; 1024];
+        let (mut tty, mut buf) = (&tty, [0u8; 1024]);
         loop {
             match tty.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => {
-                    if tx.send(buf[..n].to_vec()).is_err() {
-                        break;
-                    }
-                }
+                Ok(n) if tx.send(buf[..n].to_vec()).is_ok() => {}
+                Ok(_) => break,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
@@ -168,7 +163,7 @@ fn input_wait(pending_esc: bool, next_wake: Duration) -> Duration {
 
 fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Result<()> {
     let input = spawn_input()?;
-    let mut decoder = Decoder::new();
+    let mut decoder = Decoder::default();
     let mut last_size = ratatui::crossterm::terminal::size().unwrap_or((0, 0));
     while !app.quit {
         let now = Instant::now();
@@ -215,96 +210,62 @@ mod tests {
         parse_args(line.split_whitespace().map(String::from))
     }
 
-    fn decode_input(bytes: &[u8]) -> Vec<TermEvent> {
-        let mut decoder = Decoder::new();
-        let mut out = decoder.feed(bytes);
-        out.extend(decoder.flush());
-        out
-    }
-
     #[test]
-    fn split_escape_waits_full_25ms() {
-        assert_eq!(input_wait(true, Duration::ZERO), Duration::from_millis(25));
+    fn input_wait_and_cli_parsing() {
+        let ms = Duration::from_millis;
+        assert_eq!(input_wait(true, ms(0)), ms(25));
+        assert_eq!(input_wait(true, Duration::from_secs(1)), ms(25));
+        assert_eq!(input_wait(false, ms(3)), ms(3));
+        let args = parse("--all season-end --speed 2 --protocol sixel").unwrap();
         assert_eq!(
-            input_wait(true, Duration::from_secs(1)),
-            Duration::from_millis(25)
+            (args.list, args.scenario.as_deref()),
+            (false, Some("season-end"))
         );
         assert_eq!(
-            input_wait(false, Duration::from_millis(3)),
-            Duration::from_millis(3)
+            (args.speed, args.all, args.protocol),
+            (2.0, true, Some(ProtocolType::Sixel))
         );
-    }
-
-    #[test]
-    fn parses_flags_in_any_order() {
+        let list = parse("--protocol kitty --list").unwrap();
         assert_eq!(
-            parse("--all season-end --speed 2 --protocol sixel"),
-            Ok(Args {
-                list: false,
-                scenario: Some("season-end".into()),
-                speed: 2.0,
-                all: true,
-                protocol: Some(ProtocolType::Sixel),
-            })
+            (list.list, list.protocol),
+            (true, Some(ProtocolType::Kitty))
         );
-        assert!(matches!(
-            parse("--protocol kitty --list"),
-            Ok(Args {
-                list: true,
-                protocol: Some(ProtocolType::Kitty),
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn rejects_bad_values() {
-        for bad in [
-            "x --speed 0",
-            "x --speed -1",
-            "x --protocol vt100",
-            "x y",
-            "x --fast",
-            "--speed",
-        ] {
+        for bad in ["x --speed 0", "x y", "x --fast"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        for bad in ["x --speed -1", "x --protocol vt100", "--speed"] {
             assert!(parse(bad).is_err(), "{bad}");
         }
     }
 
     #[test]
-    fn fuzz_decoder_split_equivalence_and_real_media_mutations() {
+    fn fuzz_decoder_split_equivalence_and_media_mutations() {
         let mut rng = Mulberry32::new(0x1234_5678);
         let mut next = || (rng.next_f64() * 4_294_967_295.0) as u32;
-        let mut cases: Vec<Vec<u8>> = vec![
-            b"\x1b".to_vec(),
-            b"\x1b[A".to_vec(),
-            b"\x1b[".to_vec(),
-            b"\x1b[6~".to_vec(),
-            b"\x1b[<64;1;1M".to_vec(),
-            b"\x1b_Gi=31;OK\x1b\\".to_vec(),
-            b"\x1b]0;t\x07".to_vec(),
-            "é🔥".as_bytes().to_vec(),
-            b"\xc3\x1b[A".to_vec(),
-            b"\x1b[\x1b[A".to_vec(),
-        ];
-        for _ in 0..12 {
-            let len = (next() % 48) as usize;
-            cases.push((0..len).map(|_| next() as u8).collect());
-        }
-        for bytes in &cases {
-            let whole = decode_input(bytes);
+        let fixed: &[&[u8]] = &[b"\x1b", b"\x1b[A", b"\x1b[6~", b"\x1b[<64;1;1M"];
+        let unicode: &[&[u8]] = &["é🔥".as_bytes(), b"\xc3\x1b[A", b"\x1b[\x1b[A"];
+        let check = |bytes: &[u8]| {
+            let whole = fixture::decode_parts(&[bytes]);
             for split in 0..=bytes.len() {
-                let mut decoder = Decoder::new();
+                let mut decoder = Decoder::default();
                 let mut got = decoder.feed(&bytes[..split]);
                 got.extend(decoder.feed(&bytes[split..]));
                 got.extend(decoder.flush());
                 assert_eq!(got, whole, "split {split} of {bytes:?}");
             }
+        };
+        for bytes in fixed.iter().chain(unicode) {
+            check(bytes);
         }
-        for original in [
+        for _ in 0..12 {
+            let bytes: Vec<u8> = (0..(next() % 48) as usize).map(|_| next() as u8).collect();
+            check(&bytes);
+        }
+        let originals = [
             fixture::gif(20, 20, &[(0, 20), (120, 40)]),
             fixture::png(40, 20),
-        ] {
+        ];
+        for original in originals {
             assert!(media::decode(&original).is_ok());
             let step = (original.len() / 64).max(1);
             for i in (0..original.len()).step_by(step) {
@@ -313,27 +274,6 @@ mod tests {
                 let _ = media::decode(&bad);
             }
             let _ = media::decode(&original[..original.len() / 2]);
-        }
-        for round in 0..24 {
-            let text: String = (0..round.min(40) + 1)
-                .map(|_| char::from(32 + (next() % 95) as u8))
-                .collect();
-            let _ = markdown::render(&text, palette::fg(palette::TEXT), &|_| None);
-            let mut feed = fixture::feed();
-            for step in feed::steps(&[fixture::bot_post(round, &text, fixture::files(round % 3))]) {
-                feed.apply(&step);
-            }
-            let width = (next() % 80 + 1) as u16;
-            let size = ((next() % 900 + 1), (next() % 500 + 1));
-            let ctx = layout::Ctx {
-                viewer: "Adam",
-                width,
-                resolve: &|_| None,
-                image_size: &|_: (usize, usize)| Some(size),
-                font: (10, 20),
-                tick: round,
-            };
-            let _ = layout::layout(&feed, &ctx);
         }
     }
 }

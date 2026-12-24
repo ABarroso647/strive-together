@@ -23,8 +23,6 @@ pub enum Detection {
     Cancelled,
 }
 
-/// Asks the terminal what it can draw, reading the reply straight from the tty so late replies
-/// are consumed here instead of being typed into the channel.
 pub fn detect() -> Detection {
     let Ok(tty) = OpenOptions::new().read(true).write(true).open("/dev/tty") else {
         return Detection::Picker(Picker::halfblocks());
@@ -42,10 +40,9 @@ pub enum Outcome {
     Replies(Vec<u8>),
 }
 
-fn raw(termios: Termios) -> Termios {
-    let mut raw = termios;
-    raw.local_modes &= !(LocalModes::ICANON | LocalModes::ECHO | LocalModes::ISIG);
-    raw
+fn raw(mut termios: Termios) -> Termios {
+    termios.local_modes &= !(LocalModes::ICANON | LocalModes::ECHO | LocalModes::ISIG);
+    termios
 }
 
 fn query(tty: &File, total: Duration, grace: Duration) -> Outcome {
@@ -71,8 +68,7 @@ fn read_replies(tty: &File, total: Duration, grace: Duration) -> Outcome {
     if (&*tty).write_all(query.as_bytes()).is_err() {
         return Outcome::Replies(Vec::new());
     }
-    let mut bytes = Vec::new();
-    let mut status = false;
+    let (mut bytes, mut status) = (Vec::new(), false);
     let mut deadline = Instant::now() + total;
     loop {
         let now = Instant::now();
@@ -82,9 +78,8 @@ fn read_replies(tty: &File, total: Duration, grace: Duration) -> Outcome {
         let wait = Timespec::try_from(deadline - now).unwrap_or_default();
         let mut fds = [PollFd::new(&tty, PollFlags::IN)];
         match poll(&mut fds, Some(&wait)) {
-            Ok(0) => continue,
+            Ok(0) | Err(Errno::INTR) => continue,
             Ok(_) => {}
-            Err(Errno::INTR) => continue,
             Err(_) => break,
         }
         let mut buf = [0u8; 256];
@@ -98,11 +93,8 @@ fn read_replies(tty: &File, total: Duration, grace: Duration) -> Outcome {
             return Outcome::Cancelled;
         }
         bytes.extend_from_slice(&buf[..n]);
-        while let Some(at) = bytes
-            .windows(STATUS_BYTES.len())
-            .position(|w| w == STATUS_BYTES)
-        {
-            bytes.drain(at..at + STATUS_BYTES.len());
+        while let Some(at) = bytes.windows(4).position(|w| w == STATUS_BYTES) {
+            bytes.drain(at..at + 4);
             status = true;
         }
         if status {
@@ -125,11 +117,11 @@ fn from_replies(bytes: &[u8]) -> Option<Picker> {
     let reply = [bytes, STATUS_BYTES].concat();
     write_all(&master, &reply)?;
     let stdin = slave.try_clone().ok()?;
-    let picker = Picker::from_query_stdio_with_options(QueryStdioOptions {
+    let options = QueryStdioOptions {
         stdio: Some((stdin, slave)),
         ..QueryStdioOptions::default()
-    })
-    .ok();
+    };
+    let picker = Picker::from_query_stdio_with_options(options).ok();
     drop(master);
     picker
 }
@@ -138,12 +130,8 @@ fn open_pty() -> Option<(OwnedFd, OwnedFd)> {
     let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).ok()?;
     unlockpt(&master).ok()?;
     let name = ptsname(&master, Vec::new()).ok()?;
-    let slave = rustix::fs::open(
-        name.as_c_str(),
-        OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .ok()?;
+    let flags = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let slave = rustix::fs::open(name.as_c_str(), flags, Mode::empty()).ok()?;
     Some((master, slave))
 }
 
@@ -159,37 +147,27 @@ fn write_all(fd: &OwnedFd, mut data: &[u8]) -> Option<()> {
     Some(())
 }
 
-/// Turns raw tty bytes into key and mouse events, dropping terminal replies (`ESC _G…ESC \`,
-/// CSI/OSC answers) so they never reach the input box.
 #[derive(Default)]
 pub struct Decoder {
     buf: Vec<u8>,
 }
 
 impl Decoder {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Event> {
         self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
         let mut used = 0;
         while used < self.buf.len() {
             let rest = &self.buf[used..];
-            match rest[0] {
-                0x1b => match escape(rest, &mut out) {
-                    Some(len) => used += len,
-                    None => break,
-                },
-                byte => {
-                    let len = ground(byte, rest, &mut out);
-                    if len == 0 {
-                        break;
-                    }
-                    used += len;
-                }
-            }
+            let len = if rest[0] == 0x1b {
+                escape(rest, &mut out)
+            } else {
+                Some(ground(rest[0], rest, &mut out))
+            };
+            let Some(len) = len.filter(|&len| len > 0) else {
+                break;
+            };
+            used += len;
         }
         self.buf.drain(..used);
         out
@@ -226,18 +204,10 @@ fn escape(bytes: &[u8], out: &mut Vec<Event>) -> Option<usize> {
             None
         }
         b'O' => {
-            let b = *bytes.get(2)?;
-            out.extend(cursor_key(b).map(key));
+            out.extend(cursor_key(*bytes.get(2)?).map(key));
             Some(3)
         }
-        b']' | b'_' | b'P' | b'^' | b'X' => {
-            let len = string_end(bytes, next == b']')?;
-            Some(len)
-        }
-        b'\x1b' => {
-            out.push(key(KeyCode::Esc));
-            Some(1)
-        }
+        b']' | b'_' | b'P' | b'^' | b'X' => string_end(bytes, next == b']'),
         _ => {
             out.push(key(KeyCode::Esc));
             Some(1)
@@ -252,7 +222,7 @@ fn string_end(bytes: &[u8], allow_bel: bool) -> Option<usize> {
             return Some(i + 1);
         }
         if bytes[i] == 0x1b {
-            if let Some(b'\\') = bytes.get(i + 1) {
+            if bytes.get(i + 1) == Some(&b'\\') {
                 return Some(i + 2);
             }
             if i + 1 == bytes.len() {
@@ -283,20 +253,20 @@ fn ground(byte: u8, rest: &[u8], out: &mut Vec<Event>) -> usize {
             let Some(slice) = rest.get(..len) else {
                 return 0;
             };
-            return match std::str::from_utf8(slice) {
-                Ok(text) => {
-                    if let Some(ch) = text.chars().next() {
-                        out.push(key(KeyCode::Char(ch)));
-                    }
-                    len
-                }
-                Err(_) => 1,
-            };
+            if let Some(ch) = std::str::from_utf8(slice)
+                .ok()
+                .and_then(|t| t.chars().next())
+            {
+                out.push(key(KeyCode::Char(ch)));
+                return len;
+            }
+            return 1;
         }
         _ => {}
     }
     1
 }
+
 fn key(code: KeyCode) -> Event {
     Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
 }
@@ -328,9 +298,7 @@ fn csi(params: &[u8], last: u8, out: &mut Vec<Event>) {
                 "4" | "8" => Some(KeyCode::End),
                 _ => None,
             };
-            if let Some(code) = code {
-                out.push(key(code));
-            }
+            out.extend(code.map(key));
         }
         b'M' if params.starts_with('<') => {
             let button = params[1..]
@@ -356,15 +324,15 @@ fn csi(params: &[u8], last: u8, out: &mut Vec<Event>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::decode_parts;
     use ratatui_image::picker::{Capability, ProtocolType};
     use std::thread;
 
     fn respond(first: Vec<u8>, late: Option<Vec<u8>>) -> (Outcome, Duration) {
         let (master, slave) = open_pty().unwrap();
         let slave = File::from(slave);
-        let responder = thread::spawn(move || {
-            let master = File::from(master);
-            let mut buf = [0u8; 512];
+        let writer = thread::spawn(move || {
+            let (master, mut buf) = (File::from(master), [0u8; 512]);
             let _ = (&master).read(&mut buf);
             let _ = (&master).write_all(&first);
             if let Some(late) = late {
@@ -379,48 +347,35 @@ mod tests {
             Duration::from_millis(4000),
             Duration::from_millis(250),
         );
-        let _master = responder.join().unwrap();
+        let _master = writer.join().unwrap();
         (outcome, start.elapsed())
     }
 
     #[test]
-    fn decoder_handles_splits_replies_and_edge_bytes() {
-        let mut d = Decoder::new();
-        assert!(d.feed(b"\x1b").is_empty() && d.pending_esc());
-        assert_eq!(d.feed(b"[A"), vec![key(KeyCode::Up)]);
-        assert!(d.feed(b"\x1b").is_empty());
-        assert_eq!(d.flush(), Some(key(KeyCode::Esc)));
+    fn decoder_cases() {
+        let mut lone = Decoder::default();
+        assert!(lone.feed(b"\x1b").is_empty() && lone.pending_esc());
+        assert_eq!(lone.flush(), Some(key(KeyCode::Esc)));
+        let up = vec![key(KeyCode::Up)];
+        let cases: &[(&[&[u8]], Vec<Event>)] = &[
+            (&[b"\x1b[A"], up.clone()),
+            (&[b"\x1b[", b"A"], up.clone()),
+            (&[b"\x1b[\x1b[A"], up.clone()),
+            (&[b"\xc3\x1b[A"], up),
+            (&[b"\xc3", b"\xa9"], vec![key(KeyCode::Char('é'))]),
+            (&[b"\x1b[6~"], vec![key(KeyCode::PageDown)]),
+            (&[b"\x1bOB"], vec![key(KeyCode::Down)]),
+            (&[b"\x1b_Gi=31;OK\x1b\\\x1b[?62;4c\x1b]0;t\x07"], Vec::new()),
+        ];
+        for (parts, wanted) in cases {
+            assert_eq!(decode_parts(parts), *wanted, "{parts:?}");
+        }
+        let up = Decoder::default().feed(b"\x1b[<64;1;1M");
+        assert!(matches!(up.as_slice(), [Event::Mouse(m)] if m.kind == MouseEventKind::ScrollUp));
+        let down = Decoder::default().feed(b"\x1b[<65;1;1M");
         assert!(
-            d.feed(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;4c\x1b]0;t\x07")
-                .is_empty()
+            matches!(down.as_slice(), [Event::Mouse(m)] if m.kind == MouseEventKind::ScrollDown)
         );
-        assert_eq!(d.feed(b"\x1b[\x1b[A"), vec![key(KeyCode::Up)]);
-        assert_eq!(d.feed(&[0xc3, 0x1b, b'[', b'A']), vec![key(KeyCode::Up)]);
-        assert!(d.feed(b"\x1b[").is_empty());
-        assert_eq!(d.feed(b"A"), vec![key(KeyCode::Up)]);
-        let euro = "é".as_bytes();
-        assert!(d.feed(&euro[..1]).is_empty());
-        assert_eq!(d.feed(&euro[1..]), vec![key(KeyCode::Char('é'))]);
-        assert_eq!(
-            d.feed(b"\x1b[6~\x1bOB"),
-            vec![key(KeyCode::PageDown), key(KeyCode::Down)]
-        );
-        let up = d.feed(b"\x1b[<64;1;1M");
-        assert!(matches!(
-            up.as_slice(),
-            [Event::Mouse(MouseEvent {
-                kind: MouseEventKind::ScrollUp,
-                ..
-            })]
-        ));
-        let down = d.feed(b"\x1b[<65;1;1M");
-        assert!(matches!(
-            down.as_slice(),
-            [Event::Mouse(MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                ..
-            })]
-        ));
     }
 
     #[test]
@@ -433,13 +388,10 @@ mod tests {
         };
         assert!(!bytes.windows(4).any(|w| w == STATUS_BYTES));
         let picker = from_replies(&bytes).unwrap();
+        let font = picker.font_size();
         assert_eq!(
-            (
-                picker.protocol_type(),
-                picker.font_size().width,
-                picker.font_size().height
-            ),
-            (ProtocolType::Kitty, 10, 20)
+            (picker.protocol_type(), (font.width, font.height)),
+            (ProtocolType::Kitty, (10, 20))
         );
         assert!(
             picker

@@ -1,4 +1,5 @@
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Span;
 
 pub const BG: Color = Color::Rgb(0x31, 0x33, 0x38);
 pub const TEXT: Color = Color::Rgb(0xdb, 0xde, 0xe1);
@@ -40,6 +41,10 @@ pub fn chip(foreground: Color, background: Color) -> Style {
 
 pub fn muted() -> Style {
     fg(MUTED)
+}
+
+pub fn span(text: impl Into<String>, style: Style) -> Span<'static> {
+    Span::styled(text.into(), style)
 }
 
 pub fn avatar(name: &str) -> Color {

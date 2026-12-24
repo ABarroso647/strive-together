@@ -5,38 +5,29 @@ use gym_tracker_bot::sim::{Author, Event};
 pub const BOT_NAME: &str = "Strive Together";
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Invocation {
-    pub user: String,
-    pub line: String,
-}
+pub struct Invocation(pub String, pub String);
 
 impl Invocation {
     pub fn defers(&self) -> bool {
-        let mut parts = self.line.split_whitespace();
-        matches!(parts.next(), Some("/gym"))
-            && matches!(parts.next(), Some("season"))
-            && matches!(parts.next(), Some("new" | "end"))
+        let mut parts = self.1.split_whitespace();
+        matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some("/gym"), Some("season"), Some("new" | "end"))
+        )
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
-    Post {
-        id: usize,
-        author: Author,
-        post: Post,
-    },
-    Ephemeral {
-        user: String,
-        text: String,
-    },
+    Post(usize, Author, Post),
+    Ephemeral(String, String),
 }
 
 impl Reply {
     pub fn audience(&self) -> Audience {
         match self {
-            Reply::Post { .. } => Audience::Everyone,
-            Reply::Ephemeral { user, .. } => Audience::Only(user.clone()),
+            Reply::Post(..) => Audience::Everyone,
+            Reply::Ephemeral(user, _) => Audience::Only(user.clone()),
         }
     }
 }
@@ -45,22 +36,14 @@ impl Reply {
 pub enum Step {
     Clock(DateTime<Utc>),
     Command(Invocation),
-    Reply {
-        invoked: Option<Invocation>,
-        reply: Reply,
-    },
-    Reaction {
-        user: String,
-        emoji: String,
-        post_id: usize,
-        added: bool,
-    },
+    Reply(Option<Invocation>, Reply),
+    Reaction(String, String, usize, bool),
 }
 
 impl Step {
     pub fn visible_to(&self, viewer: &str) -> bool {
         match self {
-            Step::Reply { reply, .. } => reply.audience().visible_to(viewer),
+            Step::Reply(_, reply) => reply.audience().visible_to(viewer),
             Step::Clock(_) => false,
             _ => true,
         }
@@ -69,127 +52,78 @@ impl Step {
 
 fn reply(event: &Event) -> Option<Reply> {
     match event {
-        Event::Post { id, author, post } => Some(Reply::Post {
-            id: *id,
-            author: author.clone(),
-            post: post.clone(),
-        }),
-        Event::Ephemeral { user, text } => Some(Reply::Ephemeral {
-            user: user.clone(),
-            text: text.clone(),
-        }),
+        Event::Post { id, author, post } => Some(Reply::Post(*id, author.clone(), post.clone())),
+        Event::Ephemeral { user, text } => Some(Reply::Ephemeral(user.clone(), text.clone())),
         _ => None,
     }
 }
 
 pub fn steps(events: &[Event]) -> Vec<Step> {
-    let mut steps = Vec::with_capacity(events.len());
+    let mut out = Vec::with_capacity(events.len());
     let mut i = 0;
     while i < events.len() {
+        let mut advance = 1;
         let step = match &events[i] {
             Event::Command { user, line } => {
-                let invocation = Invocation {
-                    user: user.clone(),
-                    line: line.clone(),
-                };
-                let reply = match events.get(i + 1) {
-                    Some(Event::Post { author: Author::Bot, .. }) | Some(Event::Ephemeral { .. }) => reply(&events[i + 1]),
+                let invocation = Invocation(user.clone(), line.clone());
+                let paired = events.get(i + 1).and_then(|next| match next {
+                    Event::Post {
+                        author: Author::Bot,
+                        ..
+                    }
+                    | Event::Ephemeral { .. } => reply(next),
                     _ => None,
-                }
-                .filter(|reply| !matches!(reply, Reply::Ephemeral { user, .. } if *user != invocation.user));
-                match reply {
+                });
+                match paired
+                    .filter(|r| !matches!(r, Reply::Ephemeral(user, _) if *user != invocation.0))
+                {
                     Some(reply) => {
-                        i += 1;
-                        Step::Reply {
-                            invoked: Some(invocation),
-                            reply,
-                        }
+                        advance = 2;
+                        Step::Reply(Some(invocation), reply)
                     }
                     None => Step::Command(invocation),
                 }
             }
-            event => match reply(event) {
-                Some(reply) => Step::Reply {
-                    invoked: None,
-                    reply,
-                },
-                None => match event {
-                    Event::Reaction {
-                        user,
-                        emoji,
-                        post_id,
-                        added,
-                    } => Step::Reaction {
-                        user: user.clone(),
-                        emoji: emoji.clone(),
-                        post_id: *post_id,
-                        added: *added,
-                    },
-                    Event::Clock(at) => Step::Clock(*at),
-                    _ => unreachable!("handled above"),
-                },
-            },
+            Event::Post { .. } | Event::Ephemeral { .. } => {
+                Step::Reply(None, reply(&events[i]).unwrap())
+            }
+            Event::Reaction {
+                user,
+                emoji,
+                post_id,
+                added,
+            } => Step::Reaction(user.clone(), emoji.clone(), *post_id, *added),
+            Event::Clock(at) => Step::Clock(*at),
         };
-        steps.push(step);
-        i += 1;
+        out.push(step);
+        i += advance;
     }
-    steps
+    out
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum Body {
-    Command(Invocation),
-    Reply {
-        invoked: Option<Invocation>,
-        reply: Reply,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Entry {
-    pub at: DateTime<Utc>,
-    pub body: Body,
-}
+pub struct Entry(pub DateTime<Utc>, pub Step);
 
 impl Entry {
     pub fn visible_to(&self, viewer: &str) -> bool {
-        match &self.body {
-            Body::Reply { reply, .. } => reply.audience().visible_to(viewer),
-            Body::Command(_) => true,
-        }
+        !matches!(&self.1, Step::Reply(_, Reply::Ephemeral(user, _)) if user != viewer)
     }
 
     pub fn author(&self) -> Option<&str> {
-        match &self.body {
-            Body::Command(_) => None,
-            Body::Reply {
-                reply:
-                    Reply::Post {
-                        author: Author::User(name),
-                        ..
-                    },
-                ..
-            } => Some(name),
+        match &self.1 {
+            Step::Command(_) => None,
+            Step::Reply(_, Reply::Post(_, Author::User(name), _)) => Some(name),
             _ => Some(BOT_NAME),
         }
     }
 
     fn ephemeral(&self) -> bool {
-        matches!(
-            self.body,
-            Body::Reply {
-                reply: Reply::Ephemeral { .. },
-                ..
-            }
-        )
+        matches!(self.1, Step::Reply(_, Reply::Ephemeral(..)))
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Reactions {
-    pub emoji: String,
-    pub users: Vec<String>,
-}
+pub struct Reactions(pub String, pub Vec<String>);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Audience {
@@ -205,10 +139,7 @@ impl Audience {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Pending {
-    Thinking {
-        invoked: Invocation,
-        audience: Audience,
-    },
+    Thinking(Invocation, Audience),
     Typing(String),
 }
 
@@ -235,30 +166,17 @@ impl Feed {
         let at = self.clock;
         match step {
             Step::Clock(now) => self.clock = *now,
-            Step::Command(invocation) => self.entries.push(Entry {
-                at,
-                body: Body::Command(invocation.clone()),
-            }),
-            Step::Reply { invoked, reply } => {
-                if let Reply::Post { id, post, .. } = reply {
+            Step::Reaction(user, emoji, post_id, added) => {
+                self.react(*post_id, emoji, user, *added)
+            }
+            _ => {
+                if let Step::Reply(_, Reply::Post(id, _, post)) = step {
                     for emoji in &post.react_with {
                         self.react(*id, emoji, BOT_NAME, true);
                     }
                 }
-                self.entries.push(Entry {
-                    at,
-                    body: Body::Reply {
-                        invoked: invoked.clone(),
-                        reply: reply.clone(),
-                    },
-                });
+                self.entries.push(Entry(at, step.clone()));
             }
-            Step::Reaction {
-                user,
-                emoji,
-                post_id,
-                added,
-            } => self.react(*post_id, emoji, user, *added),
         }
     }
 
@@ -277,215 +195,129 @@ impl Feed {
             .reactions
             .iter_mut()
             .find(|(id, _)| *id == post_id)
-            .expect("just pushed")
+            .unwrap()
             .1;
         if added {
-            match list.iter_mut().find(|r| r.emoji == emoji) {
-                Some(group) if !group.users.iter().any(|u| u == user) => {
-                    group.users.push(user.into())
+            if let Some(group) = list.iter_mut().find(|r| r.0 == emoji) {
+                if !group.1.iter().any(|u| u == user) {
+                    group.1.push(user.into());
                 }
-                Some(_) => {}
-                None => list.push(Reactions {
-                    emoji: emoji.into(),
-                    users: vec![user.into()],
-                }),
+            } else {
+                list.push(Reactions(emoji.into(), vec![user.into()]));
             }
-        } else if let Some(i) = list.iter().position(|r| r.emoji == emoji) {
-            list[i].users.retain(|u| u != user);
-            if list[i].users.is_empty() {
+        } else if let Some(i) = list.iter().position(|r| r.0 == emoji) {
+            list[i].1.retain(|u| u != user);
+            if list[i].1.is_empty() {
                 list.remove(i);
             }
         }
     }
 }
 
-/// Discord starts a new message group (avatar, name, time) unless the previous message is by the
-/// same author, within seven minutes, on the same day, and this one isn't a command reply.
 pub fn starts_group(previous: Option<&Entry>, entry: &Entry) -> bool {
     let Some(previous) = previous else {
         return true;
     };
-    matches!(
-        entry.body,
-        Body::Reply {
-            invoked: Some(_),
-            ..
-        }
-    ) || entry.ephemeral()
+    matches!(entry.1, Step::Reply(Some(_), _))
+        || entry.ephemeral()
         || previous.ephemeral()
         || previous.author().is_none()
         || previous.author() != entry.author()
-        || entry.at - previous.at > Duration::minutes(7)
-        || entry.at.date_naive() != previous.at.date_naive()
+        || entry.0 - previous.0 > Duration::minutes(7)
+        || entry.0.date_naive() != previous.0.date_naive()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fixture::{
-        at, bot_post, clock, command, ephemeral, feed, files, now, post, reaction,
+        apply, at, bot_post, clock, command, command_entry, ephemeral, ephemeral_entry,
+        ephemeral_reply, feed_with, now, post, post_event, post_reply, reaction, reply_entry,
     };
 
-    fn apply(feed: &mut Feed, events: &[Event]) {
-        for step in steps(events) {
-            feed.apply(&step);
-        }
-    }
-
-    fn reply_entry(at: DateTime<Utc>, invoked: Option<Invocation>, author: Author) -> Entry {
-        Entry {
-            at,
-            body: Body::Reply {
-                invoked,
-                reply: Reply::Post {
-                    id: 6,
-                    author,
-                    post: post("x", Vec::new()),
-                },
-            },
-        }
+    fn state(feed: &Feed) -> String {
+        feed.reactions_on(4)
+            .iter()
+            .map(|r| format!("{}:{}", r.0, r.1.join(",")))
+            .collect::<Vec<_>>()
+            .join("|")
     }
 
     #[test]
-    fn pairs_commands_and_respects_deferral_rules() {
-        let got = steps(&[
-            command("Adam", "/gym season end"),
-            bot_post(1, "ended", Vec::new()),
-            command("Adam", "/gym log push image:x.png"),
-            bot_post(2, "logged", files(1)),
-            command("Adam", "/gym season list"),
-            bot_post(3, "seasons", Vec::new()),
-            command("Jess", "/gym goal view"),
-            ephemeral("Jess", "goal"),
-            command("Adam", "/gym season new"),
-            ephemeral("Jess", "wrong user"),
-        ]);
-        assert_eq!(got.len(), 6);
-        assert!(
-            matches!(&got[0], Step::Reply { invoked: Some(i), reply: Reply::Post { id: 1, .. } } if i.defers())
-        );
-        assert!(
-            matches!(&got[1], Step::Reply { invoked: Some(i), reply: Reply::Post { id: 2, .. } } if !i.defers())
-        );
-        assert!(
-            matches!(&got[2], Step::Reply { invoked: Some(i), reply: Reply::Post { id: 3, .. } } if !i.defers())
-        );
-        assert!(
-            matches!(&got[3], Step::Reply { invoked: Some(i), reply: Reply::Ephemeral { user, .. } } if user == "Jess" && !i.defers())
-        );
-        assert!(
-            matches!(&got[4], Step::Command(i) if i.user == "Adam" && i.line == "/gym season new")
-        );
-        assert!(
-            matches!(&got[5], Step::Reply { invoked: None, reply: Reply::Ephemeral { user, .. } } if user == "Jess")
-        );
-        assert!(matches!(&got[5], step if step.visible_to("Jess") && !step.visible_to("Adam")));
+    fn pairing_and_audience_cases() {
+        for (line, defers) in [
+            ("/gym season end", true),
+            ("/gym season new", true),
+            ("/gym log push image:x.png", false),
+            ("/gym season list", false),
+            ("/gym goal view", false),
+        ] {
+            let got = steps(&[command("Adam", line), bot_post(1, "reply", Vec::new())]);
+            assert!(
+                matches!(got.as_slice(), [Step::Reply(Some(i), _)] if i.defers() == defers),
+                "{line}"
+            );
+        }
+        let got = steps(&[command("A", "/gym season new"), ephemeral("Jess", "wrong")]);
+        assert!(matches!(
+            got.as_slice(),
+            [Step::Command(_), Step::Reply(None, _)]
+        ));
+        assert!(got[1].visible_to("Jess") && !got[1].visible_to("Adam"));
         assert_eq!(
-            Reply::Ephemeral {
-                user: "Jess".into(),
-                text: "x".into()
-            }
-            .audience(),
+            post_reply(1, Author::Bot, "x").audience(),
+            Audience::Everyone
+        );
+        assert_eq!(
+            ephemeral_reply("Jess", "x").audience(),
             Audience::Only("Jess".into())
         );
-        let post_reply = Reply::Post {
-            id: 1,
-            author: Author::Bot,
-            post: post("x", Vec::new()),
-        };
-        assert_eq!(post_reply.audience(), Audience::Everyone);
     }
 
     #[test]
-    fn reactions_dedupe_and_drop_empty_groups() {
+    fn reaction_clock_and_grouping_cases() {
         let mut vote = post("vote", Vec::new());
         vote.react_with = vec!["✅".into()];
-        let mut f = feed();
-        f.apply(&Step::Reply {
-            invoked: None,
-            reply: Reply::Post {
-                id: 4,
-                author: Author::Bot,
-                post: vote,
-            },
-        });
-        apply(
-            &mut f,
-            &[
-                reaction("Jess", "✅", 4, true),
-                reaction("Jess", "✅", 4, true),
-                reaction("Marco", "🔥", 4, true),
-                reaction("Marco", "🔥", 4, false),
-            ],
-        );
-        assert_eq!(
-            f.reactions_on(4),
-            &[Reactions {
-                emoji: "✅".into(),
-                users: vec![BOT_NAME.into(), "Jess".into()]
-            }]
-        );
-        apply(
-            &mut f,
-            &[
-                reaction("Jess", "✅", 4, false),
-                reaction(BOT_NAME, "✅", 4, false),
-            ],
-        );
-        assert!(f.reactions_on(4).is_empty());
-    }
-
-    #[test]
-    fn clock_stamps_entries_and_grouping_follows_discord_rules() {
-        let mut f = feed();
-        apply(&mut f, &[bot_post(1, "a", Vec::new())]);
-        assert_eq!(f.entries[0].at, now());
-        apply(&mut f, &[clock(at(10)), bot_post(2, "b", Vec::new())]);
-        assert_eq!((f.entries[1].at, f.clock), (at(10), at(10)));
-        let base = reply_entry(at(5), None, Author::Bot);
-        assert!(starts_group(None, &base));
-        assert!(!starts_group(
-            Some(&base),
-            &reply_entry(at(11), None, Author::Bot)
-        ));
-        assert!(!starts_group(
-            Some(&base),
-            &reply_entry(at(12), None, Author::Bot)
-        ));
-        assert!(starts_group(
-            Some(&base),
-            &reply_entry(at(13), None, Author::Bot)
-        ));
-        let invoked = Some(Invocation {
-            user: "Adam".into(),
-            line: "/gym log push".into(),
-        });
-        assert!(starts_group(
-            Some(&base),
-            &reply_entry(at(5), invoked, Author::Bot)
-        ));
-        assert!(starts_group(
-            Some(&base),
-            &reply_entry(at(5), None, Author::User("Jess".into()))
-        ));
-        let cmd = Entry {
-            at: at(5),
-            body: Body::Command(Invocation {
-                user: "Adam".into(),
-                line: "/time +1h".into(),
-            }),
-        };
-        assert!(starts_group(Some(&cmd), &base));
-        let eph = Entry {
-            at: at(5),
-            body: Body::Reply {
-                invoked: None,
-                reply: Reply::Ephemeral {
-                    user: "Jess".into(),
-                    text: "x".into(),
-                },
-            },
-        };
-        assert!(starts_group(Some(&base), &eph) && starts_group(Some(&eph), &base));
+        let mut f = feed_with(&[post_event(4, Author::Bot, vote)]);
+        let r = |user, emoji, add| reaction(user, emoji, 4, add);
+        let one = "✅:Strive Together,Jess";
+        let both = "✅:Strive Together,Jess|🔥:Marco";
+        for (events, want) in [
+            (vec![r("Jess", "✅", true)], one),
+            (vec![r("Jess", "✅", true)], one),
+            (vec![r("Marco", "🔥", true)], both),
+            (vec![r("Marco", "🔥", false)], one),
+            (vec![r("Jess", "✅", false)], "✅:Strive Together"),
+            (vec![r(BOT_NAME, "✅", false)], ""),
+        ] {
+            apply(&mut f, &events);
+            assert_eq!(state(&f), want);
+        }
+        let mut clocked = feed_with(&[bot_post(1, "a", Vec::new())]);
+        assert_eq!(clocked.entries[0].0, now());
+        apply(&mut clocked, &[clock(at(10)), bot_post(2, "b", Vec::new())]);
+        assert_eq!((clocked.entries[1].0, clocked.clock), (at(10), at(10)));
+        let reply = |id| post_reply(id, Author::Bot, "x");
+        let base = reply_entry(5, None, reply(6));
+        let within = reply_entry(11, None, reply(6));
+        let seven = reply_entry(12, None, reply(6));
+        let after = reply_entry(13, None, reply(6));
+        let invoked = reply_entry(5, Some("/gym log push"), reply(6));
+        let other = reply_entry(5, None, post_reply(6, Author::User("Jess".into()), "x"));
+        let cmd = command_entry(5, "/time +1h");
+        let eph = ephemeral_entry(5, "Jess", "x");
+        for (prev, next, want) in [
+            (None, &base, true),
+            (Some(&base), &within, false),
+            (Some(&base), &seven, false),
+            (Some(&base), &after, true),
+            (Some(&base), &invoked, true),
+            (Some(&base), &other, true),
+            (Some(&cmd), &base, true),
+            (Some(&base), &eph, true),
+            (Some(&eph), &base, true),
+        ] {
+            assert_eq!(starts_group(prev, next), want);
+        }
     }
 }

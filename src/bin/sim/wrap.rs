@@ -69,10 +69,10 @@ impl Wrapped {
     }
 
     fn break_line(&mut self) {
-        let spans: Vec<Span<'static>> = self
+        let spans: Vec<_> = self
             .current
             .drain(..)
-            .map(|(text, style)| Span::styled(text, style))
+            .map(|(t, s)| Span::styled(t, s))
             .collect();
         self.lines.push(Line::from(spans).style(self.style));
         self.used = 0;
@@ -114,36 +114,24 @@ mod tests {
 
     #[test]
     fn wraps_words_styles_hard_breaks_and_wide_emoji() {
+        let joined = |text: &str, width| wrapped(&Line::from(text.to_string()), width).join("|");
         assert_eq!(
-            wrapped(&Line::from("Here's the wrapped recap for everyone"), 16),
-            ["Here's the", "wrapped recap", "for everyone"]
+            joined("Here's the wrapped recap for everyone", 16),
+            "Here's the|wrapped recap|for everyone"
         );
+        assert_eq!(joined("abcdefghij xy", 4), "abcd|efgh|ij|xy");
+        assert_eq!(joined("🔥🔥🔥 hype", 6), "🔥🔥🔥|hype");
+        assert_eq!(joined("🔥🔥🔥 hype", 5), "🔥🔥|🔥|hype");
+        assert_eq!(joined("  • a b", 20), "  • a b");
+        assert_eq!(joined("", 20), "");
         let bold = Style::default().add_modifier(Modifier::BOLD);
-        let lines = wrap(
-            &Line::from(vec![
-                Span::raw("ends "),
-                Span::styled("Szn 3 Wrapped", bold),
-            ]),
-            9,
-        );
-        assert_eq!(
-            lines.iter().map(Line::to_string).collect::<Vec<_>>(),
-            ["ends Szn", "3 Wrapped"]
-        );
+        let spans = vec![Span::raw("ends "), Span::styled("Szn 3 Wrapped", bold)];
+        let lines = wrap(&Line::from(spans), 9);
+        let strings: Vec<_> = lines.iter().map(Line::to_string).collect();
+        assert_eq!(strings, ["ends Szn", "3 Wrapped"]);
         assert_eq!(
             (lines[0].spans[1].style, lines[1].spans[0].style),
             (bold, bold)
         );
-        assert_eq!(
-            wrapped(&Line::from("abcdefghij xy"), 4),
-            ["abcd", "efgh", "ij", "xy"]
-        );
-        assert_eq!(wrapped(&Line::from("🔥🔥🔥 hype"), 6), ["🔥🔥🔥", "hype"]);
-        assert_eq!(
-            wrapped(&Line::from("🔥🔥🔥 hype"), 5),
-            ["🔥🔥", "🔥", "hype"]
-        );
-        assert_eq!(wrapped(&Line::from("  • a b"), 20), ["  • a b"]);
-        assert_eq!(wrapped(&Line::default(), 20), [""]);
     }
 }

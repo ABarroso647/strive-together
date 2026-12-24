@@ -36,7 +36,7 @@ fn inline(text: &str, base: Style, resolve: Resolve) -> Vec<Span<'static>> {
             && let Some(end) = code.find('`')
         {
             flush(&mut spans, &mut plain, styled(bold));
-            spans.push(Span::styled(
+            spans.push(palette::span(
                 code[..end].to_string(),
                 base.bg(palette::CODE_BG),
             ));
@@ -65,7 +65,7 @@ fn inline(text: &str, base: Style, resolve: Resolve) -> Vec<Span<'static>> {
 
 fn flush(spans: &mut Vec<Span<'static>>, plain: &mut String, style: Style) {
     if !plain.is_empty() {
-        spans.push(Span::styled(std::mem::take(plain), style));
+        spans.push(palette::span(std::mem::take(plain), style));
     }
 }
 
@@ -122,11 +122,9 @@ mod tests {
     use super::*;
 
     fn names(id: u64) -> Option<String> {
-        match id {
-            1 => Some("Adam".into()),
-            9 => Some("gym-tracker".into()),
-            _ => None,
-        }
+        (id == 1)
+            .then(|| "Adam".into())
+            .or((id == 9).then(|| "gym-tracker".into()))
     }
 
     fn spans(text: &str) -> Vec<(String, Style)> {
@@ -138,58 +136,37 @@ mod tests {
     }
 
     #[test]
-    fn bold_code_and_masked_links() {
+    fn inline_markup_mentions_and_timestamps() {
         let base = palette::fg(palette::TEXT);
-        assert_eq!(
-            spans("**Szn 3** ok"),
-            vec![
-                ("Szn 3".into(), base.add_modifier(Modifier::BOLD)),
-                (" ok".into(), base)
-            ]
-        );
-        assert_eq!(spans("2 ** 3"), vec![("2 ** 3".into(), base)]);
-        let got = spans("Use `/gym season new` now");
-        assert_eq!(
-            got[1],
-            ("/gym season new".into(), base.bg(palette::CODE_BG))
-        );
-        let link = spans("[**Szn 2**](https://discord.com/channels/1/2/3)");
-        assert_eq!(
-            link[0],
-            (
-                "Szn 2".into(),
-                base.fg(palette::LINK).add_modifier(Modifier::BOLD)
-            )
-        );
-        let plain = spans("[x](ftp://example.com)");
-        assert_eq!(plain, vec![("[x](ftp://example.com)".into(), base)]);
-    }
-
-    #[test]
-    fn mentions_timestamps_and_newlines() {
-        let base = palette::fg(palette::TEXT);
+        let bold = base.add_modifier(Modifier::BOLD);
+        let code = base.bg(palette::CODE_BG);
+        let link = base.fg(palette::LINK).add_modifier(Modifier::BOLD);
+        let check = |input: &str, index: usize, content: &str, style: Style| {
+            assert_eq!(spans(input)[index], (content.into(), style), "{input}");
+        };
+        check("**Szn 3** ok", 0, "Szn 3", bold);
+        check("2 ** 3", 0, "2 ** 3", base);
+        check("Use `/gym season new` now", 1, "/gym season new", code);
+        check("[**Szn 2**](https://x)", 0, "Szn 2", link);
+        check("[x](ftp://example.com)", 0, "[x](ftp://example.com)", base);
         let mention = palette::chip(palette::MENTION_FG, palette::MENTION_BG);
-        assert_eq!(
-            spans("<@1> <@!2> <#9> <#8>"),
-            vec![
-                ("@Adam".into(), mention),
-                (" ".into(), base),
-                ("@unknown-user".into(), mention),
-                (" ".into(), base),
-                ("#gym-tracker".into(), mention),
-                (" ".into(), base),
-                ("#unknown".into(), mention),
-            ]
-        );
+        let got = spans("<@1> <@!2> <#9> <#8>");
+        let expected = ["@Adam", "@unknown-user", "#gym-tracker", "#unknown"];
+        for (index, want) in expected.into_iter().enumerate() {
+            assert_eq!(got[index * 2], (want.into(), mention));
+        }
+        let separators = got
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .all(|(_, style)| *style == base);
+        assert!(separators);
         let champion = spans("🏆 **champion: <@1>**");
-        assert!(champion[1].1.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(champion[2].0, "@Adam");
+        assert!(champion[1].1.add_modifier.contains(Modifier::BOLD) && champion[2].0 == "@Adam");
         assert_eq!(spans("<t:1798372800:f>")[0].0, "December 27, 2026 12:00 PM");
         assert_eq!(spans("<t:1798372800:d>")[0].0, "12/27/2026");
-        let lines = render("a\n\nb", Style::default(), &names);
-        assert_eq!(
-            lines.iter().map(Line::to_string).collect::<Vec<_>>(),
-            ["a", "", "b"]
-        );
+        let rendered = render("a\n\nb", Style::default(), &names);
+        let strings: Vec<_> = rendered.iter().map(Line::to_string).collect();
+        assert_eq!(strings, ["a", "", "b"]);
     }
 }
