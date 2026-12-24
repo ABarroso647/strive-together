@@ -344,6 +344,9 @@ mod tests {
             decode_parts(&[b"\xc3", b"\xa9"]),
             vec![key(KeyCode::Char('é'))]
         );
+        assert!(decode_parts(&[b"\x1b_Gi=31;OK\x1b\\\x1b[?62;4c\x1b]0;t\x07"]).is_empty());
+        assert_eq!(decode_parts(&[b"\x1b[\x1b[A"]), vec![key(KeyCode::Up)]);
+        assert_eq!(decode_parts(&[b"\xc3\x1b[A"]), vec![key(KeyCode::Up)]);
         let (master, slave) = open_pty().unwrap();
         let slave = File::from(slave);
         let writer = thread::spawn(move || {

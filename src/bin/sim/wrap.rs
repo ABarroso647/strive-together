@@ -135,5 +135,9 @@ mod tests {
         );
         assert_eq!(lines[0].to_string(), "ends Szn");
         assert_eq!(lines[1].to_string(), "3 Wrapped");
+        assert_eq!(
+            (lines[0].spans[1].style, lines[1].spans[0].style),
+            (bold, bold)
+        );
     }
 }

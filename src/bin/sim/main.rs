@@ -249,7 +249,14 @@ mod tests {
                 assert_eq!(got, whole, "split {split} of {bytes:?}");
             }
         };
-        for bytes in [&b"\x1b[A"[..], b"\x1b[<64;1;1M", "é🔥".as_bytes()] {
+        for bytes in [
+            &b"\x1b[A"[..],
+            b"\x1b[<64;1;1M",
+            "é🔥".as_bytes(),
+            b"\x1b_Gi=31;OK\x1b\\\x1b[?62;4c\x1b]0;t\x07",
+            b"\x1b[\x1b[A",
+            b"\xc3\x1b[A",
+        ] {
             check(bytes);
         }
         for _ in 0..4 {

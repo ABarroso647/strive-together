@@ -44,17 +44,66 @@ pub struct Ctx<'a> {
     pub tick: usize,
 }
 
+#[derive(Clone, Copy)]
+enum Actor<'a> {
+    Bot,
+    User(&'a str),
+}
+
+impl<'a> Actor<'a> {
+    fn name(self) -> &'a str {
+        match self {
+            Actor::Bot => BOT_NAME,
+            Actor::User(name) => name,
+        }
+    }
+
+    fn bot(self) -> bool {
+        matches!(self, Actor::Bot)
+    }
+}
+
+enum Kind<'a> {
+    Post {
+        id: usize,
+        reactions: &'a [Reactions],
+    },
+    Ephemeral,
+    Thinking(Audience),
+}
+
+impl Kind<'_> {
+    fn id(&self) -> Option<usize> {
+        match self {
+            Kind::Post { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn reactions(&self) -> &[Reactions] {
+        match self {
+            Kind::Post { reactions, .. } => reactions,
+            _ => &[],
+        }
+    }
+
+    fn ephemeral(&self) -> bool {
+        match self {
+            Kind::Post { .. } => false,
+            Kind::Ephemeral => true,
+            Kind::Thinking(audience) => !matches!(audience, Audience::Everyone),
+        }
+    }
+}
+
 struct Message<'a> {
     first: bool,
     invoked: Option<&'a Invocation>,
-    name: &'a str,
-    bot: bool,
+    actor: Actor<'a>,
     at: Option<DateTime<Utc>>,
     content: Vec<Line<'static>>,
     files: Vec<(MediaKey, &'a File)>,
-    id: Option<usize>,
-    reactions: &'a [Reactions],
-    ephemeral: bool,
+    kind: Kind<'a>,
 }
 
 pub fn layout(feed: &Feed, ctx: &Ctx) -> Vec<Block> {
@@ -78,53 +127,40 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Vec<Block> {
                 out.text(Line::from(spans));
             }
             Body::Reply { invoked, reply } => {
-                let (name, bot, content, files, id, reactions, ephemeral, first) = match reply {
-                    Reply::Post { id, author, post } => {
-                        let (name, bot) = match author {
-                            Author::Bot => (BOT_NAME, true),
-                            Author::User(name) => (name.as_str(), false),
-                        };
-                        (
-                            name,
-                            bot,
-                            markdown::render(
-                                &post.content,
-                                palette::fg(palette::TEXT),
-                                ctx.resolve,
-                            ),
-                            post.files
-                                .iter()
-                                .enumerate()
-                                .map(|(i, file)| ((*id, i), file))
-                                .collect(),
-                            Some(*id),
-                            feed.reactions_on(*id),
-                            false,
-                            new_day || starts_group(previous, entry),
-                        )
-                    }
+                let (actor, content, files, kind, first) = match reply {
+                    Reply::Post { id, author, post } => (
+                        match author {
+                            Author::Bot => Actor::Bot,
+                            Author::User(name) => Actor::User(name),
+                        },
+                        markdown::render(&post.content, palette::fg(palette::TEXT), ctx.resolve),
+                        post.files
+                            .iter()
+                            .enumerate()
+                            .map(|(i, file)| ((*id, i), file))
+                            .collect(),
+                        Kind::Post {
+                            id: *id,
+                            reactions: feed.reactions_on(*id),
+                        },
+                        new_day || starts_group(previous, entry),
+                    ),
                     Reply::Ephemeral { text, .. } => (
-                        BOT_NAME,
-                        true,
+                        Actor::Bot,
                         markdown::render(text, palette::fg(palette::TEXT), ctx.resolve),
                         Vec::new(),
-                        None,
-                        &[] as &[Reactions],
-                        true,
+                        Kind::Ephemeral,
                         true,
                     ),
                 };
                 out.message(Message {
                     first,
                     invoked: invoked.as_ref(),
-                    name,
-                    bot,
+                    actor,
                     at: Some(entry.at),
                     content,
                     files,
-                    id,
-                    reactions,
-                    ephemeral,
+                    kind,
                 });
             }
         }
@@ -137,17 +173,14 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Vec<Block> {
         out.message(Message {
             first: true,
             invoked: Some(invoked),
-            name: BOT_NAME,
-            bot: true,
+            actor: Actor::Bot,
             at: None,
             content: vec![Line::from(palette::span(
                 format!("{dots:<3} {BOT_NAME} is thinking…"),
                 palette::fg(palette::MUTED).add_modifier(Modifier::ITALIC),
             ))],
             files: Vec::new(),
-            id: None,
-            reactions: &[],
-            ephemeral: matches!(audience, Audience::Only(_)),
+            kind: Kind::Thinking(audience.clone()),
         });
     }
     out.blocks
@@ -193,18 +226,19 @@ impl Out<'_> {
             spans.extend(invocation_spans(invoked));
             self.text(Line::from(spans));
         }
-        let avatar = if message.bot {
+        let name = message.actor.name();
+        let avatar = if message.actor.bot() {
             palette::BLURPLE
         } else {
-            palette::avatar(message.name)
+            palette::avatar(name)
         };
         let mut rows = Vec::new();
         if message.first {
             let mut header = vec![palette::span(
-                message.name.to_string(),
+                name.to_string(),
                 palette::bold(palette::NAME),
             )];
-            if message.bot {
+            if message.actor.bot() {
                 header.push(Span::raw(" "));
                 header.push(palette::span(
                     " APP ",
@@ -217,7 +251,7 @@ impl Out<'_> {
                     palette::muted(),
                 ));
             }
-            if let Some(id) = message.id {
+            if let Some(id) = message.kind.id() {
                 header.push(palette::span(
                     format!("  #{id}"),
                     palette::fg(palette::FAINT),
@@ -235,10 +269,7 @@ impl Out<'_> {
             match (message.first, row) {
                 (true, 0) => Line::from(vec![
                     Span::raw(" "),
-                    Span::styled(
-                        initials(message.name),
-                        palette::bold(palette::WHITE).bg(avatar),
-                    ),
+                    Span::styled(initials(name), palette::bold(palette::WHITE).bg(avatar)),
                     Span::raw("  "),
                 ]),
                 (true, 1) => Line::from(vec![
@@ -246,8 +277,11 @@ impl Out<'_> {
                     Span::styled("▀▀▀▀", palette::fg(avatar)),
                     Span::raw("  "),
                 ]),
-                (false, 0) if message.id.is_some() => Line::from(Span::styled(
-                    format!("{:>5}  ", format!("#{}", message.id.unwrap_or_default())),
+                (false, 0) if message.kind.id().is_some() => Line::from(Span::styled(
+                    format!(
+                        "{:>5}  ",
+                        format!("#{}", message.kind.id().unwrap_or_default())
+                    ),
                     palette::fg(palette::FAINT),
                 )),
                 _ => Line::from(" ".repeat(GUTTER as usize)),
@@ -283,9 +317,10 @@ impl Out<'_> {
                 }
             }
         }
-        if !message.reactions.is_empty() {
+        let reactions = message.kind.reactions();
+        if !reactions.is_empty() {
             let mut spans = gutter(row).spans;
-            for (i, reaction) in message.reactions.iter().enumerate() {
+            for (i, reaction) in reactions.iter().enumerate() {
                 if i > 0 {
                     spans.push(Span::raw(" "));
                 }
@@ -302,7 +337,7 @@ impl Out<'_> {
             self.text(Line::from(spans));
             row += 1;
         }
-        if message.ephemeral {
+        if message.kind.ephemeral() {
             let mut spans = gutter(row).spans;
             spans.push(Span::styled("👁 Only you can see this • ", palette::muted()));
             spans.push(Span::styled("Dismiss message", palette::fg(palette::LINK)));
