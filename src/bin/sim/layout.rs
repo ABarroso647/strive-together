@@ -420,7 +420,8 @@ pub fn invocation_spans(invocation: &Invocation) -> Vec<Span<'static>> {
 mod tests {
     use super::*;
     use crate::fixture::{
-        bot_post, command, feed, feed_with, files, invocation, layout_texts, now,
+        bot_post, command, feed, feed_with, files, invocation, layout_texts, now, post, post_event,
+        reaction,
     };
     use chrono::TimeZone;
 
@@ -469,6 +470,18 @@ mod tests {
         assert_eq!(
             line("/gym log push note:big day out"),
             "Adam used /gym log push note: big day out"
+        );
+        let mut vote = post("vote", Vec::new());
+        vote.react_with = vec!["✅".into(), "❌".into()];
+        let vote_feed = feed_with(&[
+            post_event(1, gym_tracker_bot::sim::Author::Bot, vote),
+            reaction("Jess", "✅", 1, true),
+            reaction("Marco", "❌", 1, true),
+        ]);
+        let rendered = layout_texts(&vote_feed, "Adam", 60, None).join("\n");
+        assert!(
+            rendered.contains("✅ 2") && rendered.contains("❌ 2"),
+            "{rendered}"
         );
     }
 }

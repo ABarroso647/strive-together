@@ -355,7 +355,7 @@ mod tests {
             Audience::Only("Jess".into())
         );
         let mut vote = post("vote", Vec::new());
-        vote.react_with = vec!["✅".into()];
+        vote.react_with = vec!["✅".into(), "❌".into()];
         let mut f = feed_with(&[post_event(4, Author::Bot, vote)]);
         let state = |f: &Feed| {
             f.reactions_on(4)
@@ -368,14 +368,18 @@ mod tests {
         for (events, want) in [
             (
                 vec![r("Jess", "✅", true), r("Jess", "✅", true)],
-                "✅:Strive Together,Jess",
+                "✅:Strive Together,Jess|❌:Strive Together",
             ),
             (
                 vec![r("Marco", "🔥", true)],
-                "✅:Strive Together,Jess|🔥:Marco",
+                "✅:Strive Together,Jess|❌:Strive Together|🔥:Marco",
             ),
-            (vec![r("Marco", "🔥", false)], "✅:Strive Together,Jess"),
-            (vec![r(BOT_NAME, "✅", false)], "✅:Jess"),
+            (
+                vec![r("Marco", "🔥", false)],
+                "✅:Strive Together,Jess|❌:Strive Together",
+            ),
+            (vec![r(BOT_NAME, "✅", false)], "✅:Jess|❌:Strive Together"),
+            (vec![r(BOT_NAME, "❌", false)], "✅:Jess"),
         ] {
             apply(&mut f, &events);
             assert_eq!(state(&f), want);
