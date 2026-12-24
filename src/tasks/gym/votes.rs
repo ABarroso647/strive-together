@@ -7,9 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tokio::time::{self, Duration};
 
-use crate::db::gym::models::{
-    DisputeStatus, LoaStatus, MessageRef, VoteKind, VoteRecord, VoteTable,
-};
+use crate::db::gym::models::{DisputeStatus, LoaStatus, MessageRef, VoteKind, VoteRecord};
 use crate::db::gym::queries;
 use crate::util::mention::{join_comma, mention};
 use crate::util::time::{format_datetime, format_utc_short_str, parse_datetime};
@@ -137,13 +135,6 @@ fn should_remove_reaction(eligible: bool, change: ReactionChange) -> bool {
 }
 
 impl VoteRecord {
-    fn table(&self) -> VoteTable {
-        match self.kind {
-            VoteKind::Loa { .. } => VoteTable::Loa,
-            VoteKind::Dispute { .. } => VoteTable::Dispute,
-        }
-    }
-
     fn voters(&self, conn: &Connection) -> rusqlite::Result<Vec<u64>> {
         let excluded = match &self.kind {
             VoteKind::Loa { user_id, .. } => vec![*user_id],
@@ -398,7 +389,7 @@ async fn resolve(http: &Http, data: &Data, vote: &VoteRecord, tally: Tally) -> R
     Ok(())
 }
 
-pub async fn close_open_disputes(
+pub(crate) async fn close_open_disputes(
     data: &Data,
     guild_id: u64,
     io: &impl VoteIo,
@@ -453,6 +444,10 @@ mod tests {
 
     fn set(ids: &[u64]) -> HashSet<u64> {
         ids.iter().copied().collect()
+    }
+
+    fn vote_key(vote: &VoteRecord) -> (bool, i64) {
+        (matches!(&vote.kind, VoteKind::Dispute { .. }), vote.id)
     }
 
     fn draw(pick: &mut impl FnMut(usize) -> usize) -> HashSet<u64> {
@@ -651,7 +646,7 @@ mod tests {
                         for vote in due {
                             let tally = random_tally(&data, &vote, &mut pick);
                             let reply = resolve_vote(&data, &vote, tally)?.unwrap();
-                            assert!(done.insert((vote.table().name(), vote.id)));
+                            assert!(done.insert(vote_key(&vote)));
                             check_resolution(&data, &vote, period, tally, &reply);
                         }
                     }
@@ -659,7 +654,7 @@ mod tests {
                         let vote = all[pick(all.len())].clone();
                         let tally = random_tally(&data, &vote, &mut pick);
                         let reply = resolve_vote(&data, &vote, tally)?;
-                        let fresh = done.insert((vote.table().name(), vote.id));
+                        let fresh = done.insert(vote_key(&vote));
                         assert!(fresh || reply.is_none(), "double close");
                         if fresh && let Some(reply) = reply {
                             check_resolution(&data, &vote, period, tally, &reply);
@@ -669,7 +664,7 @@ mod tests {
                         if pick(2) == 0 {
                             let pending = q::get_pending_disputes(&data.db.conn(), GUILD)?;
                             for vote in pending {
-                                assert!(done.insert((vote.table().name(), vote.id)));
+                                assert!(done.insert(vote_key(&vote)));
                                 assert!(resolve_vote(&data, &vote, Tally::default())?.is_some());
                             }
                         }
