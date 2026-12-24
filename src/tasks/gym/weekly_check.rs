@@ -144,15 +144,6 @@ async fn check_and_rollover_periods(
     Ok(())
 }
 
-/// Roll over a period: archive results, post images, create the next period.
-///
-/// `new_period_start`: override the start of the next period (e.g. `Utc::now()` when
-///   ending a season mid-week to get an extra-long next period). `None` uses the standard
-///   7-days-before-end calculation.
-///
-/// `new_period_season_override`: `None` = auto-assign to current season (normal weekly
-///   rollover), `Some(None)` = leave the new period unassigned (caller will assign it),
-///   `Some(Some(id))` = assign to a specific season.
 pub(crate) async fn settle_period(
     http: &Http,
     data: &Data,
@@ -160,10 +151,11 @@ pub(crate) async fn settle_period(
     period: &Period,
     new_period_start: Option<chrono::DateTime<Utc>>,
     new_period_season_override: Option<Option<i64>>,
+    offline: bool,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let guild_id = guild_config.guild_id;
 
-    super::votes::close_open_disputes(http, data, guild_id).await?;
+    super::votes::close_open_disputes(http, data, guild_id, offline).await?;
 
     // Gather per-user results
     let users_data = {
@@ -260,6 +252,15 @@ pub(crate) async fn settle_period(
         .join(" "))
 }
 
+/// Roll over a period: archive results, post images, create the next period.
+///
+/// `new_period_start`: override the start of the next period (e.g. `Utc::now()` when
+///   ending a season mid-week to get an extra-long next period). `None` uses the standard
+///   7-days-before-end calculation.
+///
+/// `new_period_season_override`: `None` = auto-assign to current season (normal weekly
+///   rollover), `Some(None)` = leave the new period unassigned (caller will assign it),
+///   `Some(Some(id))` = assign to a specific season.
 pub async fn rollover_period(
     http: &Http,
     data: &Data,
@@ -276,6 +277,7 @@ pub async fn rollover_period(
         period,
         new_period_start,
         new_period_season_override,
+        false,
     )
     .await?;
 
@@ -375,6 +377,7 @@ mod tests {
             &period,
             None,
             Some(None),
+            true,
         )
         .await
         .unwrap();

@@ -171,8 +171,17 @@ fn resolve_vote(data: &Data, vote: &VoteRecord, tally: Tally) -> Result<Option<S
         }
     };
     tx.commit()?;
-    let (kind, id, guild) = (vote.table().name(), vote.id, vote.guild_id);
-    tracing::info!("{kind} id={id} guild={guild} resolved={status} ({yes}✅ {no}❌)");
+    let (id, guild) = (vote.id, vote.guild_id);
+    match &vote.kind {
+        VoteKind::Loa { user_id, .. } => tracing::info!(
+            "LOA id={id} guild={guild} user={user_id} resolved={status} ({yes}✅ {no}❌)"
+        ),
+        VoteKind::Dispute { key } => tracing::info!(
+            "Dispute id={id} guild={guild} activity_type={} logged_at={} resolved={status} ({yes}✅ {no}❌)",
+            key.activity_type,
+            key.logged_at
+        ),
+    }
     Ok(Some(reply))
 }
 
@@ -293,9 +302,20 @@ async fn resolve(http: &Http, data: &Data, vote: &VoteRecord, tally: Tally) -> R
     Ok(())
 }
 
-pub async fn close_open_disputes(http: &Http, data: &Data, guild_id: u64) -> Result<(), Error> {
+pub async fn close_open_disputes(
+    http: &Http,
+    data: &Data,
+    guild_id: u64,
+    offline: bool,
+) -> Result<(), Error> {
     let disputes = queries::get_pending_disputes(&data.db.conn(), guild_id)?;
-    close_all(http, data, disputes.into_iter()).await;
+    if offline {
+        for vote in disputes {
+            resolve_vote(data, &vote, Tally::default())?;
+        }
+    } else {
+        close_all(http, data, disputes.into_iter()).await;
+    }
     Ok(())
 }
 
@@ -474,7 +494,7 @@ mod tests {
             assert!(resolve_vote(&f.data, &f.vote, tally).unwrap().is_none());
         }
         let f = outcome_fixture(false);
-        open_leave_request(&f.data.db.conn(), 1, 501);
+        open_leave_request(&f.data.db.conn(), 1, 502);
         for (now, count) in [
             ("2025-06-03T09:59:59Z", 0),
             (VOTE_ENDS_AT, 2),
@@ -485,7 +505,7 @@ mod tests {
         q::resolve_dispute(&f.data.db.conn(), f.vote.id, DisputeStatus::Kept).unwrap();
         assert_eq!(status(&f.data, "gym_log_disputes", f.vote.id), "kept");
         assert!(
-            q::get_pending_vote_by_message(&f.data.db.conn(), 500)
+            q::get_pending_vote_by_message(&f.data.db.conn(), 501)
                 .unwrap()
                 .is_none()
         );

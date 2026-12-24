@@ -82,16 +82,26 @@ pub enum VoteTable {
 
 impl VoteTable {
     pub fn name(self) -> &'static str {
-        ["gym_loa_requests", "gym_log_disputes"][self as usize]
+        match self {
+            Self::Loa => "gym_loa_requests",
+            Self::Dispute => "gym_log_disputes",
+        }
     }
     pub fn pending_status(self) -> &'static str {
-        [LoaStatus::Pending.as_str(), DisputeStatus::Pending.as_str()][self as usize]
+        match self {
+            Self::Loa => LoaStatus::Pending.as_str(),
+            Self::Dispute => DisputeStatus::Pending.as_str(),
+        }
     }
     pub fn select(self) -> &'static str {
-        [
-            "SELECT id, guild_id, vote_message_id, vote_channel_id, user_id, weeks, loa_start, loa_end FROM gym_loa_requests",
-            "SELECT id, guild_id, vote_message_id, vote_channel_id, period_id, activity_type, logged_at FROM gym_log_disputes",
-        ][self as usize]
+        match self {
+            Self::Loa => {
+                "SELECT id, guild_id, vote_message_id, vote_channel_id, user_id, weeks, loa_start, loa_end FROM gym_loa_requests"
+            }
+            Self::Dispute => {
+                "SELECT id, guild_id, vote_message_id, vote_channel_id, period_id, activity_type, logged_at FROM gym_log_disputes"
+            }
+        }
     }
 }
 
