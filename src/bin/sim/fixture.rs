@@ -7,13 +7,15 @@ use image::codecs::gif::{GifEncoder, Repeat};
 use image::{Delay, Frame, Rgba, RgbaImage};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{Event as TermEvent, KeyCode, KeyEvent};
+use ratatui::crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyModifiers};
 use ratatui_image::picker::{Picker, ProtocolType};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
-use crate::feed::Feed;
+use crate::feed::{self, Entry, Feed, Invocation, Reply, Step};
 use crate::images::Images;
+use crate::layout::{self, Block, Ctx};
+use crate::player::Player;
 
 const USERS: [&str; 3] = ["Adam", "Marco", "Jess"];
 
@@ -63,6 +65,13 @@ pub fn png(width: u32, height: u32) -> Vec<u8> {
     gym_tracker_bot::images::render_svg_to_png(&svg, width, height).unwrap()
 }
 
+pub fn file(name: &str, bytes: Vec<u8>) -> File {
+    File {
+        name: name.into(),
+        bytes,
+    }
+}
+
 pub fn files(count: usize) -> Vec<File> {
     (0..count)
         .map(|i| File {
@@ -80,12 +89,101 @@ pub fn post(content: &str, files: Vec<File>) -> Post {
     }
 }
 
+pub fn invocation(line: &str) -> Invocation {
+    Invocation("Adam".into(), line.into())
+}
+
+pub fn post_reply(id: usize, author: Author, content: &str) -> Reply {
+    Reply::Post(id, author, post(content, Vec::new()))
+}
+
+pub fn ephemeral_reply(user: &str, text: &str) -> Reply {
+    Reply::Ephemeral(user.into(), text.into())
+}
+
+pub fn entry(at: DateTime<Utc>, body: Step) -> Entry {
+    Entry(at, body)
+}
+
+pub fn reply_entry(minute: u32, invoked: Option<&str>, reply: Reply) -> Entry {
+    entry(at(minute), Step::Reply(invoked.map(invocation), reply))
+}
+
+pub fn command_entry(minute: u32, line: &str) -> Entry {
+    entry(at(minute), Step::Command(invocation(line)))
+}
+
+pub fn ephemeral_entry(minute: u32, user: &str, text: &str) -> Entry {
+    reply_entry(minute, None, ephemeral_reply(user, text))
+}
+
+pub fn post_event(id: usize, author: Author, post: Post) -> Event {
+    Event::Post { id, author, post }
+}
+
 pub fn bot_post(id: usize, content: &str, files: Vec<File>) -> Event {
     Event::Post {
         id,
         author: Author::Bot,
         post: post(content, files),
     }
+}
+
+pub fn apply(feed: &mut Feed, events: &[Event]) {
+    for step in feed::steps(events) {
+        feed.apply(&step);
+    }
+}
+
+pub fn decode_parts(parts: &[&[u8]]) -> Vec<TermEvent> {
+    let mut decoder = crate::detect::Decoder::default();
+    let mut out = Vec::new();
+    for part in parts {
+        out.extend(decoder.feed(part));
+    }
+    out.extend(decoder.flush());
+    out
+}
+
+pub fn player(events: &[Event], speed: f64) -> Player {
+    let mut player = Player::new(speed);
+    player.enqueue(feed::steps(events));
+    player
+}
+
+pub fn feed_with(events: &[Event]) -> Feed {
+    let mut feed = feed();
+    apply(&mut feed, events);
+    feed
+}
+
+pub fn layout_texts(
+    feed: &Feed,
+    viewer: &str,
+    width: u16,
+    image: Option<(u32, u32)>,
+) -> Vec<String> {
+    let resolve = |id: u64| (id == 7).then(|| "Jess".to_string());
+    let image_size = move |_: (usize, usize)| image;
+    let ctx = Ctx {
+        viewer,
+        width,
+        resolve: &resolve,
+        image_size: &image_size,
+        font: (10, 20),
+        tick: 0,
+    };
+    layout::layout(feed, &ctx)
+        .iter()
+        .map(|block| match block {
+            Block::Text(line) => line.to_string().trim_end().to_string(),
+            Block::Image(_, _, cols, rows) => format!("[image {cols}x{rows}]"),
+        })
+        .collect()
+}
+
+pub fn assert_screen_has(app: &mut App, at: Instant, needle: &str) {
+    assert!(screen(app, at).contains(needle), "missing {needle}");
 }
 
 pub fn gif(width: u32, height: u32, frames: &[(u8, u32)]) -> Vec<u8> {
@@ -142,6 +240,10 @@ pub fn term_key(code: KeyCode) -> TermEvent {
     TermEvent::Key(KeyEvent::from(code))
 }
 
+pub fn ctrl_key(c: char) -> TermEvent {
+    TermEvent::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+}
+
 pub fn type_line(app: &mut App, line: &str) {
     for c in line.chars() {
         app.handle(term_key(KeyCode::Char(c)));
@@ -167,18 +269,8 @@ impl Fixture {
                 Vec::new(),
             ),
             bot_post(2, "🏁 **Szn 3 Wrapped**", Vec::new()),
-            Event::Reaction {
-                user: "Marco".into(),
-                emoji: "🔥".into(),
-                post_id: 2,
-                added: true,
-            },
-            Event::Reaction {
-                user: "Jess".into(),
-                emoji: "🔥".into(),
-                post_id: 2,
-                added: true,
-            },
+            reaction("Marco", "🔥", 2, true),
+            reaction("Jess", "🔥", 2, true),
             command("Jess", "/gym goal view"),
             ephemeral("Jess", "Your goal is **4** workouts/week"),
         ];

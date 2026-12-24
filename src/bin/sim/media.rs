@@ -60,8 +60,8 @@ pub fn decode(bytes: &[u8]) -> Result<Media, image::ImageError> {
     let mut images = Vec::with_capacity(frames.len());
     let mut delays = Vec::with_capacity(frames.len());
     for frame in frames {
-        let (numer, denom) = frame.delay().numer_denom_ms();
-        let ms = numer as u64 / denom.max(1) as u64;
+        let (n, d) = frame.delay().numer_denom_ms();
+        let ms = n as u64 / d.max(1) as u64;
         delays.push(Duration::from_millis(if ms <= 10 { 100 } else { ms }));
         images.push(shrink(DynamicImage::ImageRgba8(frame.into_buffer())));
     }
@@ -82,10 +82,7 @@ fn limit_frames<T>(frames: Vec<T>, delays: Vec<Duration>, max: usize) -> (Vec<T>
         return (frames, delays);
     }
     let step = frames.len().div_ceil(max);
-    let delays = delays
-        .chunks(step)
-        .map(|chunk| chunk.iter().sum())
-        .collect();
+    let delays = delays.chunks(step).map(|c| c.iter().sum()).collect();
     (frames.into_iter().step_by(step).collect(), delays)
 }
 
@@ -104,14 +101,21 @@ mod tests {
             [0, 99, 100, 450, 500, 1150].map(|at| media.frame_at(ms(at))),
             [0, 0, 1, 2, 0, 1]
         );
-        assert_eq!(media.until_next_frame(ms(150)), Some(ms(250)));
-        assert_eq!(media.until_next_frame(ms(520)), Some(ms(80)));
+        assert_eq!(
+            (
+                media.until_next_frame(ms(150)),
+                media.until_next_frame(ms(520))
+            ),
+            (Some(ms(250)), Some(ms(80)))
+        );
         assert_eq!(media.frames[1].to_rgba8().get_pixel(1, 1)[0], 90);
         let wide = decode(&gif(1100, 600, &[(0, 50), (255, 50)])).unwrap();
         assert_eq!((wide.width(), wide.frames[0].height()), (550, 300));
         let (frames, delays) = limit_frames((0..10).collect::<Vec<_>>(), vec![ms(10); 10], 4);
-        assert_eq!(frames, [0, 3, 6, 9]);
-        assert_eq!(delays, [30, 30, 30, 10].map(ms));
+        assert_eq!(
+            (frames, delays),
+            (vec![0, 3, 6, 9], [30, 30, 30, 10].map(ms).to_vec())
+        );
     }
 
     #[test]

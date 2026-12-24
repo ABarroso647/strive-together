@@ -5,7 +5,7 @@ use ratatui::layout::Size;
 use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::sliced::SlicedProtocol;
 
-use crate::feed::{Body, Feed, Reply};
+use crate::feed::{Feed, Reply, Step};
 use crate::layout::MediaKey;
 use crate::media::{self, Media};
 
@@ -50,17 +50,13 @@ impl Images {
     }
 
     pub fn font(&self) -> (u16, u16) {
-        let font = self.picker.font_size();
-        (font.width, font.height)
+        let f = self.picker.font_size();
+        (f.width, f.height)
     }
 
     pub fn load(&mut self, feed: &Feed) {
         for entry in &feed.entries {
-            if let Body::Reply {
-                reply: Reply::Post { id, post, .. },
-                ..
-            } = &entry.body
-            {
+            if let Step::Reply(_, Reply::Post(id, _, post)) = &entry.1 {
                 for (i, file) in post.files.iter().enumerate() {
                     self.slots.entry((*id, i)).or_insert_with(|| Slot {
                         media: media::decode(&file.bytes).ok(),
@@ -91,10 +87,7 @@ impl Images {
         let next = media
             .until_next_frame(elapsed)
             .map(|wait| now + wait.max(self.min_frame));
-        let encoded = slot.encoded.get_or_insert_with(|| Encoded {
-            size,
-            ..Encoded::default()
-        });
+        let encoded = slot.encoded.get_or_insert_default();
         if encoded.size != size || encoded.frames.len() != media.frames.len() {
             encoded.size = size;
             encoded.frames = (0..media.frames.len()).map(|_| None).collect();
@@ -115,49 +108,42 @@ impl Images {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::feed::steps;
-    use crate::fixture::{bot_post, feed, gif};
-    use gym_tracker_bot::core::File;
+    use crate::fixture::{bot_post, feed_with, file, gif};
     use ratatui_image::picker::ProtocolType;
-
-    fn gif_feed() -> Feed {
-        let mut feed = feed();
-        let bytes = gif(20, 20, &[(0, 20), (200, 20)]);
-        let post = File {
-            name: "race.gif".into(),
-            bytes,
-        };
-        feed.apply(&steps(&[bot_post(1, "", vec![post])])[0]);
-        feed
-    }
 
     #[test]
     fn gif_frames_encode_once_and_respect_fps_cap() {
-        let feed = gif_feed();
+        let post = file("race.gif", gif(20, 20, &[(0, 20), (200, 20)]));
+        let feed = feed_with(&[bot_post(1, "", vec![post])]);
         let mut images = Images::new(Picker::halfblocks());
         images.load(&feed);
         let size = Size::new(2, 1);
         let t0 = Instant::now();
         assert_eq!(images.size((1, 0)), Some((20, 20)));
-        let (_, next) = images.frame((1, 0), size, t0).unwrap();
-        assert_eq!(next, Some(t0 + Duration::from_millis(83)));
-        let (_, next) = images
-            .frame((1, 0), size, t0 + Duration::from_millis(25))
-            .unwrap();
-        assert_eq!(next, Some(t0 + Duration::from_millis(108)));
+        assert_eq!(
+            images.frame((1, 0), size, t0).unwrap().1,
+            Some(t0 + Duration::from_millis(83))
+        );
+        assert_eq!(
+            images
+                .frame((1, 0), size, t0 + Duration::from_millis(25))
+                .unwrap()
+                .1,
+            Some(t0 + Duration::from_millis(108))
+        );
         images
             .frame((1, 0), size, t0 + Duration::from_millis(5))
             .unwrap();
         let encoded = images.slots[&(1, 0)].encoded.as_ref().unwrap();
-        assert_eq!(encoded.encodes, 2);
-        assert_eq!(encoded.frames.len(), 2);
+        assert_eq!((encoded.encodes, encoded.frames.len()), (2, 2));
         assert!(encoded.frames.iter().all(Option::is_some));
-
         let mut picker = Picker::halfblocks();
         picker.set_protocol_type(ProtocolType::Kitty);
         let mut kitty = Images::new(picker);
         kitty.load(&feed);
-        let (_, next) = kitty.frame((1, 0), size, t0).unwrap();
-        assert_eq!(next, Some(t0 + Duration::from_millis(41)));
+        assert_eq!(
+            kitty.frame((1, 0), size, t0).unwrap().1,
+            Some(t0 + Duration::from_millis(41))
+        );
     }
 }
