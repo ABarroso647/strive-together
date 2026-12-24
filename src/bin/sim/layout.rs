@@ -12,7 +12,7 @@ use crate::media;
 use crate::palette;
 use crate::wrap::wrap;
 
-pub const GUTTER: u16 = 7;
+pub const GUTTER: u16 = 8;
 pub type MediaKey = (usize, usize);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -267,7 +267,7 @@ impl Out<'_> {
         let gutter = |row: usize| -> Line<'static> {
             match (message.first, row) {
                 (true, 0) => Line::from(vec![
-                    Span::raw(" "),
+                    Span::raw("  "),
                     Span::styled(
                         avatar_text.clone(),
                         palette::bold(palette::WHITE).bg(avatar),
@@ -275,13 +275,13 @@ impl Out<'_> {
                     Span::raw("  "),
                 ]),
                 (true, 1) => Line::from(vec![
-                    Span::raw(" "),
+                    Span::raw("  "),
                     Span::styled("▀▀▀▀", palette::fg(avatar)),
                     Span::raw("  "),
                 ]),
                 (false, 0) if message.kind.id().is_some() => Line::from(Span::styled(
                     format!(
-                        "{:>5}  ",
+                        "{:>6}  ",
                         format!("#{}", message.kind.id().unwrap_or_default())
                     ),
                     palette::fg(palette::FAINT),
@@ -438,11 +438,11 @@ mod tests {
             "  ─── December 20, 2026 ────",
             "",
             "  ╭── A Adam used ⌗ gym season end",
-            "  TB   Test Bot  APP   Today at 12:05 PM  #1",
-            " ▀▀▀▀  Szn 3 has ended for",
-            "       @Jess",
-            "   #2  🏁 Wrapped",
-            "[image 22x6]",
+            "   TB   Test Bot  APP   Today at 12:05 PM  #1",
+            "  ▀▀▀▀  Szn 3 has ended for",
+            "        @Jess",
+            "    #2  🏁 Wrapped",
+            "[image 21x6]",
         ];
         assert_eq!(
             layout_texts(&channel, "Adam", 30, Some((550, 300))),
@@ -584,7 +584,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             header.to_string().trim_end(),
-            "  TB   Tester Bot  APP   Today at 12:05 PM  #1"
+            "   TB   Tester Bot  APP   Today at 12:05 PM  #1"
         );
         let span = |text: &str| header.spans.iter().find(|s| s.content == text).unwrap();
         let name = span("Tester Bot");

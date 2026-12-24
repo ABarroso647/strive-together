@@ -20,6 +20,8 @@ use crate::palette;
 use crate::player::Player;
 
 const CHANNEL: &str = "gym-tracker";
+const HINT: &str = "Tab switch user · PgUp/PgDn scroll · q quit";
+const MARGIN: u16 = 2;
 const DOTS_EVERY: Duration = Duration::from_millis(400);
 
 /// `layout` redraws the block list; `moved` also clears for protocols whose pixels persist.
@@ -363,9 +365,17 @@ impl App {
                 None => Line::default(),
             },
         };
-        frame
-            .buffer_mut()
-            .set_line(area.x, area.y, &line, area.width);
+        let hint = Line::from(palette::span(HINT, palette::muted()));
+        let hint_width = hint.width() as u16;
+        let buffer = frame.buffer_mut();
+        if hint_width + MARGIN <= area.width {
+            let x = area.right() - MARGIN - hint_width;
+            let gap = u16::from(line.width() > 0);
+            if line.width() as u16 + gap <= x {
+                buffer.set_line(x, area.y, &hint, hint_width);
+            }
+        }
+        buffer.set_line(area.x, area.y, &line, area.width);
     }
 
     fn draw_input(&self, frame: &mut Frame, area: Rect) {
@@ -373,8 +383,8 @@ impl App {
             return;
         }
         let mut inner = area;
-        inner.x += 2;
-        inner.width = area.width.saturating_sub(4);
+        inner.x += MARGIN;
+        inner.width = area.width.saturating_sub(MARGIN * 2);
         Fill::default()
             .style(Style::default().bg(palette::INPUT_BG))
             .render(inner, frame.buffer_mut());
@@ -385,21 +395,8 @@ impl App {
         } else {
             palette::span(self.tail(room), palette::fg(palette::TEXT))
         };
-        let hint = Line::from(palette::span(
-            "Tab switch user · PgUp/PgDn scroll · q quit ",
-            palette::muted(),
-        ));
         let buffer = frame.buffer_mut();
         buffer.set_span(inner.x + 2, text_y, &shown, room as u16);
-        let hint_width = hint.width() as u16;
-        if inner.height >= 2 && hint_width + 2 < inner.width {
-            buffer.set_line(
-                inner.right() - hint_width,
-                inner.bottom() - 1,
-                &hint,
-                hint_width,
-            );
-        }
         let cursor = u16::from(!self.input.is_empty()) * shown.width() as u16;
         frame.set_cursor_position(Position::new(inner.x + 2 + cursor, text_y));
     }
@@ -534,5 +531,51 @@ mod tests {
         type_line(&mut app, "/gym season end");
         app.update(t);
         assert!(screen(&mut app, t).contains("Tester Bot is thinking…"));
+    }
+
+    #[test]
+    fn header_hint_and_left_edges_align() {
+        for width in [100u16, 140] {
+            let (height, t) = (30, Instant::now());
+            let mut app = new_app(true);
+            let text = screen_at(&mut app, width, height, t);
+            let rows: Vec<&str> = text.lines().collect();
+            let last_col = |line: &str| line.trim_end().chars().count() - 1;
+            let header = rows[0];
+            assert!(header.starts_with("  # gym-tracker"), "{header}");
+            let hint_row = rows
+                .iter()
+                .position(|row| row.contains("Tab switch user"))
+                .unwrap_or_else(|| panic!("missing hint at width {width}:\n{text}"));
+            assert_eq!(hint_row, usize::from(height) - 4, "width {width}");
+            let hint = rows[hint_row];
+            assert!(
+                hint.trim_start()
+                    .starts_with("Tab switch user · PgUp/PgDn scroll · q quit"),
+                "{hint}"
+            );
+            assert_eq!(last_col(header), last_col(hint), "width {width}");
+            assert_eq!(last_col(header), usize::from(width) - 3, "width {width}");
+            let mut terminal = TestTerminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| app.draw(frame, t)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let has_bg = |x: u16, color: Color| {
+                (0..height).any(|y| buffer[(x, y)].style().bg == Some(color))
+            };
+            let avatar_x = (0..width)
+                .find(|&x| has_bg(x, palette::avatar("Test Bot")))
+                .unwrap();
+            assert_eq!(avatar_x, 2, "width {width}");
+            let composer_left = (0..width).find(|&x| has_bg(x, palette::INPUT_BG)).unwrap();
+            let composer_right = (0..width)
+                .rev()
+                .find(|&x| has_bg(x, palette::INPUT_BG))
+                .unwrap();
+            assert_eq!(
+                (composer_left, composer_right),
+                (2, width - 3),
+                "width {width}"
+            );
+        }
     }
 }
