@@ -1,7 +1,7 @@
 #![cfg(feature = "sim")]
 
-use chrono::{DateTime, TimeZone, Utc};
-use gym_tracker_bot::core::Post;
+use chrono::{DateTime, Utc};
+use gym_tracker_bot::sim::testing::{at, mentioned, post_at};
 use gym_tracker_bot::sim::{Driver, Event, scenarios};
 
 fn history(name: &str) -> (Box<dyn Driver>, Vec<Event>) {
@@ -9,32 +9,6 @@ fn history(name: &str) -> (Box<dyn Driver>, Vec<Event>) {
     let driver = (scenario.build)();
     let events = driver.history().to_vec();
     (driver, events)
-}
-
-fn post_at<'a>(events: &'a [Event], start: usize, needle: &str) -> (usize, &'a Post) {
-    let found = events[start..]
-        .iter()
-        .enumerate()
-        .find_map(|(i, e)| match e {
-            Event::Post { post, .. } if post.content.contains(needle) => Some((start + i, post)),
-            _ => None,
-        });
-    found.unwrap_or_else(|| panic!("missing post {needle}"))
-}
-
-fn mentioned(driver: &dyn Driver, content: &str) -> Vec<String> {
-    content
-        .split("<@")
-        .skip(1)
-        .filter_map(|s| s.split_once('>'))
-        .filter_map(|(id, _)| id.parse().ok())
-        .filter_map(|id| driver.mention(id))
-        .collect()
-}
-
-fn at(month: u32, day: u32, hour: u32, minute: u32) -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, month, day, hour, minute, 0)
-        .unwrap()
 }
 
 fn clock(event: &Event) -> Option<DateTime<Utc>> {
@@ -102,7 +76,7 @@ fn scenarios_run_their_scripts() {
         cmd + 1,
         "**Szn 3** has ended and its final week has been posted.",
     );
-    assert!(summary < stats && stats < reply);
+    assert!(reply < summary && summary < stats);
     let (list, post) = post_at(&events, cmd, "• **Szn 3** — 2026-08-23 to 2026-12-20");
     assert!(!post.content.contains("*(current)*"));
     assert!(

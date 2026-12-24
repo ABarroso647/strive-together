@@ -16,6 +16,8 @@ sim = [
   "dep:imageproc",
   "dep:image",
 ]
+# Cheap demo seed and no avatar rendering for cargo-fuzz runs.
+sim-fuzz = ["sim"]
 
 [dependencies]
 # Discord

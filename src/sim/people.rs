@@ -10,7 +10,7 @@ use serde_json::json;
 pub(super) const USER_ID_BASE: u64 = 200_000_000_000_000_000;
 pub(super) const ACTIVITY_TYPES: [&str; 7] =
     ["push", "pull", "legs", "run", "upper", "hiit", "bike"];
-const SEASON_WEEKS: usize = 17;
+use super::SEASON_WEEKS;
 
 /// A generated demo member: identity, goals, workout habits and LOA schedule.
 #[derive(Debug, Clone, PartialEq)]

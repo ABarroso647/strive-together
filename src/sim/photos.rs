@@ -35,7 +35,6 @@ impl Photos {
     }
 
     /// The 128x128 PNG for `log_id`, rendered on demand.
-    /// The 128x128 PNG for `log_id`, rendered on demand.
     pub fn get(&self, log_id: &i64) -> Option<Vec<u8>> {
         let mut cache = self.cache.lock().unwrap();
         if let Some(bytes) = cache.get(log_id) {

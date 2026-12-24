@@ -1,7 +1,11 @@
+/// A message the bot posts to a channel, with optional attachments and reactions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Post {
+    /// Message text.
     pub content: String,
+    /// Attachments to upload with the message.
     pub files: Vec<File>,
+    /// Emoji the bot should react with after posting.
     pub react_with: Vec<String>,
 }
 
@@ -33,8 +37,11 @@ impl Post {
     }
 }
 
+/// An outbound attachment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct File {
+    /// Filename shown in Discord.
     pub name: String,
+    /// File contents.
     pub bytes: Vec<u8>,
 }

@@ -7,7 +7,9 @@ pub mod sim;
 pub mod tasks;
 pub mod util;
 
+/// Shared bot state passed to command and task handlers.
 pub struct Data {
+    /// SQLite database connection handle.
     pub db: db::Database,
 }
 
@@ -17,4 +19,5 @@ impl std::fmt::Debug for Data {
     }
 }
 
+/// Bot error type; internal database errors are distinguished from user-facing messages.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

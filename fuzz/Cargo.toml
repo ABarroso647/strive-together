@@ -11,7 +11,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
 rusqlite = "0.32"
-gym-tracker-bot = { path = "..", features = ["sim"] }
+gym-tracker-bot = { path = "..", features = ["sim", "sim-fuzz"] }
 
 [[bin]]
 name = "sim"

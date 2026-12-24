@@ -1,6 +1,6 @@
 use super::Context;
 use crate::Error;
-use crate::core::log::{self as core_log, Photo};
+use crate::core::log::{self as core_log, Photo, WeeksAgo};
 use crate::db::gym::queries;
 use chrono::Utc;
 use poise::serenity_prelude as serenity;
@@ -97,6 +97,7 @@ pub async fn log_past(
     let _ = group; // used only for autocomplete filtering
     let guild_id = ctx.guild_id().ok_or("Must be used in a guild")?.get();
 
+    let weeks_ago = WeeksAgo::new(weeks_ago)?;
     let response = {
         let conn = ctx.data().db.conn();
         core_log::log_past(

@@ -3,6 +3,7 @@ mod people;
 mod photos;
 mod scenarios;
 pub mod seed;
+pub mod testing;
 
 pub use people::Persona;
 pub use photos::Photos;
@@ -12,12 +13,16 @@ pub const DEMO_SEED: u64 = 0x5EED_2026;
 /// Number of generated people used by the showcase scenarios.
 pub const DEMO_PEOPLE: usize = 7;
 
+/// Weeks in the seeded Szn 3; the fuzz build uses a shorter seed.
+pub(crate) const SEASON_WEEKS: usize = if cfg!(feature = "sim-fuzz") { 2 } else { 17 };
+
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 
 use crate::Error;
-use crate::core::log::Photo;
+use crate::core::log::{Photo, WeeksAgo};
 use crate::core::rollover::{self, NextPeriod};
 use crate::core::{self, File, Post, reactions, season};
+use crate::db::gym::queries as q;
 use crate::util::time::parse_datetime;
 use seed::Seeded;
 
@@ -88,7 +93,11 @@ enum GymCommand {
         activity: String,
         others: Vec<u64>,
         image: Option<String>,
-        weeks_ago: Option<i32>,
+    },
+    LogPast {
+        activity: String,
+        others: Vec<u64>,
+        weeks_ago: WeeksAgo,
     },
     SeasonNew,
     SeasonEnd,
@@ -273,6 +282,13 @@ impl Sim {
                 Ok(posts) => posts.into_iter().for_each(|p| self.post(p)),
                 Err(e) => return self.ephemeral(user, format!("Rollover failed: {e}")),
             }
+            let next_end = q::get_current_period(&self.seeded.db.conn(), c.guild_id)
+                .ok()
+                .flatten()
+                .and_then(|p| parse_datetime(&p.end_time).ok());
+            if next_end.is_none_or(|end| end <= at) {
+                return self.ephemeral(user, "Rollover did not move time forward.");
+            }
         }
         self.clock(target);
     }
@@ -294,19 +310,10 @@ impl Sim {
             emoji: emoji.clone(),
         };
         let idx = self.reactions.iter().position(|r| *r == key);
-        match (added, idx) {
-            (true, None) => self.reactions.push(key),
-            (false, Some(i)) => {
-                self.reactions.remove(i);
-            }
-            _ => return,
+        let no_op = matches!((added, idx), (true, Some(_)) | (false, None));
+        if no_op {
+            return;
         }
-        self.history.push(Event::Reaction {
-            user: user.to_string(),
-            emoji: emoji.clone(),
-            post_id,
-            added,
-        });
         let recorded = {
             let conn = self.seeded.db.conn();
             let id = Self::message_id(post_id);
@@ -316,8 +323,22 @@ impl Sim {
                 reactions::remove(&conn, id, user_id, &emoji)
             }
         };
-        if let Err(e) = recorded {
-            self.ephemeral(user, core::error_message(&e.into()));
+        match recorded {
+            Ok(true) => {
+                if added {
+                    self.reactions.push(key);
+                } else if let Some(i) = idx {
+                    self.reactions.remove(i);
+                }
+                self.history.push(Event::Reaction {
+                    user: user.to_string(),
+                    emoji,
+                    post_id,
+                    added,
+                });
+            }
+            Ok(false) => {}
+            Err(e) => self.ephemeral(user, core::error_message(&e.into())),
         }
     }
 
@@ -340,7 +361,6 @@ impl Sim {
                     activity: a.activity()?,
                     others: users(&a)?,
                     image: a.get("image").map(str::to_string),
-                    weeks_ago: None,
                 })
             }
             ["log_past", rest @ ..] => {
@@ -351,16 +371,13 @@ impl Sim {
                     .map(str::to_string)
                     .or_else(|| a.positional.pop())
                     .ok_or("Missing weeks_ago.")?;
-                let weeks = raw
-                    .parse::<i32>()
-                    .ok()
-                    .filter(|w| (1..=12).contains(w))
-                    .ok_or("weeks_ago must be a number from 1 to 12.")?;
-                Ok(GymCommand::Log {
+                let invalid = "weeks_ago must be a number from 1 to 12.";
+                let weeks = raw.parse::<i32>().map_err(|_| invalid.to_string())?;
+                let weeks_ago = WeeksAgo::new(weeks).map_err(|e| e.to_string())?;
+                Ok(GymCommand::LogPast {
                     activity: a.activity()?,
                     others: users(&a)?,
-                    image: None,
-                    weeks_ago: Some(weeks),
+                    weeks_ago,
                 })
             }
             ["season", sub, rest @ ..] => {
@@ -394,11 +411,10 @@ impl Sim {
             self.seeded.now,
         );
         match command {
-            GymCommand::Log {
+            GymCommand::LogPast {
                 activity,
                 others,
-                image: _,
-                weeks_ago: Some(weeks_ago),
+                weeks_ago,
             } => {
                 let reply = {
                     let conn = self.seeded.db.conn();
@@ -410,7 +426,6 @@ impl Sim {
                 activity,
                 others,
                 image,
-                weeks_ago: None,
             } => {
                 let mid = Self::message_id(self.post_count + 1);
                 let photo = image.map(|name| {
@@ -469,10 +484,10 @@ impl Sim {
                 let ending = season::prepare_end(&self.seeded.db.conn(), g)?;
                 let posts = season::final_week(&self.seeded.db, &ending, &self.seeded.people, now)?;
                 let reply = season::close(&self.seeded.db.conn(), user_id, &ending, now)?;
+                self.post(Post::text(reply));
                 for post in posts {
                     self.post(post);
                 }
-                self.post(Post::text(reply));
             }
             GymCommand::SeasonList => {
                 let reply = season::list(&self.seeded.db.conn(), g)?;

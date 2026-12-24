@@ -1,13 +1,17 @@
 use std::collections::HashMap;
 
+/// Discord users referenced by a core operation, keyed by user id.
 #[derive(Debug, Clone, Default)]
 pub struct People {
     people: HashMap<u64, Person>,
 }
 
+/// A user's display name and optional 128x128 PNG avatar.
 #[derive(Debug, Clone)]
 pub struct Person {
+    /// Display name shown in posts and images.
     pub name: String,
+    /// Optional PNG avatar bytes.
     pub avatar_png: Option<Vec<u8>>,
 }
 

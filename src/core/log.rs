@@ -8,19 +8,52 @@ use crate::db::gym::queries as q;
 use crate::util::mention::join_comma;
 use crate::util::time::format_datetime;
 
+/// Number of completed weeks back to backfill into (1–12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WeeksAgo(u8);
+
+impl WeeksAgo {
+    /// Validates that `weeks` is in 1..=12.
+    pub fn new(weeks: i32) -> Result<Self, Error> {
+        if (1..=12).contains(&weeks) {
+            Ok(Self(weeks as u8))
+        } else {
+            Err("weeks_ago must be a number from 1 to 12.".into())
+        }
+    }
+
+    /// The week count as `usize`.
+    pub fn as_usize(self) -> usize {
+        usize::from(self.0)
+    }
+
+    /// The week count as `i32`.
+    pub fn as_i32(self) -> i32 {
+        i32::from(self.0)
+    }
+}
+
 /// An image the user attached to `/gym log`.
 pub struct Photo<'a> {
+    /// Attachment URL.
     pub url: &'a str,
+    /// Attachment filename.
     pub filename: &'a str,
 }
 
 /// A workout written to the current period, plus the reply to post for it.
 pub struct Logged {
+    /// The log reply post.
     pub post: Post,
+    /// Lowercased activity type.
     pub activity_type: String,
+    /// Period the logs belong to.
     pub period_id: i64,
+    /// Timestamp shared by the inserted logs.
     pub logged_at: String,
+    /// Registered users that received a log.
     pub users: Vec<u64>,
+    /// Inserted log ids.
     pub log_ids: Vec<i64>,
 }
 
@@ -191,17 +224,18 @@ pub fn log_past(
     author: u64,
     others: &[u64],
     activity_type: &str,
-    weeks_ago: i32,
+    weeks_ago: WeeksAgo,
     now: DateTime<Utc>,
 ) -> Result<String, Error> {
     let (activity_type, valid_users, invalid_users) =
         prepare(conn, guild_id, author, others, activity_type)?;
-    let periods = q::get_completed_periods(conn, guild_id, weeks_ago as usize)?;
-    if (periods.len() as i32) < weeks_ago {
+    let weeks = weeks_ago.as_usize();
+    let periods = q::get_completed_periods(conn, guild_id, weeks)?;
+    if periods.len() < weeks {
         return Err(format!(
             "Only {} completed week(s) exist so far — can't log for {} weeks ago.",
             periods.len(),
-            weeks_ago
+            weeks_ago.as_i32()
         )
         .into());
     }
@@ -236,7 +270,7 @@ pub fn log_past(
         guild_id,
         author,
         activity_type,
-        weeks_ago,
+        weeks_ago.as_i32(),
         valid_users
     );
     Ok(msg)

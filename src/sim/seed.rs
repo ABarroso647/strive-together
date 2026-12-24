@@ -10,6 +10,7 @@ use crate::util::loa;
 use crate::util::rng::Mulberry32;
 use crate::util::time::format_datetime;
 
+use super::SEASON_WEEKS;
 use super::people::{ACTIVITY_TYPES, Persona, generate_people};
 use super::photos::{self, Photos};
 
@@ -50,15 +51,13 @@ const MESSAGE_ID_BASE: u64 = 300_000_000_000_000_000;
 const VOTE_MESSAGE_ID_BASE: u64 = 400_000_000_000_000_000;
 const ROLLOVER_HOUR: u32 = 12;
 const DEFAULT_GOAL: i32 = 4;
-const SEASON_WEEKS: usize = 17;
 
 /// Seeds the default demo season.
 pub fn demo_season() -> Seeded {
     demo_season_with(super::DEMO_SEED, super::DEMO_PEOPLE)
 }
 
-/// Seeds a 17-week "Szn 3" season followed by an empty current week for `seed` and `people_count` people.
-/// Seeds a 17-week "Szn 3" season followed by an empty current week.
+/// Seeds a Szn 3 season followed by an empty current week for `seed` and `people_count` people.
 pub fn demo_season_with(seed: u64, people_count: usize) -> Seeded {
     let season_start = Utc
         .with_ymd_and_hms(2026, 8, 23, ROLLOVER_HOUR, 0, 0)
@@ -67,18 +66,23 @@ pub fn demo_season_with(seed: u64, people_count: usize) -> Seeded {
     let personas = generate_people(seed, people_count);
     let mut people = People::default();
     for persona in &personas {
+        let avatar_png = if cfg!(feature = "sim-fuzz") {
+            None
+        } else {
+            Some(persona.avatar_png())
+        };
         people.insert(
             persona.user_id(),
             Person {
                 name: persona.name().to_string(),
-                avatar_png: Some(persona.avatar_png()),
+                avatar_png,
             },
         );
     }
 
     let db = Database::open_in_memory().expect("failed to open in-memory database");
     let mut photos = Photos::default();
-    let mut rng = Mulberry32::new(seed as u32);
+    let mut rng = Mulberry32::from_u64(seed);
     let mut message_seq = 0u64;
     let mut vote_seq = 0u64;
     {
@@ -220,7 +224,12 @@ pub fn demo_season_with(seed: u64, people_count: usize) -> Seeded {
             archive_period(&conn, g, &period).unwrap();
         }
 
-        let current = season_start + Duration::weeks(SEASON_WEEKS as i64);
+        let current = if cfg!(feature = "sim-fuzz") {
+            Utc.with_ymd_and_hms(2026, 12, 20, ROLLOVER_HOUR, 0, 0)
+                .unwrap()
+        } else {
+            season_start + Duration::weeks(SEASON_WEEKS as i64)
+        };
         let id =
             q::insert_period(&conn, g, &fmt(current), &fmt(current + Duration::weeks(1))).unwrap();
         q::set_period_season(&conn, id, szn3).unwrap();
