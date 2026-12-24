@@ -4,7 +4,7 @@ use crate::core::People;
 use crate::core::Person;
 use crate::core::rollover::archive_period;
 use crate::db::Database;
-use crate::db::gym::models::{Period, VoteTable};
+use crate::db::gym::models::{LoaStatus, Period, VoteTable};
 use crate::db::gym::queries as q;
 use crate::util::loa;
 use crate::util::rng::Mulberry32;
@@ -139,7 +139,7 @@ pub fn demo_season_with(seed: u64, people_count: usize) -> Seeded {
             vote_seq += 1;
             q::set_vote_message(&conn, VoteTable::Loa, id, VOTE_MESSAGE_ID_BASE + vote_seq)
                 .unwrap();
-            q::resolve_vote(&conn, VoteTable::Loa, id, "approved").unwrap();
+            q::resolve_loa(&conn, id, LoaStatus::Approved).unwrap();
         }
 
         for week in 1..=SEASON_WEEKS {
