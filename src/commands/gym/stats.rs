@@ -1,6 +1,7 @@
 use super::Context;
 use crate::Error;
 use crate::db::gym::queries;
+use crate::util::discord::fetch_people;
 use poise::serenity_prelude as serenity;
 use std::collections::HashMap;
 
@@ -119,14 +120,14 @@ pub async fn summary(ctx: Context<'_>) -> Result<(), Error> {
     };
 
     ctx.defer().await?;
+    let people = fetch_people(ctx.serenity_context().http.as_ref(), guild_id, &user_ids).await;
     let image_data = crate::images::gym::summary::build_period_summary_png(
         &ctx.data().db,
-        ctx.serenity_context().http.as_ref(),
+        &people,
         guild_id,
         &period,
         "Weekly Summary",
-    )
-    .await?;
+    )?;
 
     tracing::debug!(
         "guild={} user={} cmd=summary",
@@ -153,21 +154,19 @@ pub async fn summary(ctx: Context<'_>) -> Result<(), Error> {
 pub async fn totals(ctx: Context<'_>) -> Result<(), Error> {
     let guild_id = ctx.guild_id().ok_or("Must be used in a guild")?.get();
 
-    {
+    let user_ids = {
         let db = &ctx.data().db;
         let conn = db.conn();
         if queries::get_guild_config(&conn, guild_id)?.is_none() {
             return Err("Gym tracker not set up.".into());
         }
-    }
+        queries::get_known_users(&conn, guild_id)?
+    };
 
     ctx.defer().await?;
-    let image_data = crate::images::gym::season::build_season_stats_png(
-        &ctx.data().db,
-        ctx.serenity_context().http.as_ref(),
-        guild_id,
-    )
-    .await?;
+    let people = fetch_people(ctx.serenity_context().http.as_ref(), guild_id, &user_ids).await;
+    let image_data =
+        crate::images::gym::season::build_season_stats_png(&ctx.data().db, &people, guild_id)?;
 
     tracing::debug!(
         "guild={} user={} cmd=totals",

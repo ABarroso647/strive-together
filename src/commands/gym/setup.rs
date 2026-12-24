@@ -25,19 +25,7 @@ pub async fn setup(ctx: Context<'_>) -> Result<(), Error> {
             // Initialize guild config
             queries::insert_guild_config(&conn, guild_id, channel_id)?;
 
-            // Add default activity types
-            for activity_type in crate::db::gym::schema::DEFAULT_ACTIVITY_TYPES {
-                queries::insert_activity_type(&conn, guild_id, activity_type)?;
-            }
-
-            // Create default groups and assign types
-            for (group_name, types) in crate::db::gym::schema::DEFAULT_ACTIVITY_GROUPS {
-                let _ = queries::insert_activity_group(&conn, guild_id, group_name);
-                for activity_type in *types {
-                    let _ =
-                        queries::assign_type_to_group(&conn, guild_id, activity_type, group_name);
-                }
-            }
+            queries::initialize_activity_defaults(&conn, guild_id)?;
 
             tracing::info!(
                 "guild={} user={} cmd=setup channel={}",

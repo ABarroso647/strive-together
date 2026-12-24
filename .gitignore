@@ -1,6 +1,10 @@
 # Rust
 /target/
 **/*.rs.bk
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/sim/*
+!/fuzz/corpus/sim/seed-*
 
 # Environment
 .env

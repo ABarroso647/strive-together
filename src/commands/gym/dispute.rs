@@ -1,11 +1,11 @@
 use super::Context;
 use crate::Error;
+use crate::core::vote;
 use crate::db::gym::models::{Posting, VoteTable};
 use crate::db::gym::queries::{self, DbResult};
-use crate::tasks::gym::votes::{VOTE_HOURS, add_vote_reactions, send_vote_message};
-use crate::util::mention::{join_comma, mention};
-use crate::util::time::{format_datetime, parse_datetime, short_datetime};
-use chrono::{DateTime, Duration, Utc};
+use crate::tasks::gym::votes::{add_vote_reactions, send_vote_message};
+use crate::util::time::{parse_datetime, short_datetime};
+use chrono::Utc;
 use poise::serenity_prelude::{self as serenity, UserId};
 use rusqlite::Connection;
 use std::collections::HashMap;
@@ -25,85 +25,36 @@ pub async fn dispute(
         .map_err(|_| "Pick a workout from the list.")?;
     ctx.defer_ephemeral().await?;
     let now = Utc::now();
-    let (dispute_id, posting, channel_id, voters, ends_at) = {
+    let opened = {
         let conn = ctx.data().db.conn();
-        let config =
-            queries::get_guild_config(&conn, guild_id)?.ok_or("Gym tracker not set up.")?;
-        if !queries::user_exists(&conn, guild_id, author_id)? {
-            return Err("Only people in the gym tracker can dispute a workout.".into());
-        }
-        let week = queries::get_current_period(&conn, guild_id)?
-            .ok_or("No active week. An admin needs to run `/gym start`.")?;
-        let ends_at = dispute_deadline(now, parse_datetime(&week.end_time)?)?;
-        let posting = queries::get_disputable_postings(&conn, guild_id)?
-            .into_iter()
-            .find(|p| p.log_id == log_id)
-            .ok_or("That workout isn't from this week, or it was already voted on.")?;
-        if posting.user_ids.contains(&author_id) {
-            return Err("You can't dispute your own workout.".into());
-        }
-        let voters = queries::get_eligible_voters(&conn, guild_id, &posting.user_ids)?;
-        let id = queries::insert_dispute(
-            &conn,
-            &posting,
-            author_id,
-            &format_datetime(&now),
-            config.channel_id,
-            &format_datetime(&ends_at),
-        )?;
-        (id, posting, config.channel_id, voters, ends_at)
+        crate::core::dispute::open(&conn, guild_id, author_id, log_id, now)?
     };
-    let activity = &posting.key.activity_type;
-    let workout = posting.message.map_or_else(
-        || format!("**{activity}**"),
-        |m| {
-            format!(
-                "[**{activity}**](https://discord.com/channels/{}/{}/{})",
-                posting.key.guild_id, m.channel_id, m.message_id
-            )
-        },
-    );
-    let logged = parse_datetime(&posting.key.logged_at)
-        .map(|dt| format!(" logged <t:{}:f>", dt.timestamp()))
-        .unwrap_or_default();
-    let content = format!(
-        "{}\n🚩 **Workout Disputed**\n{} says this shouldn't count: {workout} by {}{logged}.\n\nReact ✅ to **remove it** or ❌ to **keep it** — closes when a majority of the {} eligible member(s) agree, or <t:{}:R>.",
-        join_comma(&voters),
-        mention(author_id),
-        join_comma(&posting.user_ids),
-        voters.len(),
-        ends_at.timestamp()
-    );
-    let message = match send_vote_message(ctx.serenity_context(), channel_id, content).await {
+    let message = match send_vote_message(
+        ctx.serenity_context(),
+        opened.channel_id,
+        opened.post.content.clone(),
+    )
+    .await
+    {
         Ok(message) => message,
         Err(e) => {
-            queries::delete_dispute(&ctx.data().db.conn(), dispute_id)?;
+            queries::delete_dispute(&ctx.data().db.conn(), opened.id)?;
             return Err(e.into());
         }
     };
-    queries::set_vote_message(
-        &ctx.data().db.conn(),
-        VoteTable::Dispute,
-        dispute_id,
-        message.id.get(),
-    )?;
+    {
+        let conn = ctx.data().db.conn();
+        vote::record_message(&conn, VoteTable::Dispute, opened.id, message.id.get())?;
+    }
     add_vote_reactions(ctx.serenity_context(), &message).await?;
-    let (guild, users) = (posting.key.guild_id, &posting.user_ids);
     tracing::info!(
-        "guild={guild} user={author_id} cmd=dispute dispute_id={dispute_id} log_id={log_id} type={activity} users={users:?}"
+        "guild={guild_id} user={author_id} cmd=dispute dispute_id={} log_id={log_id} type={} users={:?}",
+        opened.id,
+        opened.activity_type,
+        opened.users
     );
     ctx.say(format!("Vote posted: {}", message.link())).await?;
     Ok(())
-}
-
-fn dispute_deadline(
-    now: DateTime<Utc>,
-    week_end: DateTime<Utc>,
-) -> Result<DateTime<Utc>, &'static str> {
-    if now >= week_end {
-        return Err("This week has ended, so its workouts can't be disputed anymore.");
-    }
-    Ok((now + Duration::hours(VOTE_HOURS)).min(week_end))
 }
 
 fn disputable_postings(conn: &Connection, guild_id: u64, author_id: u64) -> DbResult<Vec<Posting>> {
@@ -162,25 +113,6 @@ fn posting_label(posting: &Posting, names: &HashMap<u64, String>) -> String {
 mod tests {
     use super::*;
     use crate::db::testing;
-
-    #[test]
-    fn dispute_deadline_table() {
-        const CLOSED: &str = "This week has ended, so its workouts can't be disputed anymore.";
-        let at = |s: &str| parse_datetime(s).unwrap();
-        let week_end = at("2025-06-08T12:00:00Z");
-        for (now, expected) in [
-            ("2025-06-08T12:00:00Z", Err(CLOSED)),
-            ("2025-06-08T12:00:01Z", Err(CLOSED)),
-            ("2025-06-08T11:59:59Z", Ok("2025-06-08T12:00:00Z")),
-            ("2025-06-05T12:00:00Z", Ok("2025-06-06T12:00:00Z")),
-        ] {
-            assert_eq!(
-                dispute_deadline(at(now), week_end),
-                expected.map(at),
-                "{now}"
-            );
-        }
-    }
 
     #[test]
     fn autocomplete_table() {
