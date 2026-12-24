@@ -145,9 +145,13 @@ mod tests {
             .frame((1, 0), size, t0 + Duration::from_millis(25))
             .unwrap();
         assert_eq!(next, Some(t0 + Duration::from_millis(108)));
-        let frames = &images.slots[&(1, 0)].encoded.as_ref().unwrap().frames;
-        assert_eq!(frames.len(), 2);
-        assert!(frames.iter().all(Option::is_some));
+        images
+            .frame((1, 0), size, t0 + Duration::from_millis(5))
+            .unwrap();
+        let encoded = images.slots[&(1, 0)].encoded.as_ref().unwrap();
+        assert_eq!(encoded.encodes, 2);
+        assert_eq!(encoded.frames.len(), 2);
+        assert!(encoded.frames.iter().all(Option::is_some));
 
         let mut picker = Picker::halfblocks();
         picker.set_protocol_type(ProtocolType::Kitty);
