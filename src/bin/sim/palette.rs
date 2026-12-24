@@ -1,4 +1,4 @@
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier, Style};
 
 pub const BG: Color = Color::Rgb(0x31, 0x33, 0x38);
 pub const TEXT: Color = Color::Rgb(0xdb, 0xde, 0xe1);
@@ -26,9 +26,23 @@ const AVATARS: [Color; 6] = [
     Color::Rgb(0xeb, 0x45, 0x9e),
 ];
 
+pub fn fg(color: Color) -> Style {
+    Style::default().fg(color)
+}
+
+pub fn bold(color: Color) -> Style {
+    fg(color).add_modifier(Modifier::BOLD)
+}
+
+pub fn chip(foreground: Color, background: Color) -> Style {
+    fg(foreground).bg(background)
+}
+
+pub fn muted() -> Style {
+    fg(MUTED)
+}
+
 pub fn avatar(name: &str) -> Color {
-    let sum = name
-        .bytes()
-        .fold(0usize, |acc, b| acc.wrapping_add(b as usize));
+    let sum = name.bytes().map(usize::from).sum::<usize>();
     AVATARS[sum % AVATARS.len()]
 }

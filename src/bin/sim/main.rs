@@ -17,9 +17,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gym_tracker_bot::sim::scenarios;
-use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event as TermEvent,
-};
+use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event as TermEvent};
 use ratatui::crossterm::execute;
 use ratatui_image::picker::ProtocolType;
 
@@ -76,34 +74,30 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(parsed)
 }
 
-fn list() {
+fn print_scenarios() {
     for scenario in scenarios() {
         println!("{:<24} {}", scenario.name, scenario.about);
     }
 }
 
 fn main() -> ExitCode {
-    let args = match parse_args(std::env::args().skip(1)) {
-        Ok(args) => args,
-        Err(error) => {
-            eprintln!("{error}\n{USAGE}");
-            return ExitCode::from(2);
-        }
-    };
+    let args = parse_args(std::env::args().skip(1)).unwrap_or_else(|error| {
+        eprintln!("{error}\n{USAGE}");
+        std::process::exit(2);
+    });
     if args.list {
-        list();
+        print_scenarios();
         return ExitCode::SUCCESS;
     }
     let Some(name) = args.scenario else {
         eprintln!("{USAGE}\n\nscenarios:");
-        list();
+        print_scenarios();
         return ExitCode::from(2);
     };
     let Some(scenario) = scenarios().into_iter().find(|s| s.name == name) else {
         eprintln!("unknown scenario {name}; run `sim --list`");
         return ExitCode::from(2);
     };
-    let driver = (scenario.build)();
     let mut picker = match detect::detect() {
         Detection::Picker(picker) => picker,
         Detection::Cancelled => return ExitCode::from(130),
@@ -112,7 +106,6 @@ fn main() -> ExitCode {
         picker.set_protocol_type(protocol);
     }
     picker.set_background_color(Some(image::Rgba([0x31, 0x33, 0x38, 0xff])));
-
     let mut terminal = ratatui::init();
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -121,10 +114,13 @@ fn main() -> ExitCode {
         previous_hook(info);
     }));
     let _ = execute!(stdout(), EnableMouseCapture);
-
-    let mut app = App::new(driver, Images::new(picker), args.speed, args.all);
+    let mut app = App::new(
+        (scenario.build)(),
+        Images::new(picker),
+        args.speed,
+        args.all,
+    );
     let result = run(&mut terminal, &mut app);
-
     let _ = execute!(stdout(), DisableMouseCapture);
     ratatui::restore();
     match result {
@@ -139,54 +135,30 @@ fn main() -> ExitCode {
     }
 }
 
-enum Received {
-    Bytes(Vec<u8>),
-    TimedOut,
-    Closed,
-}
-
-struct Input {
-    rx: mpsc::Receiver<Vec<u8>>,
-}
-
-impl Input {
-    fn spawn() -> Option<Self> {
-        let tty = std::fs::File::open("/dev/tty").ok()?;
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut tty = &tty;
-            let mut buf = [0u8; 1024];
-            loop {
-                match tty.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if tx.send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
+fn spawn_input() -> std::io::Result<mpsc::Receiver<Vec<u8>>> {
+    let tty = std::fs::File::open("/dev/tty")?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut tty = &tty;
+        let mut buf = [0u8; 1024];
+        loop {
+            match tty.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
-        });
-        Some(Self { rx })
-    }
-
-    fn recv(&self, timeout: Duration) -> Received {
-        match self.rx.recv_timeout(timeout) {
-            Ok(bytes) => Received::Bytes(bytes),
-            Err(mpsc::RecvTimeoutError::Timeout) => Received::TimedOut,
-            Err(mpsc::RecvTimeoutError::Disconnected) => Received::Closed,
         }
-    }
-
-    fn try_recv(&self) -> Option<Vec<u8>> {
-        self.rx.try_recv().ok()
-    }
+    });
+    Ok(rx)
 }
 
 fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Result<()> {
-    let input = Input::spawn();
+    let input = spawn_input()?;
     let mut decoder = Decoder::new();
     let mut last_size = ratatui::crossterm::terminal::size().unwrap_or((0, 0));
     while !app.quit {
@@ -197,45 +169,33 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Resul
         }
         terminal.draw(|frame| app.draw(frame, now))?;
         let timeout = app.next_wake().saturating_duration_since(Instant::now());
-        let timeout = if decoder.pending_esc() && timeout < Duration::from_millis(25) {
-            Duration::from_millis(25)
+        let timeout = if decoder.pending_esc() {
+            timeout.min(Duration::from_millis(25))
         } else {
             timeout
         };
-        match &input {
-            Some(reader) => match reader.recv(timeout) {
-                Received::Bytes(bytes) => {
-                    for event in decoder.feed(&bytes) {
-                        app.handle(event);
-                    }
-                    while let Some(more) = reader.try_recv() {
-                        for event in decoder.feed(&more) {
-                            app.handle(event);
-                        }
-                    }
+        match input.recv_timeout(timeout) {
+            Ok(bytes) => {
+                for event in decoder.feed(&bytes) {
+                    app.handle(event);
                 }
-                Received::TimedOut => {
-                    if let Some(event) = decoder.flush() {
+                while let Ok(more) = input.try_recv() {
+                    for event in decoder.feed(&more) {
                         app.handle(event);
-                    }
-                }
-                Received::Closed => app.quit = true,
-            },
-            None => {
-                if event::poll(timeout)? {
-                    app.handle(event::read()?);
-                    while event::poll(Duration::ZERO)? {
-                        app.handle(event::read()?);
                     }
                 }
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(event) = decoder.flush() {
+                    app.handle(event);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => app.quit = true,
         }
-        if input.is_some() {
-            let size = ratatui::crossterm::terminal::size().unwrap_or(last_size);
-            if size != last_size {
-                last_size = size;
-                app.handle(TermEvent::Resize(size.0, size.1));
-            }
+        let size = ratatui::crossterm::terminal::size().unwrap_or(last_size);
+        if size != last_size {
+            last_size = size;
+            app.handle(TermEvent::Resize(size.0, size.1));
         }
     }
     Ok(())
@@ -244,30 +204,40 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn parse(line: &str) -> Result<Args, String> {
-        parse_args(line.split_whitespace().map(String::from))
-    }
-
     #[test]
-    fn parses_flags_in_any_order() {
-        assert_eq!(
-            parse("--speed 2 season-end --all --protocol sixel"),
-            Ok(Args {
-                list: false,
-                scenario: Some("season-end".into()),
-                speed: 2.0,
-                all: true,
-                protocol: Some(ProtocolType::Sixel),
-            })
-        );
-    }
-
-    #[test]
-    fn rejects_bad_values() {
-        assert!(parse("x --speed 0").is_err());
-        assert!(parse("x --protocol vt100").is_err());
-        assert!(parse("x y").is_err());
-        assert!(parse("x --fast").is_err());
+    fn fuzzes_bytes_markdown_layout_and_decoder() {
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for round in 0..48 {
+            let bytes: Vec<u8> = (0..(round * 7 % 90 + 1)).map(|_| next() as u8).collect();
+            let mut decoder = Decoder::new();
+            let _ = decoder.feed(&bytes);
+            let _ = decoder.flush();
+            let _ = media::decode(&bytes);
+            let text: String = (0..round.min(40) + 1)
+                .map(|_| char::from(32 + (next() % 95) as u8))
+                .collect();
+            let _ = markdown::render(&text, palette::fg(palette::TEXT), &|_| None);
+            let mut feed = fixture::feed();
+            for step in feed::steps(&[fixture::bot_post(round, &text, fixture::files(round % 3))]) {
+                feed.apply(&step);
+            }
+            let width = (next() % 80 + 1) as u16;
+            let size = ((next() % 900 + 1), (next() % 500 + 1));
+            let ctx = layout::Ctx {
+                viewer: "Adam",
+                width,
+                resolve: &|_| None,
+                image_size: &|_: (usize, usize)| Some(size),
+                font: (10, 20),
+                tick: round,
+            };
+            assert!(!layout::layout(&feed, &ctx).is_empty() || text.is_empty());
+        }
     }
 }

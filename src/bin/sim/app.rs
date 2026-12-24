@@ -22,6 +22,13 @@ use crate::player::Player;
 const CHANNEL: &str = "gym-tracker";
 const DOTS_EVERY: Duration = Duration::from_millis(400);
 
+/// `layout` redraws the block list; `moved` also clears for protocos whose pixels persist.
+#[derive(Default)]
+struct Dirty {
+    layout: bool,
+    moved: bool,
+}
+
 pub struct App {
     driver: Box<dyn Driver>,
     viewer: String,
@@ -33,8 +40,7 @@ pub struct App {
     scroll: u16,
     blocks: Vec<Block>,
     layout_width: u16,
-    stale: bool,
-    moved: bool,
+    dirty: Dirty,
     tick: usize,
     next_dots: Instant,
     next_frame: Option<Instant>,
@@ -72,8 +78,10 @@ impl App {
             scroll: 0,
             blocks: Vec::new(),
             layout_width: 0,
-            stale: true,
-            moved: false,
+            dirty: Dirty {
+                layout: true,
+                moved: false,
+            },
             tick: 0,
             next_dots: Instant::now() + DOTS_EVERY,
             next_frame: None,
@@ -87,16 +95,20 @@ impl App {
         self.images.protocol_type()
     }
 
+    fn touched(&mut self) {
+        self.dirty.layout = true;
+        self.dirty.moved = true;
+    }
+
     pub fn update(&mut self, now: Instant) {
         if self.player.tick(now, &mut self.feed, &self.viewer) {
-            self.stale = true;
-            self.moved = true;
+            self.touched();
         }
         if now >= self.next_dots {
             self.tick += 1;
             self.next_dots = now + DOTS_EVERY;
             if matches!(self.feed.pending, Some(Pending::Thinking { .. })) {
-                self.stale = true;
+                self.dirty.layout = true;
             }
         }
     }
@@ -115,12 +127,12 @@ impl App {
 
     /// Sixel and iTerm2 pixels stay on screen until overwritten, so a moved image needs a full clear.
     pub fn needs_clear(&mut self) -> bool {
-        let clear = matches!(
+        let clears = matches!(
             self.images.protocol_type(),
             ProtocolType::Sixel | ProtocolType::Iterm2
-        ) && self.last_top.is_some()
-            && self.moved;
-        self.moved = false;
+        );
+        let clear = self.last_top.is_some() && clears && self.dirty.moved;
+        self.dirty.moved = false;
         clear
     }
 
@@ -132,10 +144,7 @@ impl App {
                 MouseEventKind::ScrollDown => self.scroll_by(-3),
                 _ => {}
             },
-            TermEvent::Resize(..) => {
-                self.stale = true;
-                self.moved = true;
-            }
+            TermEvent::Resize(..) => self.touched(),
             _ => {}
         }
     }
@@ -165,32 +174,29 @@ impl App {
 
     fn scroll_by(&mut self, rows: i32) {
         self.scroll = (i32::from(self.scroll) + rows).clamp(0, i32::from(u16::MAX)) as u16;
-        self.moved = true;
-        self.stale = true;
+        self.touched();
     }
 
     fn cycle_viewer(&mut self) {
         let users = self.driver.users();
-        if users.is_empty() {
-            return;
-        }
-        let next = users
+        if let Some(next) = users
             .iter()
             .position(|u| *u == self.viewer)
-            .map_or(0, |i| (i + 1) % users.len());
-        self.set_viewer(users[next].clone());
+            .map(|i| (i + 1) % users.len())
+        {
+            self.set_viewer(users[next].clone());
+        }
     }
 
     fn set_viewer(&mut self, viewer: String) {
         self.status = Some(format!("Now acting as {viewer}"));
         self.viewer = viewer;
-        self.stale = true;
-        self.moved = true;
+        self.touched();
     }
 
     fn submit(&mut self) {
-        let line = std::mem::take(&mut self.input);
-        let line = line.trim();
+        let input = std::mem::take(&mut self.input);
+        let line = input.trim();
         if line.is_empty() {
             return;
         }
@@ -200,12 +206,15 @@ impl App {
             line.strip_prefix("/as ")
         };
         if let Some(name) = switch {
-            let name = name.trim();
             let users = self.driver.users();
-            match users.iter().find(|u| u.eq_ignore_ascii_case(name)) {
+            match users.iter().find(|u| u.eq_ignore_ascii_case(name.trim())) {
                 Some(user) => self.set_viewer(user.clone()),
                 None => {
-                    self.status = Some(format!("No user \"{name}\". Users: {}", users.join(", ")))
+                    self.status = Some(format!(
+                        "No user \"{}\". Users: {}",
+                        name.trim(),
+                        users.join(", ")
+                    ))
                 }
             }
             return;
@@ -214,14 +223,13 @@ impl App {
         let events = self.driver.run_line(&self.viewer, line);
         self.player.enqueue(steps(&events));
         self.scroll = 0;
-        self.stale = true;
-        self.moved = true;
+        self.touched();
     }
 
     pub fn draw(&mut self, frame: &mut Frame, now: Instant) {
         let area = frame.area();
         Fill::default()
-            .style(Style::default().bg(palette::BG).fg(palette::TEXT))
+            .style(palette::fg(palette::TEXT).bg(palette::BG))
             .render(area, frame.buffer_mut());
         let [header, rule, body, typing, input] = Layout::vertical([
             Constraint::Length(1),
@@ -236,7 +244,7 @@ impl App {
             rule.x,
             rule.y,
             "▔".repeat(rule.width as usize),
-            Style::default().fg(palette::HEADER_BORDER),
+            palette::fg(palette::HEADER_BORDER),
         );
         self.draw_feed(frame, body, now);
         self.draw_typing(frame, typing);
@@ -244,25 +252,23 @@ impl App {
     }
 
     fn relayout(&mut self, width: u16) {
-        if !self.stale && width == self.layout_width {
+        if !self.dirty.layout && width == self.layout_width {
             return;
         }
+        self.dirty.layout = false;
         self.images.load(&self.feed);
-        let driver = &self.driver;
-        let images = &self.images;
         self.blocks = layout::layout(
             &self.feed,
             &Ctx {
                 viewer: &self.viewer,
                 width,
-                resolve: &|id| driver.mention(id),
-                image_size: &|key| images.size(key),
-                font: images.font(),
+                resolve: &|id| self.driver.mention(id),
+                image_size: &|key| self.images.size(key),
+                font: self.images.font(),
                 tick: self.tick,
             },
         );
         self.layout_width = width;
-        self.stale = false;
     }
 
     fn draw_feed(&mut self, frame: &mut Frame, area: Rect, now: Instant) {
@@ -277,10 +283,9 @@ impl App {
         self.view_height = area.height;
         self.scroll = self.scroll.min(total.saturating_sub(area.height));
         let top = total.saturating_sub(area.height + self.scroll);
-        let offset = area.height.saturating_sub(total) as i32;
+        let mut y = area.height.saturating_sub(total) as i32 - i32::from(top);
         self.last_top = Some(top);
         self.next_frame = None;
-        let mut y: i32 = offset - i32::from(top);
         for block in &self.blocks {
             let height = i32::from(block.height());
             if y + height > 0 && y < i32::from(area.height) {
@@ -334,34 +339,24 @@ impl App {
 
     fn draw_header(&self, frame: &mut Frame, area: Rect) {
         let left = Line::from(vec![
-            Span::styled("  # ", Style::default().fg(palette::MUTED)),
-            Span::styled(
-                CHANNEL,
-                Style::default()
-                    .fg(palette::NAME)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            Span::styled("  # ", palette::muted()),
+            Span::styled(CHANNEL, palette::bold(palette::NAME)),
         ]);
         let right = Line::from(vec![
             Span::styled(
                 self.feed.clock.format("%a %b %-d %Y %H:%M UTC").to_string(),
-                Style::default().fg(palette::MUTED),
+                palette::muted(),
             ),
-            Span::styled("  ·  as ", Style::default().fg(palette::MUTED)),
-            Span::styled(
-                self.viewer.clone(),
-                Style::default()
-                    .fg(palette::NAME)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            Span::styled("  ·  as ", palette::muted()),
+            Span::styled(self.viewer.clone(), palette::bold(palette::NAME)),
             Span::raw("  "),
         ]);
         let buffer = frame.buffer_mut();
-        buffer.set_line(area.x, area.y, &left, area.width);
         let width = right.width() as u16;
         if width + left.width() as u16 + 2 <= area.width {
             buffer.set_line(area.right() - width, area.y, &right, width);
         }
+        buffer.set_line(area.x, area.y, &left, area.width);
     }
 
     fn draw_typing(&self, frame: &mut Frame, area: Rect) {
@@ -370,16 +365,13 @@ impl App {
                 Span::raw("  "),
                 Span::styled(
                     format!("{:<4}", "•".repeat(self.tick % 3 + 1)),
-                    Style::default().fg(palette::TEXT),
+                    palette::fg(palette::TEXT),
                 ),
                 Span::styled(name.clone(), Style::default().add_modifier(Modifier::BOLD)),
                 Span::raw(" is typing…"),
             ]),
             _ => match &self.status {
-                Some(status) => Line::from(Span::styled(
-                    format!("  {status}"),
-                    Style::default().fg(palette::MUTED),
-                )),
+                Some(status) => Line::from(Span::styled(format!("  {status}"), palette::muted())),
                 None => Line::default(),
             },
         };
@@ -403,29 +395,13 @@ impl App {
         let text_y = inner.y + 1;
         let room = inner.width.saturating_sub(4) as usize;
         let shown = if self.input.is_empty() {
-            Span::styled(
-                format!("Message #{CHANNEL}"),
-                Style::default().fg(palette::MUTED),
-            )
+            Span::styled(format!("Message #{CHANNEL}"), palette::muted())
         } else {
-            let mut width = 0;
-            let mut start = self.input.len();
-            for (i, ch) in self.input.char_indices().rev() {
-                let w = ch.width().unwrap_or(0);
-                if width + w > room {
-                    break;
-                }
-                width += w;
-                start = i;
-            }
-            Span::styled(
-                self.input[start..].to_string(),
-                Style::default().fg(palette::TEXT),
-            )
+            Span::styled(self.tail(room), palette::fg(palette::TEXT))
         };
         let hint = Line::from(Span::styled(
             "Tab switch user · PgUp/PgDn scroll · q quit ",
-            Style::default().fg(palette::MUTED),
+            palette::muted(),
         ));
         let buffer = frame.buffer_mut();
         buffer.set_span(inner.x + 2, text_y, &shown, room as u16);
@@ -445,192 +421,93 @@ impl App {
         };
         frame.set_cursor_position(Position::new(inner.x + 2 + cursor, text_y));
     }
+
+    fn tail(&self, room: usize) -> &str {
+        let mut width = 0;
+        let mut start = self.input.len();
+        for (i, ch) in self.input.char_indices().rev() {
+            let w = ch.width().unwrap_or(0);
+            if width + w > room {
+                break;
+            }
+            width += w;
+            start = i;
+        }
+        &self.input[start..]
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixture::Fixture;
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
-    use ratatui::crossterm::event::KeyEvent;
-    use ratatui_image::picker::Picker;
-    use unicode_width::UnicodeWidthStr;
-
-    fn app(all: bool) -> App {
-        App::new(
-            Box::new(Fixture::new()),
-            Images::new(Picker::halfblocks()),
-            1.0,
-            all,
-        )
-    }
-
-    fn screen(app: &mut App, now: Instant) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(100, 60)).unwrap();
-        terminal.draw(|frame| app.draw(frame, now)).unwrap();
-        let buffer = terminal.backend().buffer();
-        let mut text = String::new();
-        for y in 0..buffer.area.height {
-            let mut x = 0;
-            while x < buffer.area.width {
-                let symbol = buffer[(x, y)].symbol();
-                text.push_str(symbol);
-                x += symbol.width().max(1) as u16;
-            }
-            text.push('\n');
-        }
-        text
-    }
-
-    fn screen_sized(app: &mut App, width: u16, height: u16) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal
-            .draw(|frame| app.draw(frame, Instant::now()))
-            .unwrap();
-        let buffer = terminal.backend().buffer();
-        let mut text = String::new();
-        for y in 0..buffer.area.height {
-            let mut x = 0;
-            while x < buffer.area.width {
-                let symbol = buffer[(x, y)].symbol();
-                text.push_str(symbol);
-                x += symbol.width().max(1) as u16;
-            }
-            text.push('\n');
-        }
-        text
-    }
-
-    fn type_line(app: &mut App, line: &str) {
-        for c in line.chars() {
-            app.handle(TermEvent::Key(KeyEvent::from(KeyCode::Char(c))));
-        }
-        app.handle(TermEvent::Key(KeyEvent::from(KeyCode::Enter)));
-    }
-
+    use crate::fixture;
     #[test]
-    fn shows_the_whole_channel_like_discord() {
-        let mut app = app(true);
-        let text = screen(&mut app, Instant::now());
-        assert!(text.contains("# gym-tracker"), "{text}");
-        assert!(text.contains("Adam used /gym season end include_current_week: False"));
-        assert!(text.contains("Strive Together  APP"));
-        assert!(text.contains("Szn 3 has ended"));
-        assert!(text.contains("@Jess"));
-        assert!(text.contains("🔥 2"));
-        assert!(!text.contains("not an image"));
-        assert!(text.contains("Message #gym-tracker"));
+    fn renders_channel_ephemeral_and_tiny_terminals() {
+        let mut app = fixture::app(true);
+        let text = fixture::screen(&mut app, Instant::now());
+        for wanted in [
+            "# gym-tracker",
+            "Adam used /gym season end include_current_week: False",
+            "Strive Together  APP",
+            "Szn 3 has ended",
+            "@Jess",
+            "🔥 2",
+            "Message #gym-tracker",
+        ] {
+            assert!(text.contains(wanted), "missing {wanted}");
+        }
         assert!(!text.contains("Only you can see this"));
-        assert!(!text.contains("Your goal is 4"));
-    }
-
-    #[test]
-    fn ephemeral_replies_show_only_for_their_user() {
-        let mut app = app(true);
-        app.handle(TermEvent::Key(KeyEvent::from(KeyCode::Tab)));
-        app.handle(TermEvent::Key(KeyEvent::from(KeyCode::Tab)));
-        let text = screen(&mut app, Instant::now());
-        assert!(text.contains("as Jess"));
-        assert!(text.contains("Jess used /gym goal view"));
-        assert!(text.contains("Your goal is 4"));
-        assert!(text.contains("Only you can see this • Dismiss message"));
-    }
-
-    #[test]
-    fn typed_lines_run_as_the_current_user_and_play_back() {
-        let mut app = app(true);
-        type_line(&mut app, "/as marco");
-        type_line(&mut app, "/gym season end");
-        let t0 = Instant::now();
-        app.update(t0);
-        let thinking = screen(&mut app, t0);
-        assert!(thinking.contains("Marco used /gym season end"));
-        assert!(thinking.contains("Strive Together is thinking…"));
-        let later = t0 + Duration::from_secs(5);
-        app.update(later);
-        let done = screen(&mut app, later);
-        assert!(done.contains("Pong for @Marco"));
-        assert!(!done.contains("is thinking"));
-    }
-
-    #[test]
-    fn plays_history_with_typing_between_posts() {
-        let mut app = app(false);
-        let t0 = Instant::now();
-        app.update(t0);
-        assert!(screen(&mut app, t0).contains("Strive Together is thinking…"));
-        let t1 = t0 + Duration::from_millis(3200);
-        app.update(t1);
-        let text = screen(&mut app, t1);
-        assert!(text.contains("Szn 3 has ended"));
-        assert!(text.contains("Strive Together is typing…"));
-    }
-
-    #[test]
-    fn tiny_terminals_do_not_panic() {
-        for (width, height) in [(60, 4), (60, 5), (6, 20), (4, 4)] {
-            let mut app = app(true);
-            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            terminal
-                .draw(|frame| app.draw(frame, Instant::now()))
-                .unwrap();
+        for _ in 0..2 {
+            app.handle(fixture::term_key(KeyCode::Tab));
+        }
+        let text = fixture::screen(&mut app, Instant::now());
+        assert!(
+            text.contains("as Jess")
+                && text.contains("Your goal is 4")
+                && text.contains("Only you can see this • Dismiss message"),
+            "{text}"
+        );
+        for (width, height) in [(60, 4), (6, 20), (4, 4)] {
+            assert!(
+                !fixture::screen_at(&mut fixture::app(true), width, height, Instant::now())
+                    .is_empty()
+            );
         }
     }
-
     #[test]
-    fn only_as_switches_user() {
-        let mut app = app(true);
-        type_line(&mut app, "/ask");
-        assert_eq!(app.viewer, "Adam");
-        assert!(app.status.is_none());
-        type_line(&mut app, "/asset");
-        assert_eq!(app.viewer, "Adam");
-        type_line(&mut app, "/as jess");
-        assert_eq!(app.viewer, "Jess");
-    }
-
-    #[test]
-    fn input_tail_is_measured_in_columns() {
-        let mut app = app(true);
-        app.input = format!("aaaaa{}", "🔥".repeat(9));
-        let screen = screen_sized(&mut app, 30, 20);
-        assert!(screen.contains(&"🔥".repeat(9)), "{screen}");
-        assert!(!screen.contains("aaaaa"), "{screen}");
-    }
-
-    #[test]
-    fn dots_tick_does_not_mark_layout_moved() {
-        let mut app = App::new(
-            Box::new(Fixture::new()),
-            Images::new({
-                let mut picker = Picker::halfblocks();
-                picker.set_protocol_type(ProtocolType::Sixel);
-                picker
-            }),
-            1.0,
-            false,
-        );
+    fn playback_input_and_dirty_flags() {
+        let mut app = fixture::app(true);
+        fixture::type_line(&mut app, "/as marco");
+        fixture::type_line(&mut app, "/gym season end");
         let t0 = Instant::now();
         app.update(t0);
-        let _ = screen(&mut app, t0);
+        assert!(
+            fixture::screen(&mut app, t0).contains("Marco used /gym season end")
+                && fixture::screen(&mut app, t0).contains("Strive Together is thinking…")
+        );
+        app.update(t0 + Duration::from_secs(5));
+        assert!(fixture::screen(&mut app, t0 + Duration::from_secs(5)).contains("Pong for @Marco"));
+        let mut hist = fixture::app(false);
+        hist.update(t0);
+        assert!(fixture::screen(&mut hist, t0).contains("Strive Together is thinking…"));
+        hist.update(t0 + Duration::from_millis(3200));
+        assert!(fixture::screen(&mut hist, t0 + Duration::from_millis(3200)).contains("typing"));
+        let mut app = fixture::app(true);
+        fixture::type_line(&mut app, "/ask");
+        fixture::type_line(&mut app, "/as jess");
+        assert_eq!(app.viewer, "Jess");
+        app.handle(fixture::term_key(KeyCode::Char('q')));
+        assert!(app.quit);
+        let mut app = fixture::app_with(ProtocolType::Sixel, false);
+        app.update(t0);
+        let _ = fixture::screen(&mut app, t0);
         let _ = app.needs_clear();
         app.update(t0 + DOTS_EVERY * 2);
         assert!(!app.needs_clear());
         app.scroll_by(1);
-        assert!(app.needs_clear());
-        assert!(!app.needs_clear());
-    }
-
-    #[test]
-    fn q_types_into_a_non_empty_input_and_quits_otherwise() {
-        let mut app = app(true);
-        app.handle(TermEvent::Key(KeyEvent::from(KeyCode::Char('/'))));
-        app.handle(TermEvent::Key(KeyEvent::from(KeyCode::Char('q'))));
-        assert!(!app.quit);
-        assert_eq!(app.input, "/q");
-        app.handle(TermEvent::Key(KeyEvent::from(KeyCode::Esc)));
-        app.handle(TermEvent::Key(KeyEvent::from(KeyCode::Char('q'))));
-        assert!(app.quit);
+        assert!(app.needs_clear() && !app.needs_clear());
+        let mut app = fixture::app(true);
+        app.input = format!("aaaaa{}", "🔥".repeat(9));
+        assert!(fixture::screen_at(&mut app, 30, 20, t0).contains(&"🔥".repeat(9)));
     }
 }

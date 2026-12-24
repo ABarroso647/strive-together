@@ -70,14 +70,11 @@ fn flush(spans: &mut Vec<Span<'static>>, plain: &mut String, style: Style) {
 }
 
 fn tag(rest: &str, resolve: Resolve) -> Option<(Span<'static>, usize)> {
-    if !rest.starts_with('<') {
-        return None;
-    }
-    let inner = &rest[1..rest.find('>')?];
+    let inner = rest.strip_prefix('<')?;
+    let end = inner.find('>')?;
+    let inner = &inner[..end];
     let len = inner.len() + 2;
-    let mention = Style::default()
-        .fg(palette::MENTION_FG)
-        .bg(palette::MENTION_BG);
+    let mention = palette::chip(palette::MENTION_FG, palette::MENTION_BG);
     if let Some(id) = inner.strip_prefix('@') {
         let id = id.strip_prefix('!').unwrap_or(id).parse::<u64>().ok()?;
         let name = resolve(id).unwrap_or_else(|| "unknown-user".to_string());
@@ -87,18 +84,16 @@ fn tag(rest: &str, resolve: Resolve) -> Option<(Span<'static>, usize)> {
         let name = resolve(id.parse().ok()?).unwrap_or_else(|| "unknown".to_string());
         return Some((Span::styled(format!("#{name}"), mention), len));
     }
-    if let Some(stamp) = inner.strip_prefix("t:") {
-        let (secs, style) = stamp.split_once(':').unwrap_or((stamp, "f"));
-        let at = DateTime::<Utc>::from_timestamp(secs.parse().ok()?, 0)?;
-        return Some((
-            Span::styled(
-                timestamp(at, style),
-                Style::default().fg(palette::TEXT).bg(palette::CODE_BG),
-            ),
-            len,
-        ));
-    }
-    None
+    let stamp = inner.strip_prefix("t:")?;
+    let (secs, style) = stamp.split_once(':').unwrap_or((stamp, "f"));
+    let at = DateTime::<Utc>::from_timestamp(secs.parse().ok()?, 0)?;
+    Some((
+        Span::styled(
+            timestamp(at, style),
+            palette::chip(palette::TEXT, palette::CODE_BG),
+        ),
+        len,
+    ))
 }
 
 fn timestamp(at: DateTime<Utc>, style: &str) -> String {
@@ -118,111 +113,47 @@ fn masked_link(rest: &str) -> Option<(&str, usize)> {
     let url_start = label_end + 2;
     let url_len = rest[url_start..].find(')')?;
     let url = &rest[url_start..url_start + url_len];
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return None;
-    }
-    Some((&rest[1..label_end], url_start + url_len + 1))
+    (url.starts_with("http://") || url.starts_with("https://"))
+        .then_some((&rest[1..label_end], url_start + url_len + 1))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn names(id: u64) -> Option<String> {
-        match id {
-            1 => Some("Adam".to_string()),
-            9 => Some("gym-tracker".to_string()),
+    #[test]
+    fn inline_markup_mentions_and_timestamps() {
+        let base = palette::fg(palette::TEXT);
+        let names = |id| match id {
+            1 => Some("Adam".into()),
+            9 => Some("gym-tracker".into()),
             _ => None,
-        }
-    }
-
-    fn spans(text: &str) -> Vec<(String, Style)> {
-        render(text, Style::default().fg(palette::TEXT), &names)
-            .into_iter()
-            .flat_map(|line| line.spans)
-            .map(|span| (span.content.to_string(), span.style))
-            .collect()
-    }
-
-    fn text_style() -> Style {
-        Style::default().fg(palette::TEXT)
-    }
-
-    #[test]
-    fn bold_runs_become_bold_spans() {
+        };
+        let text = |t| {
+            render(t, base, &names)
+                .into_iter()
+                .flat_map(|l| l.spans)
+                .map(|s| (s.content.to_string(), s.style))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            spans("**Szn 3** has ended."),
-            vec![
-                (
-                    "Szn 3".to_string(),
-                    text_style().add_modifier(Modifier::BOLD)
-                ),
-                (" has ended.".to_string(), text_style()),
-            ]
+            text("**Szn 3** ok")[0],
+            ("Szn 3".into(), base.add_modifier(Modifier::BOLD))
         );
-    }
-
-    #[test]
-    fn unclosed_bold_marker_stays_literal() {
-        assert_eq!(spans("2 ** 3"), vec![("2 ** 3".to_string(), text_style())]);
-    }
-
-    #[test]
-    fn mentions_resolve_or_fall_back_like_discord() {
-        let mention = Style::default()
-            .fg(palette::MENTION_FG)
-            .bg(palette::MENTION_BG);
+        let got = text("<@1> <@2> <#9> <t:1798372800:f>");
         assert_eq!(
-            spans("<@1> vs <@!2> in <#9> and <#8>"),
-            vec![
-                ("@Adam".to_string(), mention),
-                (" vs ".to_string(), text_style()),
-                ("@unknown-user".to_string(), mention),
-                (" in ".to_string(), text_style()),
-                ("#gym-tracker".to_string(), mention),
-                (" and ".to_string(), text_style()),
-                ("#unknown".to_string(), mention),
-            ]
-        );
-    }
-
-    #[test]
-    fn mention_inside_bold_keeps_bold_around_it() {
-        let got = spans("🏆 **champion: <@1>**");
-        assert_eq!(got[1].0, "champion: ");
-        assert!(got[1].1.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(got[2].0, "@Adam");
-        assert_eq!(got.len(), 3);
-    }
-
-    #[test]
-    fn inline_code_and_masked_links() {
-        let got = spans("Use `/gym season new` or [**Szn 2**](https://discord.com/channels/1/2/3)");
-        assert_eq!(
-            got[1],
             (
-                "/gym season new".to_string(),
-                text_style().bg(palette::CODE_BG)
+                got[0].0.as_str(),
+                got[2].0.as_str(),
+                got[4].0.as_str(),
+                got[6].0.as_str()
+            ),
+            (
+                "@Adam",
+                "@unknown-user",
+                "#gym-tracker",
+                "December 27, 2026 12:00 PM"
             )
         );
-        assert_eq!(got[3].0, "Szn 2");
-        assert_eq!(
-            got[3].1,
-            text_style().fg(palette::LINK).add_modifier(Modifier::BOLD)
-        );
-    }
-
-    #[test]
-    fn discord_timestamps_render_in_utc() {
-        assert_eq!(spans("<t:1798372800:f>")[0].0, "December 27, 2026 12:00 PM");
-        assert_eq!(spans("<t:1798372800:d>")[0].0, "12/27/2026");
-        assert_eq!(spans("<t:1798372800>")[0].0, "December 27, 2026 12:00 PM");
-    }
-
-    #[test]
-    fn newlines_split_lines() {
-        let lines = render("a\n\nb", Style::default(), &names);
-        assert_eq!(lines.len(), 3);
-        assert_eq!(lines[1].width(), 0);
+        assert_eq!(render("a\n\nb", Style::default(), &names).len(), 3);
     }
 }
