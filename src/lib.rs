@@ -2,6 +2,7 @@ pub mod commands;
 pub mod core;
 pub mod db;
 pub mod images;
+#[cfg(feature = "sim")]
 pub mod sim;
 pub mod tasks;
 pub mod util;

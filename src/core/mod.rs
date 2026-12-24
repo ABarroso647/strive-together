@@ -10,6 +10,7 @@ pub use post::{File, Post};
 
 use crate::Error;
 
+/// Reply shown when an internal database error occurs.
 pub const INTERNAL_ERROR_MESSAGE: &str = "Something went wrong on our end. Please try again, or let an admin know if it keeps happening.";
 
 /// Database failures are internal; every other error is a message meant for the user.

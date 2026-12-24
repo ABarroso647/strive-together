@@ -115,17 +115,7 @@ async fn check_and_rollover_periods(http: &Http, data: &Data) -> Result<(), Erro
             guild_config.guild_id,
             period.id
         );
-        let result = post_rollover(http, data, &guild_config, |people| {
-            rollover::rollover_period(
-                &data.db,
-                &guild_config,
-                &period,
-                people,
-                now,
-                NextPeriod::default(),
-            )
-        })
-        .await;
+        let result = post_period_rollover(http, data, &guild_config, &period).await;
         if let Err(e) = result {
             tracing::error!(
                 "Error rolling over gym period for guild {}: {}",
@@ -142,13 +132,26 @@ async fn check_and_rollover_periods(http: &Http, data: &Data) -> Result<(), Erro
     Ok(())
 }
 
+/// Fetches people, runs a normal period rollover, and posts its results to the guild's channel.
+pub async fn post_period_rollover(
+    http: &Http,
+    data: &Data,
+    config: &GuildConfig,
+    period: &crate::db::gym::models::Period,
+) -> Result<(), Error> {
+    post_rollover(http, data, config, |people, now| {
+        rollover::rollover_period(&data.db, config, period, people, now, NextPeriod::default())
+    })
+    .await
+}
+
 /// Closes open disputes, runs a core rollover with the guild's display names, and posts its results
 /// to the guild's channel.
 pub async fn post_rollover(
     http: &Http,
     data: &Data,
     guild_config: &GuildConfig,
-    rollover: impl FnOnce(&People) -> Result<Vec<Post>, Error>,
+    rollover: impl FnOnce(&People, chrono::DateTime<Utc>) -> Result<Vec<Post>, Error>,
 ) -> Result<(), Error> {
     let io = super::votes::HttpVoteIo::new(http);
     post_rollover_with(http, data, guild_config, rollover, &io).await
@@ -171,7 +174,7 @@ async fn post_rollover_with(
     };
     let people = fetch_people(http, guild_id, &user_ids).await;
 
-    let posts = rollover(&people)?;
+    let posts = rollover(&people, chrono::Utc::now())?;
 
     let channel = ChannelId::new(guild_config.channel_id);
     for post in posts {

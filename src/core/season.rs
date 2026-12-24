@@ -6,7 +6,7 @@ use crate::core::rollover::{self, NextPeriod};
 use crate::core::{People, Post};
 use crate::db::Database;
 use crate::db::gym::models::{GuildConfig, Period};
-use crate::db::gym::queries;
+use crate::db::gym::queries as q;
 use crate::util::time::format_datetime;
 
 /// `/gym season new`: closes the current season and starts the next; the current week carries over.
@@ -16,83 +16,68 @@ pub fn new(
     user_id: u64,
     now: DateTime<Utc>,
 ) -> Result<String, Error> {
-    if queries::get_guild_config(conn, guild_id)?.is_none() {
+    if q::get_guild_config(conn, guild_id)?.is_none() {
         return Err("Gym tracker not set up.".into());
     }
 
     let now_str = format_datetime(&now);
-    let season_count = queries::count_seasons(conn, guild_id)?;
-
-    if season_count == 0 {
-        let szn1_id = queries::insert_season(conn, guild_id, "Szn 1", &now_str)?;
-        queries::tag_unassigned_periods(conn, guild_id, szn1_id)?;
-        queries::close_current_season(conn, guild_id, &now_str)?;
-
-        let szn2_id = queries::insert_season(conn, guild_id, "Szn 2", &now_str)?;
-        if let Some(period) = queries::get_current_period(conn, guild_id)? {
-            queries::set_period_season(conn, period.id, szn2_id)?;
-        }
-
-        tracing::info!(
-            "guild={} user={} cmd=season_new szn1_id={} szn2_id={}",
-            guild_id,
-            user_id,
-            szn1_id,
-            szn2_id
-        );
-        Ok("All past history labeled **Szn 1**. **Szn 2** is now active — new weeks will count toward it.".to_string())
-    } else {
-        let next_num = season_count + 1;
-        let next_name = format!("Szn {}", next_num);
-
-        queries::close_current_season(conn, guild_id, &now_str)?;
-        let new_id = queries::insert_season(conn, guild_id, &next_name, &now_str)?;
-
-        if let Some(period) = queries::get_current_period(conn, guild_id)? {
-            queries::set_period_season(conn, period.id, new_id)?;
-        }
-
-        tracing::info!(
-            "guild={} user={} cmd=season_new new_season={} id={}",
-            guild_id,
-            user_id,
-            next_name,
-            new_id
-        );
-        Ok(format!(
-            "**Szn {}** has ended. **{}** is now active — the current week carries over.",
-            season_count, next_name
-        ))
+    let count = q::count_seasons(conn, guild_id)?;
+    if count == 0 {
+        let first = q::insert_season(conn, guild_id, "Szn 1", &now_str)?;
+        q::tag_unassigned_periods(conn, guild_id, first)?;
     }
+    q::close_current_season(conn, guild_id, &now_str)?;
+    let previous = format!("Szn {}", count.max(1));
+    let next = format!("Szn {}", count + 1);
+    let new_id = q::insert_season(conn, guild_id, &next, &now_str)?;
+    if let Some(period) = q::get_current_period(conn, guild_id)? {
+        q::set_period_season(conn, period.id, new_id)?;
+    }
+    tracing::info!("guild={guild_id} user={user_id} cmd=season_new new_season={next} id={new_id}");
+    Ok(if count == 0 {
+        format!(
+            "All past history labeled **{previous}**. **{next}** is now active — new weeks will count toward it."
+        )
+    } else {
+        format!(
+            "**{previous}** has ended. **{next}** is now active — the current week carries over."
+        )
+    })
 }
 
-/// The season `/gym season end` is about to close, and the week it will roll over (if tracking).
+/// The week `/gym season end` rolls over, if tracking is active.
+pub enum FinalWeek {
+    /// No active period to roll over.
+    None,
+    /// The current period becomes the final week.
+    Active(Period),
+}
+
+/// The season `/gym season end` is about to close.
 pub struct Ending {
+    /// Name of the season being closed.
     pub name: String,
+    /// Guild settings needed for the final rollover.
     pub config: GuildConfig,
-    pub period: Option<Period>,
+    /// Week state at the moment the season ends.
+    pub week: FinalWeek,
 }
 
 /// `/gym season end`, step 1: checks there is a season to end.
 pub fn prepare_end(conn: &Connection, guild_id: u64) -> Result<Ending, Error> {
-    let config = queries::get_guild_config(conn, guild_id)?.ok_or("Gym tracker not set up.")?;
+    let config = q::get_guild_config(conn, guild_id)?.ok_or("Gym tracker not set up.")?;
 
-    let name = match queries::get_current_season(conn, guild_id)? {
+    let name = match q::get_current_season(conn, guild_id)? {
         None => return Err("No active season to end.".into()),
         Some(s) => s.name,
     };
 
-    let period = if config.started {
-        queries::get_current_period(conn, guild_id)?
-    } else {
-        None
+    let week = match config.started {
+        true => q::get_current_period(conn, guild_id)?.map_or(FinalWeek::None, FinalWeek::Active),
+        false => FinalWeek::None,
     };
 
-    Ok(Ending {
-        name,
-        config,
-        period,
-    })
+    Ok(Ending { name, config, week })
 }
 
 /// `/gym season end`, step 2: rolls the current week over now, while the season is still open,
@@ -103,19 +88,19 @@ pub fn final_week(
     people: &People,
     now: DateTime<Utc>,
 ) -> Result<Vec<Post>, Error> {
-    match &ending.period {
-        Some(period) => rollover::rollover_period(
+    match &ending.week {
+        FinalWeek::Active(period) => rollover::rollover_period(
             db,
             &ending.config,
             period,
             people,
             now,
             NextPeriod {
-                start: Some(now),
-                season: Some(None),
+                start: rollover::PeriodStart::At(now),
+                season: rollover::SeasonAssignment::Unassigned,
             },
         ),
-        None => Ok(Vec::new()),
+        FinalWeek::None => Ok(Vec::new()),
     }
 }
 
@@ -127,7 +112,7 @@ pub fn close(
     now: DateTime<Utc>,
 ) -> Result<String, Error> {
     let guild_id = ending.config.guild_id;
-    queries::close_current_season(conn, guild_id, &format_datetime(&now))?;
+    q::close_current_season(conn, guild_id, &format_datetime(&now))?;
 
     tracing::info!(
         "guild={} user={} cmd=season_end season={}",
@@ -143,11 +128,11 @@ pub fn close(
 
 /// `/gym season list`.
 pub fn list(conn: &Connection, guild_id: u64) -> Result<String, Error> {
-    if queries::get_guild_config(conn, guild_id)?.is_none() {
+    if q::get_guild_config(conn, guild_id)?.is_none() {
         return Err("Gym tracker not set up.".into());
     }
 
-    let seasons = queries::get_all_seasons(conn, guild_id)?;
+    let seasons = q::get_all_seasons(conn, guild_id)?;
     if seasons.is_empty() {
         return Ok(
             "No seasons yet. Use `/gym season new` to label your history and start a new season."

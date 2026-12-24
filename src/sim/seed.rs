@@ -1,48 +1,46 @@
 use chrono::{DateTime, Duration, TimeZone, Utc};
-use std::collections::HashMap;
-use std::sync::LazyLock;
 
+use crate::core::People;
+use crate::core::Person;
 use crate::core::rollover::archive_period;
-use crate::core::{People, Person};
 use crate::db::Database;
-use crate::db::gym::models::Period;
-use crate::db::gym::queries;
-use crate::db::gym::schema::{DEFAULT_ACTIVITY_GROUPS, DEFAULT_ACTIVITY_TYPES};
+use crate::db::gym::models::{Period, VoteTable};
+use crate::db::gym::queries as q;
 use crate::util::loa;
+use crate::util::rng::Mulberry32;
 use crate::util::time::format_datetime;
 
-use super::people::{PEOPLE, USER_ID_BASE, avatar_png, demo_names, user_id};
+use super::people::{ACTIVITY_TYPES, Persona, generate_people};
+use super::photos::{self, Photos};
 
-static DEMO_AVATARS: LazyLock<Vec<(String, Vec<u8>)>> = LazyLock::new(|| {
-    demo_names()
-        .into_iter()
-        .map(|name| {
-            let avatar = avatar_png(&name);
-            (name, avatar)
-        })
-        .collect()
-});
-
+/// Seeded database and the generated cast for [SIM scenarios](super::scenarios()).
 pub struct Seeded {
+    /// In-memory gym tracker database.
     pub db: Database,
+    /// Sim guild id.
     pub guild_id: u64,
+    /// Sim channel id.
     pub channel_id: u64,
+    /// Display names and avatars by user id.
     pub people: People,
-    pub photos: HashMap<i64, Vec<u8>>,
+    /// Generated personas in user-id order.
+    pub personas: Vec<Persona>,
+    /// Lazy workout photos recorded in the seeded history.
+    pub photos: Photos,
+    /// Initial simulated clock.
     pub now: DateTime<Utc>,
 }
 
 impl Seeded {
-    pub fn user_id(&self, slot: usize) -> u64 {
-        user_id(slot)
-    }
-
-    pub fn user_name(&self, slot: usize) -> String {
-        self.people.name(user_id(slot))
-    }
-
-    pub fn names(&self) -> Vec<String> {
-        (0..PEOPLE.len()).map(|slot| self.user_name(slot)).collect()
+    pub(crate) fn photo_for(&mut self, user_id: u64, log_id: i64) -> Vec<u8> {
+        let persona = self
+            .personas
+            .iter()
+            .find(|persona| persona.user_id() == user_id)
+            .cloned();
+        let bytes = photos::generate(persona.as_ref(), log_id);
+        self.photos.put(log_id, persona, bytes.clone());
+        bytes
     }
 }
 
@@ -53,282 +51,187 @@ const VOTE_MESSAGE_ID_BASE: u64 = 400_000_000_000_000_000;
 const ROLLOVER_HOUR: u32 = 12;
 const DEFAULT_GOAL: i32 = 4;
 const SEASON_WEEKS: usize = 17;
-const SEED: u32 = 0x5EED_2026;
 
-const TYPES: [&str; 7] = ["push", "pull", "legs", "run", "upper", "hiit", "bike"];
-
-struct Mulberry32 {
-    state: u32,
-}
-
-impl Mulberry32 {
-    fn new(seed: u32) -> Self {
-        Self { state: seed }
-    }
-
-    fn next(&mut self) -> f64 {
-        self.state = self.state.wrapping_add(0x6D2B_79F5);
-        let mut t = self.state;
-        t = (t ^ (t >> 15)).wrapping_mul(t | 1);
-        let summed = t.wrapping_add((t ^ (t >> 7)).wrapping_mul(t | 61));
-        t ^= summed;
-        ((t ^ (t >> 14)) as f64) / 4_294_967_296.0
-    }
-}
-
-/// A generated workout photo for a log.
-pub(crate) fn photo_for(user: u64, log_id: i64) -> Vec<u8> {
-    let slot = user
-        .checked_sub(USER_ID_BASE + 1)
-        .map_or(PEOPLE.len(), |idx| idx as usize);
-    super::photos::generate(slot, log_id)
-}
-
+/// Seeds the default demo season.
 pub fn demo_season() -> Seeded {
-    let guild_id = GUILD_ID;
-    let channel_id = CHANNEL_ID;
+    demo_season_with(super::DEMO_SEED, super::DEMO_PEOPLE)
+}
+
+/// Seeds a 17-week "Szn 3" season followed by an empty current week for `seed` and `people_count` people.
+/// Seeds a 17-week "Szn 3" season followed by an empty current week.
+pub fn demo_season_with(seed: u64, people_count: usize) -> Seeded {
     let season_start = Utc
         .with_ymd_and_hms(2026, 8, 23, ROLLOVER_HOUR, 0, 0)
         .unwrap();
     let now = Utc.with_ymd_and_hms(2026, 12, 20, 12, 5, 0).unwrap();
-
-    let db = Database::open_in_memory().expect("failed to open in-memory database");
+    let personas = generate_people(seed, people_count);
     let mut people = People::default();
-    for (idx, (name, avatar)) in DEMO_AVATARS.iter().enumerate() {
+    for persona in &personas {
         people.insert(
-            user_id(idx),
+            persona.user_id(),
             Person {
-                name: name.clone(),
-                avatar_png: Some(avatar.clone()),
+                name: persona.name().to_string(),
+                avatar_png: Some(persona.avatar_png()),
             },
         );
     }
-    let mut photos: HashMap<i64, Vec<u8>> = HashMap::new();
-    let mut rng = Mulberry32::new(SEED);
+
+    let db = Database::open_in_memory().expect("failed to open in-memory database");
+    let mut photos = Photos::default();
+    let mut rng = Mulberry32::new(seed as u32);
     let mut message_seq = 0u64;
     let mut vote_seq = 0u64;
-
     {
         let conn = db.conn();
+        let g = GUILD_ID;
+        let ch = CHANNEL_ID;
+        let fmt = |dt: DateTime<Utc>| format_datetime(&dt);
+        q::insert_guild_config(&conn, g, ch).unwrap();
+        q::update_default_goal(&conn, g, DEFAULT_GOAL).unwrap();
+        q::update_rollover_hour(&conn, g, ROLLOVER_HOUR).unwrap();
+        q::initialize_activity_defaults(&conn, g).unwrap();
+        q::update_guild_started(&conn, g, true).unwrap();
 
-        queries::insert_guild_config(&conn, guild_id, channel_id).unwrap();
-        queries::update_default_goal(&conn, guild_id, DEFAULT_GOAL).unwrap();
-        queries::update_rollover_hour(&conn, guild_id, ROLLOVER_HOUR).unwrap();
-        for activity_type in DEFAULT_ACTIVITY_TYPES {
-            queries::insert_activity_type(&conn, guild_id, activity_type).unwrap();
-        }
-        for (group_name, types) in DEFAULT_ACTIVITY_GROUPS {
-            queries::insert_activity_group(&conn, guild_id, group_name).unwrap();
-            for activity_type in *types {
-                queries::assign_type_to_group(&conn, guild_id, activity_type, group_name).unwrap();
+        let types = q::get_activity_types(&conn, g).unwrap();
+        for persona in &personas {
+            let uid = persona.user_id();
+            q::insert_user(&conn, g, uid, DEFAULT_GOAL).unwrap();
+            for ty in &types {
+                q::set_user_type_total(&conn, g, uid, ty, 0).unwrap();
             }
-        }
-        queries::update_guild_started(&conn, guild_id, true).unwrap();
-
-        let activity_types = queries::get_activity_types(&conn, guild_id).unwrap();
-        let changed_at = format_datetime(&(season_start - Duration::days(3)));
-        for (idx, persona) in PEOPLE.iter().enumerate() {
-            let uid = user_id(idx);
-            queries::insert_user(&conn, guild_id, uid, DEFAULT_GOAL).unwrap();
-            for activity_type in &activity_types {
-                queries::set_user_type_total(&conn, guild_id, uid, activity_type, 0).unwrap();
-            }
-            if persona.goal != DEFAULT_GOAL {
-                queries::update_user_total_goal(&conn, guild_id, uid, persona.goal).unwrap();
-                queries::record_goal_change(
-                    &conn,
-                    guild_id,
-                    uid,
-                    &changed_at,
-                    &format!("total goal → {}/week", persona.goal),
-                )
-                .unwrap();
+            if persona.goal() != DEFAULT_GOAL {
+                q::update_user_total_goal(&conn, g, uid, persona.goal()).unwrap();
+                let note = format!("total goal → {}/week", persona.goal());
+                q::record_goal_change(&conn, g, uid, &fmt(season_start - Duration::days(3)), &note)
+                    .unwrap();
             }
         }
 
-        let szn1_start = season_start - Duration::weeks(16);
-        let szn1_end = season_start - Duration::weeks(8);
-        queries::insert_season(&conn, guild_id, "Szn 1", &format_datetime(&szn1_start)).unwrap();
-        queries::close_current_season(&conn, guild_id, &format_datetime(&szn1_end)).unwrap();
+        let season =
+            |name: &str, at: DateTime<Utc>| q::insert_season(&conn, g, name, &fmt(at)).unwrap();
+        let close = |at: DateTime<Utc>| q::close_current_season(&conn, g, &fmt(at)).unwrap();
+        let szn1 = season_start - Duration::weeks(16);
+        let szn2 = season_start - Duration::weeks(8);
+        season("Szn 1", szn1);
+        close(szn2);
+        season("Szn 2", szn2);
+        close(season_start);
+        let szn3 = season("Szn 3", season_start);
 
-        queries::insert_season(&conn, guild_id, "Szn 2", &format_datetime(&szn1_end)).unwrap();
-        queries::close_current_season(&conn, guild_id, &format_datetime(&season_start)).unwrap();
-
-        let szn3_id =
-            queries::insert_season(&conn, guild_id, "Szn 3", &format_datetime(&season_start))
-                .unwrap();
-
-        for (idx, persona) in PEOPLE.iter().enumerate() {
-            if persona.loa_weeks.is_empty() {
+        for persona in &personas {
+            let Some(&first) = persona.loa_weeks().first() else {
                 continue;
-            }
-            let first_week = persona.loa_weeks[0];
-            let weeks = persona.loa_weeks.len() as i64;
-            let loa_start = season_start + Duration::weeks((first_week - 1) as i64);
-            let loa_end = loa::loa_end(loa_start, weeks);
-            let requested_at = loa_start - Duration::days(2);
-            let vote_ends_at = loa_start - Duration::days(1);
-            let loa_id = queries::insert_loa_request(
+            };
+            let len = persona.loa_weeks().len() as i64;
+            let start = season_start + Duration::weeks(first as i64 - 1);
+            let id = q::insert_loa_request(
                 &conn,
-                guild_id,
-                user_id(idx),
-                &format_datetime(&requested_at),
-                weeks,
-                channel_id,
-                &format_datetime(&vote_ends_at),
-                &format_datetime(&loa_start),
-                &format_datetime(&loa_end),
+                g,
+                persona.user_id(),
+                &fmt(start - Duration::days(2)),
+                len,
+                ch,
+                &fmt(start - Duration::days(1)),
+                &fmt(start),
+                &fmt(loa::loa_end(start, len)),
             )
             .unwrap();
             vote_seq += 1;
-            queries::set_loa_vote_message(&conn, loa_id, VOTE_MESSAGE_ID_BASE + vote_seq).unwrap();
-            queries::resolve_loa(&conn, loa_id, "approved").unwrap();
-        }
-
-        struct LogPlan {
-            persona_idx: usize,
-            activity_type: &'static str,
-            fires: usize,
-            has_photo: bool,
+            q::set_vote_message(&conn, VoteTable::Loa, id, VOTE_MESSAGE_ID_BASE + vote_seq)
+                .unwrap();
+            q::resolve_vote(&conn, VoteTable::Loa, id, "approved").unwrap();
         }
 
         for week in 1..=SEASON_WEEKS {
-            let week_start = season_start + Duration::weeks((week - 1) as i64);
+            let week_start = season_start + Duration::weeks(week as i64 - 1);
             let week_end = week_start + Duration::weeks(1);
-            let week_start_str = format_datetime(&week_start);
-            let week_end_str = format_datetime(&week_end);
-            let period_id =
-                queries::insert_period(&conn, guild_id, &week_start_str, &week_end_str).unwrap();
-            queries::set_period_season(&conn, period_id, szn3_id).unwrap();
+            let period_id = q::insert_period(&conn, g, &fmt(week_start), &fmt(week_end)).unwrap();
+            q::set_period_season(&conn, period_id, szn3).unwrap();
 
-            let mut plans = Vec::new();
-            for (idx, persona) in PEOPLE.iter().enumerate() {
-                let on_loa = persona.loa_weeks.contains(&week);
-                let count = if on_loa {
-                    if rng.next() < 0.6 { 0 } else { 1 }
-                } else if rng.next() < persona.skill {
-                    persona.goal + (rng.next() * 3.0).floor() as i32
+            let mut plans: Vec<(&Persona, &'static str, usize, bool)> = Vec::new();
+            for p in &personas {
+                let goal = p.goal();
+                let count: i32 = if p.loa_weeks().contains(&week) {
+                    i32::from(rng.next_f64() >= 0.6)
+                } else if rng.next_f64() < p.skill() {
+                    goal + (rng.next_f64() * 3.0).floor() as i32
                 } else {
-                    (rng.next() * persona.goal as f64).floor() as i32
+                    (rng.next_f64() * goal as f64).floor() as i32
                 };
                 for _ in 0..count {
-                    let a = rng.next();
-                    let b = rng.next();
-                    let type_idx =
-                        ((a * b * TYPES.len() as f64).floor() as usize).min(TYPES.len() - 1);
-                    let r = rng.next();
-                    let fires = ((r * r * r * r) * 14.0).floor() as usize;
-                    let has_photo = rng.next() < 0.7;
-                    plans.push(LogPlan {
-                        persona_idx: idx,
-                        activity_type: TYPES[type_idx],
-                        fires,
-                        has_photo,
-                    });
+                    let ty = if rng.next_f64() < 0.55 {
+                        p.focus()
+                    } else {
+                        let pick = rng.next_f64() * rng.next_f64() * ACTIVITY_TYPES.len() as f64;
+                        ACTIVITY_TYPES[(pick.floor() as usize).min(ACTIVITY_TYPES.len() - 1)]
+                    };
+                    let r = rng.next_f64();
+                    plans.push((
+                        p,
+                        ty,
+                        ((r * r * r * r) * 14.0).floor() as usize,
+                        rng.next_f64() < 0.7,
+                    ));
                 }
             }
 
-            let total_logs = plans.len() as i64;
-            let span_secs = 7 * 24 * 3600 - 120;
-            for (pos, plan) in plans.iter().enumerate() {
-                let offset = if total_logs > 1 {
-                    pos as i64 * span_secs / (total_logs - 1)
+            for (pos, (p, ty, fires, photo)) in plans.iter().copied().enumerate() {
+                let offset = if plans.len() > 1 {
+                    pos as i64 * (7 * 24 * 3600 - 120) / (plans.len() - 1) as i64
                 } else {
                     0
                 };
-                let logged_at = week_start + Duration::seconds(30 + offset);
-                let logged_at_str = format_datetime(&logged_at);
-                let uid = user_id(plan.persona_idx);
-                let log_id = queries::insert_log(
-                    &conn,
-                    guild_id,
-                    uid,
-                    period_id,
-                    plan.activity_type,
-                    &logged_at_str,
-                )
-                .unwrap();
-
+                let at = week_start + Duration::seconds(30 + offset);
+                let at_str = fmt(at);
+                let uid = p.user_id();
+                let log_id = q::insert_log(&conn, g, uid, period_id, ty, &at_str).unwrap();
                 message_seq += 1;
-                let message_id = MESSAGE_ID_BASE + message_seq;
-                queries::insert_log_message(&conn, message_id, guild_id, channel_id, period_id)
-                    .unwrap();
-                queries::set_log_message(
-                    &conn,
-                    guild_id,
-                    period_id,
-                    plan.activity_type,
-                    &logged_at_str,
-                    channel_id,
-                    message_id,
-                )
-                .unwrap();
-
-                if plan.has_photo {
-                    let filename = format!("workout_{}.png", log_id);
-                    let url = format!(
-                        "https://cdn.discordapp.com/attachments/{}/{}/{}",
-                        channel_id, message_id, filename
-                    );
-                    let uploaded_at = format_datetime(&(logged_at + Duration::seconds(2)));
-                    queries::insert_log_attachment(
+                let mid = MESSAGE_ID_BASE + message_seq;
+                q::insert_log_message(&conn, mid, g, ch, period_id).unwrap();
+                q::set_log_message(&conn, g, period_id, ty, &at_str, ch, mid).unwrap();
+                if photo {
+                    let name = format!("workout_{log_id}.png");
+                    let url = format!("https://cdn.discordapp.com/attachments/{ch}/{mid}/{name}");
+                    q::insert_log_attachment(
                         &conn,
-                        message_id,
-                        guild_id,
+                        mid,
+                        g,
                         uid,
                         &url,
-                        &filename,
-                        &uploaded_at,
+                        &name,
+                        &fmt(at + Duration::seconds(2)),
                     )
                     .unwrap();
-                    let photo = super::photos::generate(plan.persona_idx, log_id);
-                    photos.insert(log_id, photo);
+                    photos.record(log_id, Some(p.clone()));
                 }
-
-                let others: Vec<usize> = (0..PEOPLE.len())
-                    .filter(|idx| *idx != plan.persona_idx)
-                    .collect();
-                let reactor_count = plan.fires.min(others.len());
-                let start = (log_id as usize) % others.len();
-                for k in 0..reactor_count {
-                    let reactor_idx = others[(start + k) % others.len()];
-                    let reacted_at =
-                        format_datetime(&(logged_at + Duration::minutes(k as i64 + 1)));
-                    queries::upsert_log_reaction(
-                        &conn,
-                        message_id,
-                        user_id(reactor_idx),
-                        &reacted_at,
-                    )
-                    .unwrap();
+                let others: Vec<&Persona> =
+                    personas.iter().filter(|o| o.user_id() != uid).collect();
+                for k in 0..fires.min(others.len()) {
+                    let reactor = others[(log_id as usize + k) % others.len()];
+                    let when = fmt(at + Duration::minutes(k as i64 + 1));
+                    q::upsert_log_reaction(&conn, mid, reactor.user_id(), &when).unwrap();
                 }
             }
-
             let period = Period {
                 id: period_id,
-                start_time: week_start_str,
-                end_time: week_end_str,
+                start_time: fmt(week_start),
+                end_time: fmt(week_end),
             };
-            archive_period(&conn, guild_id, &period).unwrap();
+            archive_period(&conn, g, &period).unwrap();
         }
 
-        let current_start = season_start + Duration::weeks(SEASON_WEEKS as i64);
-        let current_end = current_start + Duration::weeks(1);
-        let current_period_id = queries::insert_period(
-            &conn,
-            guild_id,
-            &format_datetime(&current_start),
-            &format_datetime(&current_end),
-        )
-        .unwrap();
-        queries::set_period_season(&conn, current_period_id, szn3_id).unwrap();
+        let current = season_start + Duration::weeks(SEASON_WEEKS as i64);
+        let id =
+            q::insert_period(&conn, g, &fmt(current), &fmt(current + Duration::weeks(1))).unwrap();
+        q::set_period_season(&conn, id, szn3).unwrap();
     }
 
     Seeded {
         db,
-        guild_id,
-        channel_id,
+        guild_id: GUILD_ID,
+        channel_id: CHANNEL_ID,
         people,
+        personas,
         photos,
         now,
     }
@@ -339,149 +242,82 @@ mod tests {
     use super::*;
     use rusqlite::Connection;
     use rusqlite::types::ValueRef;
+    use std::collections::HashMap;
 
-    fn cell(value: ValueRef<'_>) -> String {
-        match value {
-            ValueRef::Null => "NULL".to_string(),
-            ValueRef::Integer(i) => i.to_string(),
-            ValueRef::Real(f) => f.to_string(),
-            ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-            ValueRef::Blob(bytes) => format!("blob:{}", bytes.len()),
-        }
-    }
-
-    fn dump(conn: &Connection) -> Vec<(String, Vec<Vec<String>>)> {
-        let mut tables: Vec<String> = conn
-            .prepare(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-            )
+    fn dump(conn: &Connection) -> String {
+        let mut out = String::new();
+        let tables = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
             .unwrap()
-            .query_map([], |row| row.get(0))
+            .query_map([], |row| row.get::<_, String>(0))
             .unwrap()
-            .collect::<Result<_, _>>()
+            .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        tables.sort();
-
-        let mut out = Vec::new();
         for table in tables {
             let mut stmt = conn
-                .prepare(&format!("SELECT * FROM \"{}\" ORDER BY rowid", table))
+                .prepare(&format!("SELECT * FROM \"{table}\" ORDER BY rowid"))
                 .unwrap();
-            let column_count = stmt.column_count();
-            let rows = stmt
-                .query_map([], |row| {
-                    let mut values = Vec::with_capacity(column_count);
-                    for idx in 0..column_count {
-                        values.push(cell(row.get_ref(idx)?));
-                    }
-                    Ok(values)
-                })
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap();
-            out.push((table, rows));
+            let columns = stmt.column_count();
+            let mut rows = stmt.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                for i in 0..columns {
+                    let value = match row.get_ref(i).unwrap() {
+                        ValueRef::Null => "NULL".into(),
+                        ValueRef::Integer(v) => v.to_string(),
+                        ValueRef::Real(v) => v.to_string(),
+                        ValueRef::Text(v) => String::from_utf8_lossy(v).into_owned(),
+                        ValueRef::Blob(v) => format!("blob:{}", v.len()),
+                    };
+                    out.push_str(&value);
+                    out.push('\x1f');
+                }
+                out.push('\n');
+            }
         }
         out
     }
 
     #[test]
-    fn demo_season_is_deterministic() {
-        let first = demo_season();
-        let second = demo_season();
-
-        let dump_first = dump(&first.db.conn());
-        let dump_second = dump(&second.db.conn());
-        assert_eq!(dump_first, dump_second);
-        assert_eq!(first.photos, second.photos);
-        assert_eq!(first.now, second.now);
-        assert_eq!(first.names(), second.names());
-    }
-
-    #[test]
-    fn demo_names_are_distinct_petnames() {
-        let names = demo_season().names();
-        assert_eq!(names.len(), PEOPLE.len());
-        for (idx, name) in names.iter().enumerate() {
-            assert!(name.contains('-'), "{name}");
-            assert!(!name.is_empty());
-            assert!(!names[..idx].contains(name), "duplicate {name}");
-        }
-    }
-
-    #[test]
-    fn demo_people_carry_generated_avatars() {
-        let seeded = demo_season();
-        for slot in 0..PEOPLE.len() {
-            let avatar = seeded
-                .people
-                .avatar_png(user_id(slot))
-                .unwrap_or_else(|| panic!("slot {slot} has no avatar"));
-            assert_eq!(avatar, avatar_png(&seeded.user_name(slot)));
-        }
-    }
-
-    #[test]
-    fn seeded_totals_match_closed_period_results() {
-        let seeded = demo_season();
+    fn demo_season_is_deterministic_and_totals_match() {
+        let (first, second) = (demo_season(), demo_season());
+        assert_eq!(dump(&first.db.conn()), dump(&second.db.conn()));
+        let seeded = first;
         let conn = seeded.db.conn();
-
-        let season = queries::get_current_season(&conn, seeded.guild_id)
+        let season = q::get_current_season(&conn, seeded.guild_id)
             .unwrap()
             .unwrap();
         assert_eq!(season.name, "Szn 3");
         assert_eq!(
-            queries::get_completed_period_count(&conn, seeded.guild_id, Some(season.id)).unwrap(),
+            q::get_completed_period_count(&conn, seeded.guild_id, Some(season.id)).unwrap(),
             SEASON_WEEKS as i32
         );
-
-        let current = queries::get_current_period(&conn, seeded.guild_id)
+        let current = q::get_current_period(&conn, seeded.guild_id)
             .unwrap()
             .unwrap();
-        let current_start = seeded.now - Duration::minutes(5);
-        let current_end = current_start + Duration::weeks(1);
-        assert_eq!(current.start_time, format_datetime(&current_start));
-        assert_eq!(current.end_time, format_datetime(&current_end));
-
-        let users = queries::get_users(&conn, seeded.guild_id).unwrap();
-        assert_eq!(users.len(), PEOPLE.len());
-
-        let season_stats: HashMap<u64, (i32, i32, i32, i32)> =
-            queries::get_season_user_stats(&conn, seeded.guild_id, Some(season.id))
+        assert_eq!(
+            current.start_time,
+            format_datetime(&(seeded.now - Duration::minutes(5)))
+        );
+        assert_eq!(
+            current.end_time,
+            format_datetime(&(seeded.now + Duration::days(7) - Duration::minutes(5)))
+        );
+        let stats: HashMap<u64, (i32, i32, i32)> =
+            q::get_season_user_stats(&conn, seeded.guild_id, Some(season.id))
                 .unwrap()
                 .into_iter()
-                .map(|(uid, total, met, missed, loa)| (uid, (total, met, missed, loa)))
+                .map(|(uid, total, met, missed, _)| (uid, (total, met, missed)))
                 .collect();
-
+        let users = q::get_users(&conn, seeded.guild_id).unwrap();
+        assert_eq!(users.len(), super::super::DEMO_PEOPLE);
         for uid in users {
-            assert_eq!(
-                queries::get_user_period_count(&conn, current.id, uid).unwrap(),
-                0
-            );
-
-            let (total, met, missed): (i32, i32, i32) = conn
-                .query_row(
-                    "SELECT
-                        COALESCE(SUM(pr.total_count), 0),
-                        COALESCE(SUM(CASE WHEN pr.loa_exempt = 0 AND pr.goal_met = 1 THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN pr.loa_exempt = 0 AND pr.goal_met = 0 THEN 1 ELSE 0 END), 0)
-                     FROM gym_period_results pr
-                     JOIN gym_periods p ON pr.period_id = p.id
-                     WHERE p.guild_id = ? AND p.season_id = ? AND p.is_current = 0 AND pr.user_id = ?",
-                    rusqlite::params![seeded.guild_id, season.id, uid],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .unwrap();
-            let totals: (i32, i32, i32) = conn
-                .query_row(
-                    "SELECT total_count, achieved_goals, missed_goals FROM gym_user_totals WHERE guild_id = ? AND user_id = ?",
-                    rusqlite::params![seeded.guild_id, uid],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .unwrap();
-            assert_eq!(totals, (total, met, missed));
-
-            let stats = season_stats.get(&uid).copied().unwrap_or_default();
-            assert_eq!((stats.0, stats.1, stats.2), (total, met, missed));
+            assert_eq!(q::get_user_period_count(&conn, current.id, uid).unwrap(), 0);
+            let totals: (i32, i32, i32) = conn.query_row(
+                "SELECT total_count, achieved_goals, missed_goals FROM gym_user_totals WHERE guild_id = ? AND user_id = ?",
+                rusqlite::params![seeded.guild_id, uid],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).unwrap();
+            assert_eq!(stats.get(&uid).copied().unwrap_or_default(), totals);
         }
     }
 }

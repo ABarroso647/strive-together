@@ -2,34 +2,49 @@ use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 
 use crate::Error;
-use crate::core::{File, People, Post};
+use crate::core::{People, Post};
 use crate::db::Database;
 use crate::db::gym::models::{GuildConfig, Period};
-use crate::db::gym::queries;
+use crate::db::gym::queries as q;
 use crate::images::gym::{season, summary};
-use crate::util::time::{format_datetime, get_period_start_time, parse_datetime, period_end_after};
+use crate::util::time::{
+    format_datetime, get_period_start_time, parse_datetime, period_end_after, short_date_str,
+};
+
+/// Where the period after a rollover starts.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum PeriodStart {
+    /// Starts 7 days before its end.
+    #[default]
+    Natural,
+    /// Starts at this time (an extra-long week).
+    At(DateTime<Utc>),
+}
+
+/// Which season the period after a rollover belongs to.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum SeasonAssignment {
+    /// Keeps the current season.
+    #[default]
+    Current,
+    /// Leaves the new period unassigned.
+    Unassigned,
+    /// Assigns a specific season.
+    Season(i64),
+}
 
 /// Where the period after a rollover starts and which season it belongs to.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NextPeriod {
-    /// `None` starts it 7 days before its end; `Some(t)` starts it at `t` (an extra-long week).
-    pub start: Option<DateTime<Utc>>,
-    /// `None` assigns the current season, `Some(None)` leaves it unassigned, `Some(Some(id))` assigns season `id`.
-    pub season: Option<Option<i64>>,
-}
-
-fn format_short_date(dt_str: &str) -> String {
-    match parse_datetime(dt_str) {
-        Ok(dt) => dt.format("%b %-d").to_string(),
-        Err(_) => dt_str[..10].to_string(),
-    }
+    pub start: PeriodStart,
+    pub season: SeasonAssignment,
 }
 
 /// Started guilds whose current period has ended by `now`.
 pub fn due(conn: &Connection, now: DateTime<Utc>) -> Result<Vec<(GuildConfig, Period)>, Error> {
     let mut to_process = Vec::new();
-    for guild in queries::get_started_guilds(conn)? {
-        if let Some(period) = queries::get_current_period(conn, guild.guild_id)?
+    for guild in q::get_started_guilds(conn)? {
+        if let Some(period) = q::get_current_period(conn, guild.guild_id)?
             && let Ok(end_time) = parse_datetime(&period.end_time)
             && now >= end_time
         {
@@ -45,21 +60,20 @@ pub fn archive_period(
     guild_id: u64,
     period: &Period,
 ) -> Result<Vec<u64>, Error> {
-    let user_ids = queries::get_users(conn, guild_id)?;
+    let user_ids = q::get_users(conn, guild_id)?;
     let mut users_data = Vec::new();
     for user_id in user_ids {
-        let total = queries::get_user_period_count(conn, period.id, user_id)?;
-        let type_counts = queries::get_user_period_type_counts(conn, period.id, user_id)?;
-        let goal_met = queries::evaluate_goal_met(conn, guild_id, user_id, period.id)?;
+        let total = q::get_user_period_count(conn, period.id, user_id)?;
+        let type_counts = q::get_user_period_type_counts(conn, period.id, user_id)?;
+        let goal_met = q::evaluate_goal_met(conn, guild_id, user_id, period.id)?;
         users_data.push((user_id, total, goal_met, type_counts));
     }
 
     for (user_id, total, goal_met, type_counts) in &users_data {
         let on_loa =
-            queries::get_active_loa_for_user(conn, guild_id, *user_id, &period.start_time)?
-                .is_some();
+            q::get_active_loa_for_user(conn, guild_id, *user_id, &period.start_time)?.is_some();
 
-        queries::insert_period_result(
+        q::insert_period_result(
             conn,
             period.id,
             *user_id,
@@ -70,11 +84,11 @@ pub fn archive_period(
         let mut type_counts: Vec<_> = type_counts.iter().collect();
         type_counts.sort_by(|a, b| a.0.cmp(b.0));
         for (activity_type, count) in &type_counts {
-            queries::insert_period_type_count(conn, period.id, *user_id, activity_type, **count)?;
+            q::insert_period_type_count(conn, period.id, *user_id, activity_type, **count)?;
         }
         let achieved_delta = if !on_loa && *goal_met { 1 } else { 0 };
         let missed_delta = if !on_loa && !*goal_met { 1 } else { 0 };
-        queries::update_user_totals(
+        q::update_user_totals(
             conn,
             guild_id,
             *user_id,
@@ -83,11 +97,11 @@ pub fn archive_period(
             missed_delta,
         )?;
         for (activity_type, count) in &type_counts {
-            queries::increment_user_type_total(conn, guild_id, *user_id, activity_type, **count)?;
+            q::increment_user_type_total(conn, guild_id, *user_id, activity_type, **count)?;
         }
     }
 
-    queries::close_current_period(conn, guild_id)?;
+    q::close_current_period(conn, guild_id)?;
     Ok(users_data.into_iter().map(|(uid, ..)| uid).collect())
 }
 
@@ -104,39 +118,37 @@ pub fn rollover_period(
 
     let user_ids = {
         let conn = db.conn();
-        archive_period(&conn, guild_id, period)?
-    };
-
-    {
-        let conn = db.conn();
-
+        let user_ids = archive_period(&conn, guild_id, period)?;
         let end = period_end_after(now, guild_config.rollover_hour);
-        let start = next.start.unwrap_or_else(|| get_period_start_time(&end));
-        let new_period_id = queries::insert_period(
+        let start = match next.start {
+            PeriodStart::Natural => get_period_start_time(&end),
+            PeriodStart::At(time) => time,
+        };
+        let new_period_id = q::insert_period(
             &conn,
             guild_id,
             &format_datetime(&start),
             &format_datetime(&end),
         )?;
-
         match next.season {
-            None => {
-                if let Some(season) = queries::get_current_season(&conn, guild_id)? {
-                    queries::set_period_season(&conn, new_period_id, season.id)?;
+            SeasonAssignment::Current => {
+                if let Some(season) = q::get_current_season(&conn, guild_id)? {
+                    q::set_period_season(&conn, new_period_id, season.id)?;
                 }
             }
-            Some(None) => {}
-            Some(Some(season_id)) => {
-                queries::set_period_season(&conn, new_period_id, season_id)?;
+            SeasonAssignment::Unassigned => {}
+            SeasonAssignment::Season(season_id) => {
+                q::set_period_season(&conn, new_period_id, season_id)?;
             }
         }
-    }
+        user_ids
+    };
 
-    let period_start = format_short_date(&period.start_time);
-    let period_end = format_short_date(&period.end_time);
+    let period_start = short_date_str(&period.start_time);
+    let period_end = short_date_str(&period.end_time);
     let season_name = {
         let conn = db.conn();
-        queries::get_current_season(&conn, guild_id)?
+        q::get_current_season(&conn, guild_id)?
             .map(|s| s.name)
             .unwrap_or_else(|| "Season".to_string())
     };
@@ -161,31 +173,22 @@ pub fn rollover_period(
         }
     };
 
-    let mentions = user_ids
-        .iter()
-        .map(|uid| format!("<@{}>", uid))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut posts = vec![Post {
-        content: format!(
+    let mut posts = vec![Post::with_file(
+        format!(
             "**Weekly Summary — {} to {}**\n{}",
-            period_start, period_end, mentions
+            period_start,
+            period_end,
+            crate::util::mention::join_space(&user_ids)
         ),
-        files: vec![File {
-            name: "weekly_summary.png".to_string(),
-            bytes: summary_png,
-        }],
-        react_with: Vec::new(),
-    }];
+        "weekly_summary.png",
+        summary_png,
+    )];
     if let Some(bytes) = season_png {
-        posts.push(Post {
-            content: format!("**{} Stats — totals through {}**", season_name, period_end),
-            files: vec![File {
-                name: "season_stats.png".to_string(),
-                bytes,
-            }],
-            react_with: Vec::new(),
-        });
+        posts.push(Post::with_file(
+            format!("**{} Stats — totals through {}**", season_name, period_end),
+            "season_stats.png",
+            bytes,
+        ));
     }
     Ok(posts)
 }

@@ -1,8 +1,15 @@
-mod actions;
 mod people;
 mod photos;
 mod scenarios;
 pub mod seed;
+
+pub use people::Persona;
+pub use photos::Photos;
+
+/// Seed used by the showcase scenarios and [`Sim::demo`].
+pub const DEMO_SEED: u64 = 0x5EED_2026;
+/// Number of generated people used by the showcase scenarios.
+pub const DEMO_PEOPLE: usize = 7;
 
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 
@@ -10,17 +17,18 @@ use crate::Error;
 use crate::core::log::Photo;
 use crate::core::rollover::{self, NextPeriod};
 use crate::core::{self, File, Post, reactions, season};
-use crate::db::gym::queries;
 use crate::util::time::parse_datetime;
 use seed::Seeded;
 
 #[derive(Debug, Clone, PartialEq)]
+/// Who produced a post.
 pub enum Author {
     Bot,
     User(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
+/// One thing that happens in the simulated channel.
 pub enum Event {
     Command {
         user: String,
@@ -44,24 +52,28 @@ pub enum Event {
     Clock(DateTime<Utc>),
 }
 
+/// Drives a simulated channel; the terminal player consumes its events.
 pub trait Driver {
+    /// Display names of the seeded people.
     fn users(&self) -> Vec<String>;
+    /// The simulated clock.
     fn now(&self) -> DateTime<Utc>;
+    /// Every event so far, in order.
     fn history(&self) -> &[Event];
     /// Display name for a registered user id, "gym-tracker" for the sim's channel id.
     fn mention(&self, id: u64) -> Option<String>;
-    /// Runs one typed line as `user` and returns the new events. Lines:
-    /// slash commands as typed in Discord ("/gym log push", "/gym season end"),
-    /// "/react 🔥 <post_id>", "/unreact 🔥 <post_id>", "/time +7d" | "/time 2026-12-20T12:00" (runs due rollovers).
+    /// Runs one slash command, `/react`, `/unreact` or `/time` as `user` and returns the new events.
     fn run_line(&mut self, user: &str, line: &str) -> Vec<Event>;
 }
 
+/// A named scripted Sim run.
 pub struct Scenario {
     pub name: &'static str,
     pub about: &'static str,
     pub build: fn() -> Box<dyn Driver>,
 }
 
+/// All built-in showcase scenarios.
 pub fn scenarios() -> Vec<Scenario> {
     scenarios::all()
 }
@@ -72,20 +84,17 @@ const NO_RESPONSE: &str = "The application did not respond";
 
 enum GymCommand {
     Log {
-        activity_type: String,
+        activity: String,
         others: Vec<u64>,
         image: Option<String>,
-    },
-    LogPast {
-        activity_type: String,
-        weeks_ago: i32,
-        others: Vec<u64>,
+        weeks_ago: Option<i32>,
     },
     SeasonNew,
     SeasonEnd,
     SeasonList,
 }
 
+#[derive(Default)]
 struct Args {
     positional: Vec<String>,
     options: Vec<(String, String)>,
@@ -93,8 +102,7 @@ struct Args {
 
 impl Args {
     fn parse(tokens: &[&str]) -> Self {
-        let mut positional = Vec::new();
-        let mut options = Vec::new();
+        let (mut positional, mut options) = (Vec::new(), Vec::new());
         let mut iter = tokens.iter();
         while let Some(token) = iter.next() {
             match token.split_once(':') {
@@ -116,22 +124,32 @@ impl Args {
     }
 
     fn only(&self, allowed: &[&str]) -> Result<(), String> {
-        match self
-            .options
+        self.options
             .iter()
             .find(|(key, _)| !allowed.contains(&key.as_str()))
-        {
-            Some((key, _)) => Err(format!("Unknown option `{}`.", key)),
-            None => Ok(()),
-        }
+            .map_or(Ok(()), |(key, _)| Err(format!("Unknown option `{key}`.")))
     }
 
-    fn option(&self, key: &str) -> Option<&str> {
+    fn get(&self, key: &str) -> Option<&str> {
         self.options
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
     }
+
+    fn activity(&self) -> Result<String, String> {
+        self.get("activity_type")
+            .map(str::to_string)
+            .or_else(|| self.positional.last().cloned())
+            .ok_or_else(|| "Missing activity_type.".to_string())
+    }
+}
+
+#[derive(PartialEq)]
+struct Reaction {
+    post_id: usize,
+    user: String,
+    emoji: String,
 }
 
 /// Plays the bot's core logic on a seeded database with a frozen clock, as if in one Discord channel.
@@ -140,33 +158,49 @@ pub struct Sim {
     admins: Vec<u64>,
     history: Vec<Event>,
     post_count: usize,
-    reactions: Vec<(usize, String, String)>,
+    reactions: Vec<Reaction>,
 }
 
 impl Sim {
-    /// `admins` are display names allowed to run admin-only commands.
-    pub fn new(seeded: Seeded, admins: &[&str]) -> Self {
+    /// Builds a sim with `people_count` people generated from `seed`; `admins` are person indices.
+    pub fn new(seed: u64, people_count: usize, admins: &[usize]) -> Self {
+        let seeded = seed::demo_season_with(seed, people_count);
+        let admins = admins
+            .iter()
+            .filter_map(|&i| seeded.personas.get(i).map(Persona::user_id))
+            .collect();
         let now = seeded.now;
-        let mut sim = Self {
+        Self {
             seeded,
-            admins: Vec::new(),
+            admins,
             history: vec![Event::Clock(now)],
             post_count: 0,
             reactions: Vec::new(),
-        };
-        sim.admins = admins.iter().filter_map(|name| sim.user_id(name)).collect();
-        sim
+        }
     }
 
-    fn registered(&self) -> Vec<u64> {
-        queries::get_users(&self.seeded.db.conn(), self.seeded.guild_id).unwrap_or_default()
+    /// Builds the default demo sim: [`DEMO_SEED`] and [`DEMO_PEOPLE`] with person 0 as admin.
+    pub fn demo() -> Self {
+        Self::new(DEMO_SEED, DEMO_PEOPLE, &[0])
+    }
+
+    /// The generated people in seed order.
+    pub fn cast(&self) -> &[Persona] {
+        &self.seeded.personas
+    }
+
+    /// Seeded database and metadata for invariant checks.
+    pub fn seeded(&self) -> &Seeded {
+        &self.seeded
     }
 
     fn user_id(&self, name: &str) -> Option<u64> {
         let name = name.trim_start_matches('@');
-        self.registered()
-            .into_iter()
-            .find(|id| self.seeded.people.name(*id).eq_ignore_ascii_case(name))
+        self.seeded
+            .personas
+            .iter()
+            .find(|p| p.name().eq_ignore_ascii_case(name))
+            .map(Persona::user_id)
     }
 
     fn message_id(post_id: usize) -> u64 {
@@ -203,65 +237,40 @@ impl Sim {
         }
     }
 
-    fn reply(content: String) -> Post {
-        Post {
-            content,
-            files: Vec::new(),
-            react_with: Vec::new(),
-        }
-    }
-
     fn time_command(&mut self, user: &str, arg: Option<&str>) {
         let now = self.seeded.now;
-        let target = match arg.and_then(|arg| parse_time(arg, now)) {
-            Some(target) => target,
-            None => {
-                return self.ephemeral(
-                    user,
-                    format!(
-                        "Usage: /time +7d | +3h | +30m | {}",
-                        now.format("%Y-%m-%dT%H:%M")
-                    ),
-                );
-            }
+        let Some(target) = arg.and_then(|arg| parse_time(arg, now)) else {
+            let usage = format!(
+                "Usage: /time +7d | +3h | +30m | {}",
+                now.format("%Y-%m-%dT%H:%M")
+            );
+            return self.ephemeral(user, usage);
         };
         if target < now {
             return self.ephemeral(user, "Time only moves forward.");
         }
-
         loop {
-            let due = {
-                let conn = self.seeded.db.conn();
-                rollover::due(&conn, target)
-            };
+            let due = rollover::due(&self.seeded.db.conn(), target);
             let next = match due {
                 Ok(due) => due
                     .into_iter()
-                    .filter_map(|(config, period)| {
-                        let end = parse_datetime(&period.end_time).ok()?;
-                        Some((end, config, period))
-                    })
+                    .filter_map(|(c, p)| Some((parse_datetime(&p.end_time).ok()?, c, p)))
                     .min_by_key(|(end, _, _)| *end),
                 Err(e) => return self.ephemeral(user, core::error_message(&e)),
             };
-            let Some((at, config, period)) = next else {
-                break;
-            };
+            let Some((at, c, period)) = next else { break };
             let at = at.max(self.seeded.now);
             self.clock(at);
-            let rolled = rollover::rollover_period(
+            match rollover::rollover_period(
                 &self.seeded.db,
-                &config,
+                &c,
                 &period,
                 &self.seeded.people,
                 at,
                 NextPeriod::default(),
-            );
-            match rolled {
-                Ok(posts) => posts.into_iter().for_each(|post| self.post(post)),
-                Err(e) => {
-                    return self.ephemeral(user, format!("Rollover failed: {}", e));
-                }
+            ) {
+                Ok(posts) => posts.into_iter().for_each(|p| self.post(p)),
+                Err(e) => return self.ephemeral(user, format!("Rollover failed: {e}")),
             }
         }
         self.clock(target);
@@ -269,22 +278,25 @@ impl Sim {
 
     fn react_command(&mut self, user: &str, user_id: u64, args: &[&str], added: bool) {
         let (emoji, post_id) = match args {
-            [emoji, post_id] => match post_id.trim_start_matches('#').parse::<usize>() {
-                Ok(post_id) => (emoji.to_string(), post_id),
+            [emoji, post] => match post.trim_start_matches('#').parse::<usize>() {
+                Ok(id) => (emoji.to_string(), id),
                 Err(_) => return self.ephemeral(user, "Usage: /react 🔥 <post_id>"),
             },
             _ => return self.ephemeral(user, "Usage: /react 🔥 <post_id>"),
         };
         if post_id == 0 || post_id > self.post_count {
-            return self.ephemeral(user, format!("No post #{}.", post_id));
+            return self.ephemeral(user, format!("No post #{post_id}."));
         }
-
-        let key = (post_id, user.to_string(), emoji.clone());
-        let existing = self.reactions.iter().position(|r| *r == key);
-        match (added, existing) {
+        let key = Reaction {
+            post_id,
+            user: user.to_string(),
+            emoji: emoji.clone(),
+        };
+        let idx = self.reactions.iter().position(|r| *r == key);
+        match (added, idx) {
             (true, None) => self.reactions.push(key),
-            (false, Some(idx)) => {
-                self.reactions.remove(idx);
+            (false, Some(i)) => {
+                self.reactions.remove(i);
             }
             _ => return,
         }
@@ -294,14 +306,13 @@ impl Sim {
             post_id,
             added,
         });
-
-        let message_id = Self::message_id(post_id);
         let recorded = {
             let conn = self.seeded.db.conn();
+            let id = Self::message_id(post_id);
             if added {
-                reactions::add(&conn, message_id, user_id, &emoji, self.seeded.now)
+                reactions::add(&conn, id, user_id, &emoji, self.seeded.now)
             } else {
-                reactions::remove(&conn, message_id, user_id, &emoji)
+                reactions::remove(&conn, id, user_id, &emoji)
             }
         };
         if let Err(e) = recorded {
@@ -310,53 +321,45 @@ impl Sim {
     }
 
     fn parse_gym(&self, tokens: &[&str]) -> Result<GymCommand, String> {
-        let users = |args: &Args| -> Result<Vec<u64>, String> {
+        let users = |a: &Args| -> Result<Vec<u64>, String> {
             ["user2", "user3"]
                 .iter()
-                .filter_map(|key| args.option(key))
+                .filter_map(|k| a.get(k))
                 .map(|name| {
                     self.user_id(name)
-                        .ok_or_else(|| format!("No user named {}.", name))
+                        .ok_or_else(|| format!("No user named {name}."))
                 })
                 .collect()
         };
         match tokens {
             ["log", rest @ ..] => {
-                let args = Args::parse(rest);
-                args.only(&["group", "activity_type", "user2", "user3", "image"])?;
-                let activity_type = args
-                    .option("activity_type")
-                    .map(str::to_string)
-                    .or_else(|| args.positional.last().cloned())
-                    .ok_or("Missing activity_type.")?;
+                let a = Args::parse(rest);
+                a.only(&["group", "activity_type", "user2", "user3", "image"])?;
                 Ok(GymCommand::Log {
-                    activity_type,
-                    others: users(&args)?,
-                    image: args.option("image").map(str::to_string),
+                    activity: a.activity()?,
+                    others: users(&a)?,
+                    image: a.get("image").map(str::to_string),
+                    weeks_ago: None,
                 })
             }
             ["log_past", rest @ ..] => {
-                let args = Args::parse(rest);
-                args.only(&["group", "activity_type", "weeks_ago", "user2", "user3"])?;
-                let mut positional = args.positional.clone();
-                let weeks_ago = match args.option("weeks_ago") {
-                    Some(weeks) => weeks.to_string(),
-                    None => positional.pop().ok_or("Missing weeks_ago.")?,
-                };
-                let weeks_ago = weeks_ago
+                let mut a = Args::parse(rest);
+                a.only(&["group", "activity_type", "weeks_ago", "user2", "user3"])?;
+                let raw = a
+                    .get("weeks_ago")
+                    .map(str::to_string)
+                    .or_else(|| a.positional.pop())
+                    .ok_or("Missing weeks_ago.")?;
+                let weeks = raw
                     .parse::<i32>()
                     .ok()
                     .filter(|w| (1..=12).contains(w))
                     .ok_or("weeks_ago must be a number from 1 to 12.")?;
-                let activity_type = args
-                    .option("activity_type")
-                    .map(str::to_string)
-                    .or_else(|| positional.last().cloned())
-                    .ok_or("Missing activity_type.")?;
-                Ok(GymCommand::LogPast {
-                    activity_type,
-                    weeks_ago,
-                    others: users(&args)?,
+                Ok(GymCommand::Log {
+                    activity: a.activity()?,
+                    others: users(&a)?,
+                    image: None,
+                    weeks_ago: Some(weeks),
                 })
             }
             ["season", sub, rest @ ..] => {
@@ -365,7 +368,7 @@ impl Sim {
                     "new" => Ok(GymCommand::SeasonNew),
                     "end" => Ok(GymCommand::SeasonEnd),
                     "list" => Ok(GymCommand::SeasonList),
-                    _ => Err(format!("Unknown command /gym season {}.", sub)),
+                    _ => Err(format!("Unknown command /gym season {sub}.")),
                 }
             }
             _ => Err(format!("Unknown command /gym {}.", tokens.join(" "))),
@@ -373,74 +376,83 @@ impl Sim {
     }
 
     fn execute_gym(&mut self, user: &str, user_id: u64, command: GymCommand) {
-        match command {
-            GymCommand::SeasonNew | GymCommand::SeasonEnd if !self.admins.contains(&user_id) => {
-                self.ephemeral(user, NO_RESPONSE);
-            }
-            command => {
-                if let Err(e) = self.run_gym(user_id, command) {
-                    self.ephemeral(user, core::error_message(&e));
-                }
-            }
+        if matches!(command, GymCommand::SeasonNew | GymCommand::SeasonEnd)
+            && !self.admins.contains(&user_id)
+        {
+            return self.ephemeral(user, NO_RESPONSE);
+        }
+        if let Err(e) = self.run_gym(user_id, command) {
+            self.ephemeral(user, core::error_message(&e));
         }
     }
 
     fn run_gym(&mut self, user_id: u64, command: GymCommand) -> Result<(), Error> {
-        let guild_id = self.seeded.guild_id;
-        let channel_id = self.seeded.channel_id;
-        let now = self.seeded.now;
+        let (g, ch, now) = (
+            self.seeded.guild_id,
+            self.seeded.channel_id,
+            self.seeded.now,
+        );
         match command {
             GymCommand::Log {
-                activity_type,
+                activity,
+                others,
+                image: _,
+                weeks_ago: Some(weeks_ago),
+            } => {
+                let reply = {
+                    let conn = self.seeded.db.conn();
+                    core::log::log_past(&conn, g, user_id, &others, &activity, weeks_ago, now)?
+                };
+                self.post(Post::text(reply));
+            }
+            GymCommand::Log {
+                activity,
                 others,
                 image,
+                weeks_ago: None,
             } => {
-                let post_id = self.post_count + 1;
-                let message_id = Self::message_id(post_id);
+                let mid = Self::message_id(self.post_count + 1);
                 let photo = image.map(|name| {
                     let filename = if name.ends_with(".png") {
                         name
                     } else {
-                        format!("{}.png", name)
+                        format!("{name}.png")
                     };
-                    let url = format!(
-                        "https://cdn.discordapp.com/attachments/{}/{}/{}",
-                        channel_id, message_id, filename
-                    );
-                    (url, filename)
+                    (
+                        format!("https://cdn.discordapp.com/attachments/{ch}/{mid}/{filename}"),
+                        filename,
+                    )
                 });
-                let photo_ref = photo
-                    .as_ref()
-                    .map(|(url, filename)| Photo { url, filename });
-
+                let pr = photo.as_ref().map(|(url, name)| Photo {
+                    url,
+                    filename: name,
+                });
                 let logged = {
                     let conn = self.seeded.db.conn();
                     let logged = core::log::log(
                         &conn,
-                        guild_id,
+                        g,
                         user_id,
                         &others,
-                        &activity_type,
-                        photo_ref.as_ref().map(|p| p.url),
+                        &activity,
+                        pr.as_ref().map(|p| p.url),
                         now,
                     )?;
                     core::log::record_message(
                         &conn,
-                        guild_id,
+                        g,
                         user_id,
                         &logged,
-                        channel_id,
-                        message_id,
-                        photo_ref.as_ref(),
+                        ch,
+                        mid,
+                        pr.as_ref(),
                         now,
                     );
                     logged
                 };
-
                 let mut post = logged.post;
-                if let (Some((_, filename)), Some(log_id)) = (photo, logged.log_ids.first()) {
-                    let bytes = seed::photo_for(logged.users[0], *log_id);
-                    self.seeded.photos.insert(*log_id, bytes.clone());
+                if let (Some((_, filename)), Some(&log_id)) = (photo, logged.log_ids.first()) {
+                    let bytes = self.seeded.photo_for(logged.users[0], log_id);
                     post.files.push(File {
                         name: filename,
                         bytes,
@@ -448,51 +460,22 @@ impl Sim {
                 }
                 self.post(post);
             }
-            GymCommand::LogPast {
-                activity_type,
-                weeks_ago,
-                others,
-            } => {
-                let reply = {
-                    let conn = self.seeded.db.conn();
-                    core::log::log_past(
-                        &conn,
-                        guild_id,
-                        user_id,
-                        &others,
-                        &activity_type,
-                        weeks_ago,
-                        now,
-                    )?
-                };
-                self.post(Self::reply(reply));
-            }
             GymCommand::SeasonNew => {
-                let reply = {
-                    let conn = self.seeded.db.conn();
-                    season::new(&conn, guild_id, user_id, now)?
-                };
-                self.post(Self::reply(reply));
+                let reply = season::new(&self.seeded.db.conn(), g, user_id, now)?;
+                self.post(Post::text(reply));
             }
             GymCommand::SeasonEnd => {
-                let ending = {
-                    let conn = self.seeded.db.conn();
-                    season::prepare_end(&conn, guild_id)?
-                };
+                let ending = season::prepare_end(&self.seeded.db.conn(), g)?;
                 let posts = season::final_week(&self.seeded.db, &ending, &self.seeded.people, now)?;
-                let reply = {
-                    let conn = self.seeded.db.conn();
-                    season::close(&conn, user_id, &ending, now)?
-                };
-                self.post(Self::reply(reply));
-                posts.into_iter().for_each(|post| self.post(post));
+                let reply = season::close(&self.seeded.db.conn(), user_id, &ending, now)?;
+                for post in posts {
+                    self.post(post);
+                }
+                self.post(Post::text(reply));
             }
             GymCommand::SeasonList => {
-                let reply = {
-                    let conn = self.seeded.db.conn();
-                    season::list(&conn, guild_id)?
-                };
-                self.post(Self::reply(reply));
+                let reply = season::list(&self.seeded.db.conn(), g)?;
+                self.post(Post::text(reply));
             }
         }
         Ok(())
@@ -501,12 +484,12 @@ impl Sim {
 
 fn parse_time(arg: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     if let Some(offset) = arg.strip_prefix('+') {
-        let delta = if let Some(days) = offset.strip_suffix('d') {
-            TimeDelta::try_days(days.parse().ok()?)
-        } else if let Some(hours) = offset.strip_suffix('h') {
-            TimeDelta::try_hours(hours.parse().ok()?)
-        } else if let Some(minutes) = offset.strip_suffix('m') {
-            TimeDelta::try_minutes(minutes.parse().ok()?)
+        let delta = if let Some(d) = offset.strip_suffix('d') {
+            TimeDelta::try_days(d.parse().ok()?)
+        } else if let Some(h) = offset.strip_suffix('h') {
+            TimeDelta::try_hours(h.parse().ok()?)
+        } else if let Some(m) = offset.strip_suffix('m') {
+            TimeDelta::try_minutes(m.parse().ok()?)
         } else {
             None
         }?;
@@ -514,15 +497,16 @@ fn parse_time(arg: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     }
     ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"]
         .iter()
-        .find_map(|format| NaiveDateTime::parse_from_str(arg, format).ok())
-        .map(|naive| naive.and_utc())
+        .find_map(|f| NaiveDateTime::parse_from_str(arg, f).ok())
+        .map(|n| n.and_utc())
 }
 
 impl Driver for Sim {
     fn users(&self) -> Vec<String> {
-        self.registered()
-            .into_iter()
-            .map(|id| self.seeded.people.name(id))
+        self.seeded
+            .personas
+            .iter()
+            .map(|p| p.name().to_string())
             .collect()
     }
 
@@ -538,8 +522,9 @@ impl Driver for Sim {
         if id == self.seeded.channel_id {
             return Some(CHANNEL_NAME.to_string());
         }
-        self.registered()
-            .contains(&id)
+        self.seeded
+            .people
+            .contains(id)
             .then(|| self.seeded.people.name(id))
     }
 
@@ -547,29 +532,23 @@ impl Driver for Sim {
         let start = self.history.len();
         let line = line.trim();
         let tokens: Vec<&str> = line.split_whitespace().collect();
-
         match (self.user_id(user), tokens.split_first()) {
-            (None, _) => self.ephemeral(user, format!("No user named {}.", user)),
+            (None, _) => self.ephemeral(user, format!("No user named {user}.")),
             (Some(_), Some((&"/time", args))) => self.time_command(user, args.first().copied()),
-            (Some(user_id), Some((&"/react", args))) => {
-                self.react_command(user, user_id, args, true)
-            }
-            (Some(user_id), Some((&"/unreact", args))) => {
-                self.react_command(user, user_id, args, false)
-            }
-            (Some(user_id), Some((&"/gym", args))) => {
+            (Some(id), Some((&"/react", args))) => self.react_command(user, id, args, true),
+            (Some(id), Some((&"/unreact", args))) => self.react_command(user, id, args, false),
+            (Some(id), Some((&"/gym", args))) => {
                 self.command(user, line);
                 match self.parse_gym(args) {
                     Err(text) => self.ephemeral(user, text),
-                    Ok(command) => self.execute_gym(user, user_id, command),
+                    Ok(command) => self.execute_gym(user, id, command),
                 }
             }
             (Some(_), _) => {
                 self.command(user, line);
-                self.ephemeral(user, format!("Unknown command: {}", line))
+                self.ephemeral(user, format!("Unknown command: {line}"));
             }
         }
-
         self.history[start..].to_vec()
     }
 }

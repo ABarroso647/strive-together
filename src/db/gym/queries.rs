@@ -126,6 +126,24 @@ pub fn get_activity_types(
     Ok(types)
 }
 
+/// Inserts the default activity types and their groups for a newly set up guild.
+pub fn initialize_activity_defaults(
+    conn: &Connection,
+    guild_id: u64,
+) -> Result<(), rusqlite::Error> {
+    use crate::db::gym::schema::{DEFAULT_ACTIVITY_GROUPS, DEFAULT_ACTIVITY_TYPES};
+    for activity_type in DEFAULT_ACTIVITY_TYPES {
+        insert_activity_type(conn, guild_id, activity_type)?;
+    }
+    for (group, types) in DEFAULT_ACTIVITY_GROUPS {
+        let _ = insert_activity_group(conn, guild_id, group);
+        for activity_type in *types {
+            let _ = assign_type_to_group(conn, guild_id, activity_type, group);
+        }
+    }
+    Ok(())
+}
+
 pub fn insert_activity_type(
     conn: &Connection,
     guild_id: u64,
@@ -1691,16 +1709,10 @@ mod tests {
 
     #[test]
     fn known_users_cover_registered_and_current_season_departed() {
-        let db = Database::new(":memory:").unwrap();
-        db.init_schema().unwrap();
+        let (db, old_period) = crate::db::testing::configured_guild(&[(USER, 4), (11, 4)]);
         let conn = db.conn();
-        insert_guild_config(&conn, GUILD, 99).unwrap();
-        insert_user(&conn, GUILD, USER, 4).unwrap();
-        insert_user(&conn, GUILD, 11, 4).unwrap();
 
         let old_season = insert_season(&conn, GUILD, "Szn 1", "2025-01-01T00:00:00Z").unwrap();
-        let old_period =
-            insert_period(&conn, GUILD, "2025-01-05T12:00:00Z", "2025-01-12T12:00:00Z").unwrap();
         set_period_season(&conn, old_period, old_season).unwrap();
         insert_period_result(&conn, old_period, 30, 1, false, false).unwrap();
         close_current_period(&conn, GUILD).unwrap();

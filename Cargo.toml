@@ -5,6 +5,18 @@ edition = "2024"
 description = "A Discord bot for tracking gym workouts"
 authors = ["Adam Barroso"]
 
+[features]
+default = []
+sim = [
+  "dep:petname",
+  "dep:rand",
+  "dep:dicebear-core",
+  "dep:dicebear-styles",
+  "dep:noise",
+  "dep:imageproc",
+  "dep:image",
+]
+
 [dependencies]
 # Discord
 poise = "0.6"
@@ -28,7 +40,7 @@ chrono-tz = "0.10"
 resvg = "0.44"
 usvg = "0.44"
 tiny-skia = "0.11"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 
 # Logging
 tracing = "0.1"
@@ -42,7 +54,9 @@ thiserror = "2"
 anyhow = "1"
 
 # Sim scenarios
-petname = { version = "3.2", default-features = false, features = ["default-words"] }
-rand = { version = "0.10", default-features = false, features = ["std", "std_rng"] }
-dicebear-core = "11.2.1"
-dicebear-styles = { version = "11.2.1", features = ["notionists"] }
+petname = { version = "3.2", default-features = false, features = ["default-words"], optional = true }
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng"], optional = true }
+dicebear-core = { version = "11.2.1", optional = true }
+dicebear-styles = { version = "11.2.1", features = ["notionists"], optional = true }
+noise = { version = "0.9", optional = true }
+imageproc = { version = "0.27", default-features = false, optional = true }

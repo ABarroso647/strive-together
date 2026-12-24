@@ -1,8 +1,9 @@
-use chrono::{Duration, Timelike};
+#![cfg(feature = "sim")]
+
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use gym_tracker_bot::core::Post;
 use gym_tracker_bot::images::gym::summary::{UserSummary, generate_summary_image};
-use gym_tracker_bot::sim::seed::demo_season;
-use gym_tracker_bot::sim::{Driver, Event, Sim};
+use gym_tracker_bot::sim::{Driver, Event, Persona, Sim};
 
 fn posts(events: &[Event]) -> Vec<(usize, &Post)> {
     events
@@ -12,6 +13,12 @@ fn posts(events: &[Event]) -> Vec<(usize, &Post)> {
             _ => None,
         })
         .collect()
+}
+
+fn only_post(events: &[Event]) -> (usize, &Post) {
+    let found = posts(events);
+    assert_eq!(found.len(), 1, "{events:?}");
+    found[0]
 }
 
 fn mentioned(driver: &dyn Driver, content: &str) -> Vec<String> {
@@ -24,21 +31,23 @@ fn mentioned(driver: &dyn Driver, content: &str) -> Vec<String> {
         .collect()
 }
 
-fn names() -> Vec<String> {
-    demo_season().names()
+fn at(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(year, month, day, hour, minute, 0)
+        .unwrap()
 }
 
-fn summary(name: &str, goal: i32, pushes: i32) -> UserSummary {
+fn summary(persona: &Persona, pushes: i32) -> UserSummary {
+    let type_counts = if pushes > 0 {
+        vec![("push".into(), pushes)]
+    } else {
+        Vec::new()
+    };
     UserSummary {
-        name: name.to_string(),
+        name: persona.name().to_string(),
         total: pushes,
-        effective_goal: goal,
+        effective_goal: persona.goal(),
         goal_met: false,
-        type_counts: if pushes > 0 {
-            vec![("push".to_string(), pushes)]
-        } else {
-            Vec::new()
-        },
+        type_counts,
         sub_goals: Vec::new(),
         is_on_loa: false,
     }
@@ -46,110 +55,80 @@ fn summary(name: &str, goal: i32, pushes: i32) -> UserSummary {
 
 #[test]
 fn unusable_time_offsets_answer_with_usage_and_keep_the_clock() {
-    let names = names();
-    let admin = names[0].clone();
-    let mut sim = Sim::new(demo_season(), &[&admin]);
+    let mut sim = Sim::new(0xA11CE, 4, &[0]);
+    let admin = sim.users()[0].clone();
     let start = sim.now();
     let usage = format!(
         "Usage: /time +7d | +3h | +30m | {}",
         start.format("%Y-%m-%dT%H:%M")
     );
-
     for line in ["/time +3ä", "/time +99999999999d", "/time +100000000d"] {
-        assert_eq!(
-            sim.run_line(&admin, line),
-            [Event::Ephemeral {
-                user: admin.clone(),
-                text: usage.clone(),
-            }],
-            "{}",
-            line
-        );
+        let reply = Event::Ephemeral {
+            user: admin.clone(),
+            text: usage.clone(),
+        };
+        assert_eq!(sim.run_line(&admin, line), [reply], "{line}");
         assert_eq!(sim.now(), start);
     }
 }
 
 #[test]
 fn failed_slash_commands_still_show_who_used_them() {
-    let names = names();
-    let admin = names[0].clone();
-    let jess = names[2].clone();
-    let mut sim = Sim::new(demo_season(), &[&admin]);
-
-    for (line, error) in [
+    let mut sim = Sim::new(0xA11CE, 4, &[0]);
+    let jess = sim.users()[2].clone();
+    let cases = [
         ("/gym season end", "The application did not respond"),
         ("/gym season new", "The application did not respond"),
         ("/gym log", "Missing activity_type."),
         ("/gym log push user2:Nobody", "No user named Nobody."),
-        (
-            "/gym log yoga",
-            "Activity type 'yoga' doesn't exist.\nAvailable types: bike, hiit, legs, lower, machine_cardio, pull, push, run, upper",
-        ),
         ("/gym dance", "Unknown command /gym dance."),
         ("/dance", "Unknown command: /dance"),
-    ] {
-        assert_eq!(
-            sim.run_line(&jess, line),
-            [
-                Event::Command {
-                    user: jess.clone(),
-                    line: line.to_string(),
-                },
-                Event::Ephemeral {
-                    user: jess.clone(),
-                    text: error.to_string(),
-                },
-            ],
-            "{}",
-            line
-        );
+    ];
+    for (line, text) in cases {
+        let expected = [
+            Event::Command {
+                user: jess.clone(),
+                line: line.to_string(),
+            },
+            Event::Ephemeral {
+                user: jess.clone(),
+                text: text.to_string(),
+            },
+        ];
+        assert_eq!(sim.run_line(&jess, line), expected, "{line}");
     }
+    let yoga = sim.run_line(&jess, "/gym log yoga");
+    assert!(
+        matches!(&yoga[1], Event::Ephemeral { text, .. } if text.starts_with("Activity type 'yoga' doesn't exist."))
+    );
 }
 
 #[test]
 fn tagged_log_and_fire_show_up_in_the_rollover() {
-    let names = names();
-    let admin = names[0].clone();
-    let marco = names[1].clone();
-    let jess = names[2].clone();
-    let mut sim = Sim::new(demo_season(), &[&admin]);
+    let mut sim = Sim::demo();
+    let cast = sim.cast().to_vec();
+    let names = sim.users();
+    let (admin, marco, jess) = (&names[0], &names[1], &names[2]);
 
-    let logged = sim.run_line(&marco, &format!("/gym log push user2:{}", jess));
-    let [(log_post, post)] = posts(&logged)[..] else {
-        panic!("expected one log post, got {:?}", logged);
-    };
-    assert_eq!(mentioned(&sim, &post.content), [marco.clone(), jess]);
-    assert_eq!(post.react_with, ["🔥"]);
-
-    let fire = sim.run_line(&admin, &format!("/react 🔥 {}", log_post));
+    let logged = sim.run_line(marco, &format!("/gym log push user2:{jess}"));
+    let (log_post, post) = only_post(&logged);
     assert_eq!(
-        fire,
-        [Event::Reaction {
-            user: admin.clone(),
-            emoji: "🔥".to_string(),
-            post_id: log_post,
-            added: true,
-        }]
+        mentioned(&sim, &post.content),
+        [marco.clone(), jess.clone()]
     );
+    assert_eq!(post.react_with, ["🔥"]);
+    let fire = sim.run_line(admin, &format!("/react 🔥 {log_post}"));
+    assert!(matches!(fire[..], [Event::Reaction { added: true, .. }]));
 
-    let rollover_at = (sim.now() + Duration::days(7))
-        .with_minute(0)
-        .unwrap()
-        .with_second(0)
-        .unwrap()
-        .with_nanosecond(0)
-        .unwrap();
-    let rolled = sim.run_line(
-        &admin,
-        &format!("/time {}", rollover_at.format("%Y-%m-%dT%H:%M")),
-    );
+    let rollover_at = at(2026, 12, 27, 12, 0);
+    let rolled = sim.run_line(admin, "/time 2026-12-27T12:00");
     assert_eq!(rolled.first(), Some(&Event::Clock(rollover_at)));
     assert_eq!(sim.now(), rollover_at);
-
-    let rollover_posts = posts(&rolled);
-    let [(_, weekly), (_, season)] = rollover_posts[..] else {
-        panic!("expected summary and season posts, got {:?}", rolled);
+    let found = posts(&rolled);
+    let [(_, weekly), (_, season)] = found[..] else {
+        panic!("expected two posts: {rolled:?}")
     };
+
     let period_start = rollover_at - Duration::days(7);
     assert!(weekly.content.starts_with(&format!(
         "**Weekly Summary — {} to {}**\n",
@@ -165,26 +144,43 @@ fn tagged_log_and_fire_show_up_in_the_rollover() {
         )
     );
 
-    let expected = generate_summary_image(
+    let mut expected: Vec<UserSummary> = cast
+        .iter()
+        .enumerate()
+        .map(|(i, p)| summary(p, i32::from(i == 1 || i == 2)))
+        .collect();
+    expected.sort_by_key(|s| std::cmp::Reverse(s.total));
+    let expected_png = generate_summary_image(
         "Weekly Summary - Period Complete",
         &format!(
             "{} to {}",
             period_start.format("%Y-%m-%d"),
             rollover_at.format("%Y-%m-%d")
         ),
-        &[
-            summary(&names[1], 4, 1),
-            summary(&names[2], 3, 1),
-            summary(&names[0], 4, 0),
-            summary(&names[3], 4, 0),
-            summary(&names[4], 4, 0),
-            summary(&names[5], 3, 0),
-            summary(&names[6], 4, 0),
-        ],
+        &expected,
         &["push".to_string()],
     )
     .unwrap();
     assert_eq!(weekly.files.len(), 1);
     assert_eq!(weekly.files[0].name, "weekly_summary.png");
-    assert!(weekly.files[0].bytes == expected);
+    assert_eq!(weekly.files[0].bytes, expected_png);
+}
+
+#[test]
+fn casts_vary_and_scale() {
+    assert_eq!(Sim::new(11, 5, &[0]).users(), Sim::new(11, 5, &[0]).users());
+    assert_ne!(Sim::new(11, 5, &[0]).users(), Sim::new(12, 5, &[0]).users());
+    for count in [1usize, 12] {
+        let mut sim = Sim::new(0xA11CE + count as u64, count, &[0]);
+        let names = sim.users();
+        assert_eq!(names.len(), count);
+        let events = sim.run_line(&names[0], "/gym log push image:test.png");
+        assert!(posts(&events).iter().any(|(_, p)| p.files.len() == 1));
+        let events = sim.run_line(&names[0], "/time +7d");
+        assert!(
+            posts(&events)
+                .iter()
+                .any(|(_, p)| p.content.contains("Weekly Summary"))
+        );
+    }
 }

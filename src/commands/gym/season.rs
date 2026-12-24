@@ -1,6 +1,6 @@
 use super::Context;
 use crate::Error;
-use crate::core::season as core_season;
+use crate::core::season::{self as core_season, FinalWeek};
 use crate::tasks::gym::weekly_check::post_rollover;
 use chrono::Utc;
 
@@ -34,22 +34,20 @@ pub async fn end(ctx: Context<'_>) -> Result<(), Error> {
         core_season::prepare_end(&conn, guild_id)?
     };
 
-    let now = Utc::now();
-
-    if ending.period.is_some() {
+    if matches!(ending.week, FinalWeek::Active(_)) {
         ctx.defer().await?;
         post_rollover(
             &ctx.serenity_context().http,
             ctx.data(),
             &ending.config,
-            |people| core_season::final_week(&ctx.data().db, &ending, people, now),
+            |people, now| core_season::final_week(&ctx.data().db, &ending, people, now),
         )
         .await?;
     }
 
     let response = {
         let conn = ctx.data().db.conn();
-        core_season::close(&conn, ctx.author().id.get(), &ending, now)?
+        core_season::close(&conn, ctx.author().id.get(), &ending, Utc::now())?
     };
     ctx.say(response).await?;
     Ok(())
