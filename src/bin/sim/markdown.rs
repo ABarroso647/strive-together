@@ -55,8 +55,20 @@ fn inline(text: &str, base: Style, resolve: Resolve) -> Vec<Span<'static>> {
             i += len;
             continue;
         }
+        if let Some(url) = bare_link(rest) {
+            flush(&mut spans, &mut plain, styled(bold));
+            spans.push(palette::span(
+                url.to_string(),
+                styled(bold).fg(palette::LINK),
+            ));
+            i += url.len();
+            continue;
+        }
         let ch = rest.chars().next().expect("rest is not empty");
-        plain.push(ch);
+        match compat(ch) {
+            Some(replacement) => plain.push_str(replacement),
+            None => plain.push(ch),
+        }
         i += ch.len_utf8();
     }
     flush(&mut spans, &mut plain, styled(bold));
@@ -106,6 +118,23 @@ fn timestamp(at: DateTime<Utc>, style: &str) -> String {
         _ => "%B %-d, %Y %-I:%M %p",
     };
     at.format(format).to_string()
+}
+
+fn bare_link(rest: &str) -> Option<&str> {
+    if !(rest.starts_with("http://") || rest.starts_with("https://")) {
+        return None;
+    }
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let url = rest[..end].trim_end_matches(['.', ',', ')', ']', '>']);
+    (url.len() > 7).then_some(url)
+}
+
+fn compat(ch: char) -> Option<&'static str> {
+    match ch {
+        '🪪' => Some("🆔"),
+        '🪦' => Some("⚰️"),
+        _ => None,
+    }
 }
 
 fn masked_link(rest: &str) -> Option<(&str, usize)> {
@@ -165,5 +194,17 @@ mod tests {
             assert_eq!(got[i * 2], ((*want).into(), mention));
         }
         assert_eq!(spans("<t:1798372800:f>")[0].0, "December 27, 2026 12:00 PM");
+        let link = spans("Vote posted: https://discord.com/channels/1/2/3");
+        assert_eq!(link[0].0, "Vote posted: ");
+        assert_eq!(link[1].0, "https://discord.com/channels/1/2/3");
+        assert_eq!(link[1].1, base.fg(palette::LINK));
+        assert_eq!(spans("see (https://example.com/a).")[0].0, "see (");
+        assert_eq!(
+            spans("see (https://example.com/a).")[1].0,
+            "https://example.com/a"
+        );
+        assert_eq!(spans("see (https://example.com/a).")[2].0, ").");
+        assert_eq!(spans("🪪 Everyone")[0].0, "🆔 Everyone");
+        assert_eq!(spans("🪦 Last")[0].0, "⚰️ Last");
     }
 }
