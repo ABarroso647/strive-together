@@ -27,7 +27,7 @@ pub fn new(
     }
     q::close_current_season(conn, guild_id, &now_str)?;
     let previous = format!("Szn {}", count.max(1));
-    let next = format!("Szn {}", count + 1);
+    let next = format!("Szn {}", count.max(1) + 1);
     let new_id = q::insert_season(conn, guild_id, &next, &now_str)?;
     if let Some(period) = q::get_current_period(conn, guild_id)? {
         q::set_period_season(conn, period.id, new_id)?;
@@ -130,4 +130,28 @@ pub fn list(conn: &Connection, guild_id: u64) -> Result<String, Error> {
         })
         .collect::<Vec<_>>()
         .join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::testing::{self, GUILD, WEEK};
+    use crate::util::time::parse_datetime;
+
+    #[test]
+    fn first_season_new_labels_history_szn1_and_opens_szn2() {
+        let (db, _) = testing::configured_guild(&[(10, 3)]);
+        let conn = db.conn();
+        let reply = new(&conn, GUILD, 10, parse_datetime(WEEK.0).unwrap()).unwrap();
+        assert_eq!(
+            reply,
+            "All past history labeled **Szn 1**. **Szn 2** is now active — new weeks will count toward it."
+        );
+        let seasons = q::get_all_seasons(&conn, GUILD).unwrap();
+        assert_eq!(seasons.len(), 2);
+        assert_eq!(seasons[0].name, "Szn 1");
+        assert!(!seasons[0].is_current && seasons[0].end_time.is_some());
+        assert_eq!(seasons[1].name, "Szn 2");
+        assert!(seasons[1].is_current && seasons[1].end_time.is_none());
+    }
 }

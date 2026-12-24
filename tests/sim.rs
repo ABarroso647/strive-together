@@ -92,6 +92,7 @@ fn tagged_log_and_rollover_reach_the_database() {
             rollover_at.format("%b %-d")
         )
     );
+    assert_eq!(season_post.files[0].name, "season_stats.png");
 
     let conn = sim.seeded().db.conn();
     let current = queries::get_current_period(&conn, guild).unwrap().unwrap();
