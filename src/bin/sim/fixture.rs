@@ -12,7 +12,7 @@ use ratatui_image::picker::{Picker, ProtocolType};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
-use crate::feed::{self, Audience, Body, Entry, Feed, Invocation, Pending, Reply};
+use crate::feed::{self, Audience, Body, Bot, Entry, Feed, Invocation, Pending, Reply};
 use crate::images::Images;
 use crate::layout::{self, Block, Ctx};
 use crate::player::Player;
@@ -66,18 +66,16 @@ pub fn png(width: u32, height: u32) -> Vec<u8> {
 }
 
 pub fn file(name: &str, bytes: Vec<u8>) -> File {
-    File {
-        name: name.into(),
-        bytes,
-    }
+    File::attachment(name, bytes)
+}
+
+pub fn link_preview(name: &str, bytes: Vec<u8>) -> File {
+    File::link_preview(name, bytes)
 }
 
 pub fn files(count: usize) -> Vec<File> {
     (0..count)
-        .map(|i| File {
-            name: format!("{i}.png"),
-            bytes: Vec::new(),
-        })
+        .map(|i| File::attachment(format!("{i}.png"), Vec::new()))
         .collect()
 }
 
@@ -177,12 +175,12 @@ pub fn feed_with(events: &[Event]) -> Feed {
     feed
 }
 
-pub fn layout_texts(
+pub fn layout_blocks(
     feed: &Feed,
     viewer: &str,
     width: u16,
     image: Option<(u32, u32)>,
-) -> Vec<String> {
+) -> Vec<Block> {
     let resolve = |id: u64| (id == 7).then(|| "Jess".to_string());
     let image_size = move |_: (usize, usize)| image;
     let ctx = Ctx {
@@ -194,6 +192,15 @@ pub fn layout_texts(
         tick: 0,
     };
     layout::layout(feed, &ctx)
+}
+
+pub fn layout_texts(
+    feed: &Feed,
+    viewer: &str,
+    width: u16,
+    image: Option<(u32, u32)>,
+) -> Vec<String> {
+    layout_blocks(feed, viewer, width, image)
         .iter()
         .map(|block| match block {
             Block::Text(line) => line.to_string().trim_end().to_string(),
@@ -220,9 +227,13 @@ pub fn app(all: bool) -> App {
 }
 
 pub fn app_with(protocol: ProtocolType, all: bool) -> App {
+    app_with_bot(protocol, all, Bot::default())
+}
+
+pub fn app_with_bot(protocol: ProtocolType, all: bool, bot: Bot) -> App {
     let mut picker = Picker::halfblocks();
     picker.set_protocol_type(protocol);
-    App::new(Box::new(Fixture::new()), Images::new(picker), 1.0, all)
+    App::new(Box::new(Fixture::new()), Images::new(picker), 1.0, all, bot)
 }
 
 pub fn screen(app: &mut App, now: Instant) -> String {

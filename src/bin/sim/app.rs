@@ -13,7 +13,7 @@ use ratatui_image::picker::ProtocolType;
 use ratatui_image::sliced::{SignedPosition, SlicedImage};
 use unicode_width::UnicodeWidthChar;
 
-use crate::feed::{Feed, Pending, steps};
+use crate::feed::{Bot, Feed, Pending, steps};
 use crate::images::Images;
 use crate::layout::{self, Block, Ctx, GUTTER};
 use crate::palette;
@@ -50,7 +50,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(driver: Box<dyn Driver>, images: Images, speed: f64, all: bool) -> Self {
+    pub fn new(driver: Box<dyn Driver>, images: Images, speed: f64, all: bool, bot: Bot) -> Self {
         let history = driver.history();
         let start = history
             .iter()
@@ -60,6 +60,7 @@ impl App {
             })
             .unwrap_or_else(|| driver.now());
         let mut feed = Feed::new(start);
+        feed.bot = bot;
         let mut player = Player::new(speed);
         player.enqueue(steps(history));
         player.enqueue(steps(&[Event::Clock(driver.now())]));
@@ -419,9 +420,13 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feed::Bot;
     use crate::fixture::{
-        app as new_app, app_with, ctrl_key, screen, screen_at, term_key, type_line,
+        app as new_app, app_with, app_with_bot, ctrl_key, screen, screen_at, term_key, type_line,
     };
+    use ratatui::Terminal as TestTerminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
 
     fn has(text: &str, words: &[&str]) {
         for word in words {
@@ -435,16 +440,9 @@ mod tests {
         let text = screen(&mut app, t);
         has(
             &text,
-            &["# gym-tracker", "Strive Together  APP", "Szn 3 has ended"],
+            &["# gym-tracker", "Test Bot  APP", "Szn 3 has ended"],
         );
-        has(
-            &text,
-            &[
-                "@Jess",
-                "🔥 2",
-                "Adam used /gym season end include_current_week: False",
-            ],
-        );
+        has(&text, &["@Jess", "🔥 2", "A Adam used ⌗ gym season end"]);
         for _ in 0..2 {
             app.handle(term_key(KeyCode::Tab));
         }
@@ -465,7 +463,7 @@ mod tests {
         app.update(t);
         has(
             &screen(&mut app, t),
-            &["Marco used /gym season end", "Strive Together is thinking…"],
+            &["M Marco used ⌗ gym season end", "Test Bot is thinking…"],
         );
         let later = t + Duration::from_secs(5);
         app.update(later);
@@ -497,5 +495,44 @@ mod tests {
         assert!(!sixel.needs_clear());
         sixel.scroll_by(1);
         assert!(sixel.needs_clear() && !sixel.needs_clear());
+    }
+
+    #[test]
+    fn custom_bot_identity_shows_in_header_and_thinking() {
+        let fake = Color::Rgb(0x11, 0x22, 0x33);
+        let bot = Bot {
+            name: "Tester Bot".into(),
+            color: fake,
+            avatar: "TB".into(),
+        };
+        let (t, mut app) = (
+            Instant::now(),
+            app_with_bot(ProtocolType::Halfblocks, true, bot),
+        );
+        let text = screen(&mut app, t);
+        has(&text, &["Tester Bot  APP", "TB   Tester Bot"]);
+        assert!(!text.contains("Test Bot"));
+        let mut terminal = TestTerminal::new(TestBackend::new(100, 40)).unwrap();
+        terminal.draw(|frame| app.draw(frame, t)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut found = false;
+        for y in 0..buffer.area.height {
+            let mut row = String::new();
+            let mut styles = Vec::new();
+            for x in 0..buffer.area.width {
+                let cell = &buffer[(x, y)];
+                row.push_str(cell.symbol());
+                styles.push(cell.style());
+            }
+            if let Some(pos) = row.find("Tester") {
+                let col = row[..pos].chars().count();
+                assert_eq!(styles[col].fg, Some(fake), "{row}");
+                found = true;
+            }
+        }
+        assert!(found);
+        type_line(&mut app, "/gym season end");
+        app.update(t);
+        assert!(screen(&mut app, t).contains("Tester Bot is thinking…"));
     }
 }
