@@ -1344,52 +1344,33 @@ fn vote_from_row(row: &rusqlite::Row, table: VoteTable) -> DbResult<VoteRecord> 
 }
 
 fn pending_rows(
-    conn: &Connection,
-    table: VoteTable,
-    filter: &str,
-    params: &[&dyn rusqlite::ToSql],
+    c: &Connection,
+    t: VoteTable,
+    f: &str,
+    p: &[&dyn rusqlite::ToSql],
 ) -> DbResult<Vec<VoteRecord>> {
-    let mut stmt = conn.prepare(&format!("{} WHERE status = ? AND {filter}", table.select()))?;
-    let pending = table.pending_status();
-    let mut all: Vec<&dyn rusqlite::ToSql> = vec![&pending];
-    all.extend_from_slice(params);
-    stmt.query_map(rusqlite::params_from_iter(all), |row| {
-        vote_from_row(row, table)
-    })?
-    .collect()
+    let sql = format!("{} WHERE status = ? AND {f}", t.select());
+    let pending = t.pending_status();
+    let bind = std::iter::once(&pending as &dyn rusqlite::ToSql).chain(p.iter().copied());
+    let mut stmt = c.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(bind), |row| {
+        vote_from_row(row, t)
+    })?;
+    rows.collect()
 }
 
-pub fn set_vote_message(
-    conn: &Connection,
-    table: VoteTable,
-    id: i64,
-    message_id: u64,
-) -> DbResult<()> {
-    conn.execute(
-        &format!(
-            "UPDATE {} SET vote_message_id = ? WHERE id = ?",
-            table.name()
-        ),
-        params![message_id, id],
-    )?;
+pub fn set_vote_message(c: &Connection, t: VoteTable, id: i64, msg: u64) -> DbResult<()> {
+    let sql = format!("UPDATE {} SET vote_message_id = ? WHERE id = ?", t.name());
+    c.execute(&sql, params![msg, id])?;
     Ok(())
 }
 
-fn update_vote_status(
-    conn: &Connection,
-    table: VoteTable,
-    id: i64,
-    status: &str,
-) -> DbResult<bool> {
-    let pending = table.pending_status();
-    let rows = conn.execute(
-        &format!(
-            "UPDATE {} SET status = ? WHERE id = ? AND status = ?",
-            table.name()
-        ),
-        params![status, id, pending],
-    )?;
-    Ok(rows > 0)
+fn update_vote_status(c: &Connection, t: VoteTable, id: i64, st: &str) -> DbResult<bool> {
+    let sql = format!(
+        "UPDATE {} SET status = ? WHERE id = ? AND status = ?",
+        t.name()
+    );
+    Ok(c.execute(&sql, params![st, id, t.pending_status()])? > 0)
 }
 
 pub fn resolve_loa(conn: &Connection, id: i64, status: LoaStatus) -> DbResult<bool> {
@@ -1411,26 +1392,14 @@ pub fn get_earliest_pending_vote_end(conn: &Connection) -> Option<String> {
     .flatten()
 }
 
-pub fn get_pending_loa_for_user(
-    conn: &Connection,
-    guild_id: u64,
-    user_id: u64,
-) -> DbResult<Option<VoteRecord>> {
-    let rows = pending_rows(
-        conn,
-        VoteTable::Loa,
-        "guild_id = ? AND user_id = ?",
-        &[&guild_id, &user_id],
-    )?;
+pub fn get_pending_loa_for_user(c: &Connection, g: u64, u: u64) -> DbResult<Option<VoteRecord>> {
+    let rows = pending_rows(c, VoteTable::Loa, "guild_id = ? AND user_id = ?", &[&g, &u])?;
     Ok(rows.into_iter().next())
 }
 
-pub fn get_pending_vote_by_message(
-    conn: &Connection,
-    message_id: u64,
-) -> DbResult<Option<VoteRecord>> {
-    for table in VoteTable::ALL {
-        let rows = pending_rows(conn, table, "vote_message_id = ?", &[&message_id])?;
+pub fn get_pending_vote_by_message(c: &Connection, msg: u64) -> DbResult<Option<VoteRecord>> {
+    for t in [VoteTable::Loa, VoteTable::Dispute] {
+        let rows = pending_rows(c, t, "vote_message_id = ?", &[&msg])?;
         if let Some(vote) = rows.into_iter().next() {
             return Ok(Some(vote));
         }
@@ -1438,115 +1407,103 @@ pub fn get_pending_vote_by_message(
     Ok(None)
 }
 
-pub fn get_expired_pending_votes(conn: &Connection, now_str: &str) -> DbResult<Vec<VoteRecord>> {
-    let mut votes = pending_rows(conn, VoteTable::Loa, "vote_ends_at <= ?", &[&now_str])?;
-    votes.extend(pending_rows(
-        conn,
-        VoteTable::Dispute,
-        "vote_ends_at <= ?",
-        &[&now_str],
-    )?);
+pub fn get_expired_pending_votes(c: &Connection, now: &str) -> DbResult<Vec<VoteRecord>> {
+    let mut votes = Vec::new();
+    for t in [VoteTable::Loa, VoteTable::Dispute] {
+        votes.extend(pending_rows(c, t, "vote_ends_at <= ?", &[&now])?);
+    }
     Ok(votes)
 }
 
 pub fn get_active_loa_for_user(
-    conn: &Connection,
-    guild_id: u64,
-    user_id: u64,
-    period_start: &str,
+    c: &Connection,
+    g: u64,
+    u: u64,
+    start: &str,
 ) -> DbResult<Option<VoteRecord>> {
-    let Ok(week_start) = parse_datetime(period_start) else {
+    let Ok(week) = parse_datetime(start) else {
         return Ok(None);
     };
-    let mut stmt = conn.prepare(&format!("{} WHERE guild_id = ? AND user_id = ? AND status IN (?, ?) AND loa_start IS NOT NULL AND loa_end IS NOT NULL ORDER BY id", VoteTable::Loa.select()))?;
-    let loas = stmt
-        .query_map(
-            params![
-                guild_id,
-                user_id,
-                LoaStatus::Approved.as_str(),
-                LoaStatus::Pending.as_str()
-            ],
-            |row| vote_from_row(row, VoteTable::Loa),
-        )?
-        .collect::<DbResult<Vec<_>>>()?;
-    Ok(loas.into_iter().find(|vote| match &vote.kind {
-        VoteKind::Loa {
-            window: Some(w), ..
-        } => matches!(
-            (parse_datetime(&w.start), parse_datetime(&w.end)),
-            (Ok(start), Ok(end)) if covers_week(start, end, week_start)
-        ),
-        _ => false,
-    }))
+    let sql = format!(
+        "{} WHERE guild_id = ? AND user_id = ? AND status IN (?, ?) AND loa_start IS NOT NULL AND loa_end IS NOT NULL ORDER BY id",
+        VoteTable::Loa.select()
+    );
+    let mut stmt = c.prepare(&sql)?;
+    let statuses = [LoaStatus::Approved.as_str(), LoaStatus::Pending.as_str()];
+    let rows = stmt.query_map(params![g, u, statuses[0], statuses[1]], |row| {
+        vote_from_row(row, VoteTable::Loa)
+    })?;
+    let loas = rows.collect::<DbResult<Vec<_>>>()?;
+    Ok(loas.into_iter().find(|v| matches!(&v.kind, VoteKind::Loa { window: Some(w), .. } if matches!((parse_datetime(&w.start), parse_datetime(&w.end)), (Ok(s), Ok(e)) if covers_week(s, e, week)))))
 }
 
 pub fn set_log_message(
-    conn: &Connection,
-    guild_id: u64,
-    period_id: i64,
-    activity_type: &str,
-    logged_at: &str,
-    channel_id: u64,
-    message_id: u64,
+    c: &Connection,
+    g: u64,
+    p: i64,
+    kind: &str,
+    at: &str,
+    ch: u64,
+    msg: u64,
 ) -> DbResult<()> {
-    conn.execute(
+    let bind = params![ch, msg, g, p, kind, at];
+    c.execute(
         &format!("UPDATE gym_logs SET channel_id = ?, message_id = ? WHERE {POSTING_PREDICATE}"),
-        params![
-            channel_id,
-            message_id,
-            guild_id,
-            period_id,
-            activity_type,
-            logged_at
-        ],
+        bind,
     )?;
     Ok(())
 }
 
 pub fn get_disputable_postings(conn: &Connection, guild_id: u64) -> DbResult<Vec<Posting>> {
-    let mut stmt = conn.prepare(
-        "SELECT MIN(l.id), l.period_id, l.activity_type, l.logged_at, MAX(l.channel_id), MAX(l.message_id), GROUP_CONCAT(l.user_id) FROM gym_logs l JOIN gym_periods p ON p.id = l.period_id WHERE l.guild_id = ? AND p.is_current = 1 AND NOT EXISTS (SELECT 1 FROM gym_log_disputes d WHERE d.guild_id = l.guild_id AND d.period_id = l.period_id AND d.activity_type = l.activity_type AND d.logged_at = l.logged_at) GROUP BY l.period_id, l.activity_type, l.logged_at ORDER BY l.logged_at DESC",
-    )?;
-    stmt.query_map([guild_id], |row| {
+    const SQL: &str = "SELECT MIN(l.id), l.period_id, l.activity_type, l.logged_at, MAX(l.channel_id), MAX(l.message_id), GROUP_CONCAT(l.user_id) FROM gym_logs l JOIN gym_periods p ON p.id = l.period_id WHERE l.guild_id = ? AND p.is_current = 1 AND NOT EXISTS (SELECT 1 FROM gym_log_disputes d WHERE d.guild_id = l.guild_id AND d.period_id = l.period_id AND d.activity_type = l.activity_type AND d.logged_at = l.logged_at) GROUP BY l.period_id, l.activity_type, l.logged_at ORDER BY l.logged_at DESC";
+    let mut stmt = conn.prepare(SQL)?;
+    let rows = stmt.query_map([guild_id], |row| {
+        let (p, a, l): (i64, String, String) = (row.get(1)?, row.get(2)?, row.get(3)?);
+        let key = PostingKey {
+            guild_id,
+            period_id: p,
+            activity_type: a,
+            logged_at: l,
+        };
+        let msg = row.get::<_, Option<u64>>(4)?.zip(row.get(5)?);
+        let message = msg.map(|(c, m)| MessageRef {
+            channel_id: c,
+            message_id: m,
+        });
+        let raw: String = row.get(6)?;
+        let user_ids = raw.split(',').filter_map(|id| id.parse().ok()).collect();
         Ok(Posting {
             log_id: row.get(0)?,
-            key: PostingKey {
-                guild_id,
-                period_id: row.get(1)?,
-                activity_type: row.get(2)?,
-                logged_at: row.get(3)?,
-            },
-            message: row.get::<_, Option<u64>>(4)?.zip(row.get(5)?).map(
-                |(channel_id, message_id)| MessageRef {
-                    channel_id,
-                    message_id,
-                },
-            ),
-            user_ids: row
-                .get::<_, String>(6)?
-                .split(',')
-                .filter_map(|id| id.parse().ok())
-                .collect(),
+            key,
+            message,
+            user_ids,
         })
-    })?
-    .collect()
+    })?;
+    rows.collect()
 }
 
 pub fn insert_dispute(
-    conn: &Connection,
-    posting: &Posting,
-    opened_by: u64,
-    opened_at: &str,
-    vote_channel_id: u64,
-    vote_ends_at: &str,
+    c: &Connection,
+    post: &Posting,
+    by: u64,
+    at: &str,
+    ch: u64,
+    ends: &str,
 ) -> DbResult<i64> {
-    let key = &posting.key;
-    conn.execute(
-        "INSERT INTO gym_log_disputes (guild_id, period_id, activity_type, logged_at, opened_by, opened_at, vote_channel_id, vote_ends_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        params![key.guild_id, key.period_id, key.activity_type, key.logged_at, opened_by, opened_at, vote_channel_id, vote_ends_at],
-    )?;
-    Ok(conn.last_insert_rowid())
+    let k = &post.key;
+    let sql = "INSERT INTO gym_log_disputes (guild_id, period_id, activity_type, logged_at, opened_by, opened_at, vote_channel_id, vote_ends_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+    let bind = params![
+        k.guild_id,
+        k.period_id,
+        k.activity_type,
+        k.logged_at,
+        by,
+        at,
+        ch,
+        ends
+    ];
+    c.execute(sql, bind)?;
+    Ok(c.last_insert_rowid())
 }
 
 pub fn delete_dispute(conn: &Connection, id: i64) -> DbResult<()> {
@@ -1558,35 +1515,32 @@ pub fn get_pending_disputes(conn: &Connection, guild_id: u64) -> DbResult<Vec<Vo
     pending_rows(conn, VoteTable::Dispute, "guild_id = ?", &[&guild_id])
 }
 
-pub fn get_disputed_users(conn: &Connection, key: &PostingKey) -> DbResult<Vec<u64>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT DISTINCT user_id FROM gym_logs WHERE {POSTING_PREDICATE}"
-    ))?;
-    stmt.query_map(
-        params![
-            key.guild_id,
-            key.period_id,
-            key.activity_type,
-            key.logged_at
-        ],
-        |row| row.get(0),
-    )?
-    .collect()
+pub fn get_disputed_users(c: &Connection, key: &PostingKey) -> DbResult<Vec<u64>> {
+    let sql = format!("SELECT DISTINCT user_id FROM gym_logs WHERE {POSTING_PREDICATE}");
+    let mut stmt = c.prepare(&sql)?;
+    let bind = params![
+        key.guild_id,
+        key.period_id,
+        key.activity_type,
+        key.logged_at
+    ];
+    let rows = stmt.query_map(bind, |row| row.get(0))?;
+    rows.collect()
 }
 
-pub fn remove_disputed_logs(conn: &Connection, key: &PostingKey) -> DbResult<()> {
-    let posting = params![
+pub fn remove_disputed_logs(c: &Connection, key: &PostingKey) -> DbResult<()> {
+    let bind = params![
         key.guild_id,
         key.period_id,
         key.activity_type,
         key.logged_at
     ];
     for table in "gym_log_messages gym_log_attachments gym_log_reactions".split_whitespace() {
-        conn.execute(&format!("DELETE FROM {table} WHERE message_id IN (SELECT message_id FROM gym_logs WHERE {POSTING_PREDICATE})"), posting)?;
+        c.execute(&format!("DELETE FROM {table} WHERE message_id IN (SELECT message_id FROM gym_logs WHERE {POSTING_PREDICATE})"), bind)?;
     }
-    conn.execute(
+    c.execute(
         &format!("DELETE FROM gym_logs WHERE {POSTING_PREDICATE}"),
-        posting,
+        bind,
     )?;
     Ok(())
 }
@@ -1595,12 +1549,13 @@ pub fn remove_disputed_logs(conn: &Connection, key: &PostingKey) -> DbResult<()>
 mod tests {
     use super::*;
     use crate::db::Database;
+    use crate::db::testing::{LOGGED_AT, configured_guild, dispute_fixture};
 
     const GUILD: u64 = 1;
     const USER: u64 = 10;
 
     fn setup(total_goal: i32) -> (Database, i64) {
-        crate::db::testing::configured_guild(&[(USER, total_goal)])
+        configured_guild(&[(USER, total_goal)])
     }
 
     fn log(conn: &Connection, period_id: i64, activity_type: &str, n: usize) {
@@ -1765,10 +1720,8 @@ mod tests {
         use crate::util::time::{format_datetime, parse_datetime};
         use chrono::{Duration, TimeZone, Utc};
 
-        let db = Database::new(":memory:").unwrap();
-        db.init_schema().unwrap();
+        let (db, _) = crate::db::testing::configured_guild(&[(1, 3)]);
         let conn = db.conn();
-        insert_guild_config(&conn, GUILD, 99).unwrap();
 
         let first = Utc.with_ymd_and_hms(2026, 4, 26, 12, 0, 0).unwrap();
         let week_starts: Vec<String> = (0..31)
@@ -1918,76 +1871,69 @@ mod tests {
     }
 
     #[test]
-    fn disputable_postings_group_skip_disputed_and_ignore_closed_weeks() {
-        let (db, old_week) = setup(3);
-        let conn = db.conn();
-        for (user, at) in [
-            (USER, "2025-06-02T10:00:00Z"),
-            (11, "2025-06-02T10:00:00Z"),
-            (USER, "2025-06-03T10:00:00Z"),
-        ] {
-            insert_log(&conn, GUILD, user, old_week, "push", at).unwrap();
-        }
-        let postings = get_disputable_postings(&conn, GUILD).unwrap();
-        assert_eq!(
-            postings
+    fn disputable_postings_table() {
+        for (closed, expected) in [(false, &["push"][..]), (true, &["run"][..])] {
+            let fx = dispute_fixture(&[USER, 11], &[USER, 11], 555);
+            let conn = fx.data.db.conn();
+            assert!(get_disputable_postings(&conn, GUILD).unwrap().is_empty());
+            assert!(insert_dispute(&conn, &fx.posting, 21, "t", 99, "t").is_err());
+            resolve_dispute(&conn, fx.vote.id, DisputeStatus::Kept).unwrap();
+            insert_log(
+                &conn,
+                GUILD,
+                USER,
+                fx.period,
+                "push",
+                "2025-06-03T10:00:00Z",
+            )
+            .unwrap();
+            if closed {
+                close_current_period(&conn, GUILD).unwrap();
+                let new_week =
+                    insert_period(&conn, GUILD, "2025-06-08T12:00:00Z", "2025-06-15T12:00:00Z")
+                        .unwrap();
+                log(&conn, new_week, "run", 1);
+            }
+            let postings = get_disputable_postings(&conn, GUILD).unwrap();
+            let types: Vec<_> = postings
                 .iter()
-                .map(|p| p.user_ids.clone())
-                .collect::<Vec<_>>(),
-            [vec![USER], vec![USER, 11]]
-        );
-        let dispute = crate::db::testing::open_dispute(&conn, &postings[0], 555);
-        assert!(insert_dispute(&conn, &postings[0], 21, "t", 99, "t").is_err());
-        resolve_dispute(&conn, dispute.id, DisputeStatus::Kept).unwrap();
-        assert_eq!(
-            get_disputable_postings(&conn, GUILD).unwrap()[0].user_ids,
-            [USER, 11]
-        );
-        close_current_period(&conn, GUILD).unwrap();
-        let new_week =
-            insert_period(&conn, GUILD, "2025-06-08T12:00:00Z", "2025-06-15T12:00:00Z").unwrap();
-        log(&conn, new_week, "run", 1);
-        backfill_log(&conn, GUILD, USER, old_week, "pull", "2025-06-09T10:00:00Z").unwrap();
-        assert_eq!(
-            get_disputable_postings(&conn, GUILD)
-                .unwrap()
-                .into_iter()
-                .map(|p| p.key.activity_type)
-                .collect::<Vec<_>>(),
-            ["run"]
-        );
+                .map(|p| p.key.activity_type.as_str())
+                .collect();
+            assert_eq!(types, expected, "closed={closed}");
+        }
     }
 
     #[test]
-    fn removing_a_disputed_post_drops_the_goal_and_only_its_media() {
-        let (db, period) = setup(2);
-        let conn = db.conn();
-        for (at, message) in [("2025-06-02T10:00:00Z", 71), ("2025-06-03T10:00:00Z", 72)] {
-            insert_log(&conn, GUILD, USER, period, "push", at).unwrap();
+    fn removal_table() {
+        let fx = dispute_fixture(&[USER], &[USER], 555);
+        let conn = fx.data.db.conn();
+        let period = fx.period;
+        update_user_total_goal(&conn, GUILD, USER, 2).unwrap();
+        insert_log(&conn, GUILD, USER, period, "push", "2025-06-03T10:00:00Z").unwrap();
+        for (at, message) in [(LOGGED_AT, 71), ("2025-06-03T10:00:00Z", 72)] {
             insert_log_message(&conn, message, GUILD, 99, period).unwrap();
             set_log_message(&conn, GUILD, period, "push", at, 99, message).unwrap();
             insert_log_attachment(&conn, message, GUILD, USER, "url", "a.png", at).unwrap();
             upsert_log_reaction(&conn, message, 20, at).unwrap();
         }
         assert!(evaluate_goal_met(&conn, GUILD, USER, period).unwrap());
-        let posting = get_disputable_postings(&conn, GUILD).unwrap().remove(0);
-        let VoteKind::Dispute { key } = crate::db::testing::open_dispute(&conn, &posting, 555).kind
-        else {
+        let VoteKind::Dispute { key } = &fx.vote.kind else {
             panic!("not a dispute")
         };
-        assert_eq!(get_disputed_users(&conn, &key).unwrap(), [USER]);
-        remove_disputed_logs(&conn, &key).unwrap();
+        assert_eq!(get_disputed_users(&conn, key).unwrap(), [USER]);
+        remove_disputed_logs(&conn, key).unwrap();
         assert_eq!(get_user_period_count(&conn, period, USER).unwrap(), 1);
         assert!(!evaluate_goal_met(&conn, GUILD, USER, period).unwrap());
-        for table in "gym_log_messages gym_log_attachments gym_log_reactions".split_whitespace() {
-            let left: Vec<u64> = conn
-                .prepare(&format!("SELECT message_id FROM {table}"))
+        let ids = |table: &str| -> Vec<u64> {
+            conn.prepare(&format!("SELECT message_id FROM {table}"))
                 .unwrap()
                 .query_map([], |r| r.get(0))
                 .unwrap()
                 .collect::<Result<_, _>>()
-                .unwrap();
-            assert_eq!(left, [71], "{table}");
+                .unwrap()
+        };
+        for table in "gym_log_messages gym_log_attachments gym_log_reactions".split_whitespace() {
+            assert_eq!(ids(table), [72], "{table}");
         }
     }
 }

@@ -356,35 +356,32 @@ pub async fn rollover_period(
 mod tests {
     use super::*;
     use crate::db::gym::queries as q;
-    use crate::db::testing::{self, GUILD, LOGGED_AT, VOTE_ENDS_AT};
+    use crate::db::testing::{GUILD, dispute_fixture, status};
 
     #[tokio::test]
     async fn settle_period_closes_pending_disputes() {
-        let (db, period_id) = testing::configured_guild(&[(1, 1)]);
-        let data = crate::Data { db };
-        let (config, period, key, id) = {
-            let conn = data.db.conn();
-            q::insert_log(&conn, GUILD, 1, period_id, "push", LOGGED_AT).unwrap();
-            let posting = q::get_disputable_postings(&conn, GUILD).unwrap().remove(0);
-            let key = posting.key.clone();
-            let id = q::insert_dispute(&conn, &posting, 2, "t", 99, VOTE_ENDS_AT).unwrap();
-            let config = q::get_guild_config(&conn, GUILD).unwrap().unwrap();
-            let period = q::get_current_period(&conn, GUILD).unwrap().unwrap();
-            (config, period, key, id)
-        };
-        settle_period(&Http::new("t"), &data, &config, &period, None, Some(None))
-            .await
-            .unwrap();
-        let conn = data.db.conn();
-        assert!(q::get_pending_disputes(&conn, GUILD).unwrap().is_empty());
-        let status: String = conn
-            .query_row(
-                "SELECT status FROM gym_log_disputes WHERE id = ?",
-                [id],
-                |r| r.get(0),
+        let fx = dispute_fixture(&[1], &[1], 555);
+        let (config, period) = {
+            let conn = fx.data.db.conn();
+            (
+                q::get_guild_config(&conn, GUILD).unwrap().unwrap(),
+                q::get_current_period(&conn, GUILD).unwrap().unwrap(),
             )
-            .unwrap();
-        assert_eq!(status, "kept");
-        assert_eq!(q::get_disputed_users(&conn, &key).unwrap(), [1]);
+        };
+        settle_period(
+            &Http::new("t"),
+            &fx.data,
+            &config,
+            &period,
+            None,
+            Some(None),
+        )
+        .await
+        .unwrap();
+        let conn = fx.data.db.conn();
+        assert!(q::get_pending_disputes(&conn, GUILD).unwrap().is_empty());
+        assert_eq!(q::get_disputed_users(&conn, &fx.posting.key).unwrap(), [1]);
+        drop(conn);
+        assert_eq!(status(&fx.data, "gym_log_disputes", fx.vote.id), "kept");
     }
 }

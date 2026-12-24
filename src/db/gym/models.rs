@@ -35,11 +35,7 @@ macro_rules! status_enum {
     ($name:ident { $($variant:ident => $s:literal),+ }) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum $name { $($variant),+ }
-        impl $name {
-            pub fn as_str(self) -> &'static str {
-                match self { $(Self::$variant => $s),+ }
-            }
-        }
+        impl $name { pub fn as_str(self) -> &'static str { match self { $(Self::$variant => $s),+ } } }
     };
 }
 status_enum!(LoaStatus { Pending => "pending", Approved => "approved", Denied => "denied" });
@@ -85,12 +81,8 @@ pub enum VoteTable {
 }
 
 impl VoteTable {
-    pub const ALL: [Self; 2] = [Self::Loa, Self::Dispute];
     pub fn name(self) -> &'static str {
         ["gym_loa_requests", "gym_log_disputes"][self as usize]
-    }
-    pub fn label(self) -> &'static str {
-        ["LOA", "Dispute"][self as usize]
     }
     pub fn pending_status(self) -> &'static str {
         [LoaStatus::Pending.as_str(), DisputeStatus::Pending.as_str()][self as usize]

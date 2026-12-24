@@ -105,27 +105,26 @@ fn resolve_vote(data: &Data, vote: &VoteRecord, tally: Tally) -> Result<Option<S
             if !queries::resolve_loa(&tx, vote.id, status)? {
                 return Ok(None);
             }
-            let requester = mention(*user_id);
-            let reply = match outcome {
-                LoaOutcome::Denied => format!(
-                    "❌ **LOA Denied** ({yes} for, {no} against) — {requester}'s leave request did not pass."
-                ),
-                outcome => {
-                    let counts = if outcome == LoaOutcome::AutoApproved {
-                        "no votes cast — auto-approved".to_string()
-                    } else {
-                        format!("{yes} for, {no} against")
-                    };
-                    let start = window
-                        .as_ref()
-                        .map_or("?".to_string(), |w| format_utc_short_str(&w.start));
-                    let end = window
-                        .as_ref()
-                        .map_or("?".to_string(), |w| format_utc_short_str(&w.end));
-                    format!(
-                        "✅ **LOA Approved** ({counts}) — {requester}'s {weeks}-week leave is granted ({start} → {end}). Goal stats are paused until then."
-                    )
-                }
+            let by = mention(*user_id);
+            let reply = if outcome == LoaOutcome::Denied {
+                format!(
+                    "❌ **LOA Denied** ({yes} for, {no} against) — {by}'s leave request did not pass."
+                )
+            } else {
+                let counts = if outcome == LoaOutcome::AutoApproved {
+                    "no votes cast — auto-approved".to_string()
+                } else {
+                    format!("{yes} for, {no} against")
+                };
+                let start = window
+                    .as_ref()
+                    .map_or("?".to_string(), |w| format_utc_short_str(&w.start));
+                let end = window
+                    .as_ref()
+                    .map_or("?".to_string(), |w| format_utc_short_str(&w.end));
+                format!(
+                    "✅ **LOA Approved** ({counts}) — {by}'s {weeks}-week leave is granted ({start} → {end}). Goal stats are paused until then."
+                )
             };
             (reply, status.as_str())
         }
@@ -172,7 +171,7 @@ fn resolve_vote(data: &Data, vote: &VoteRecord, tally: Tally) -> Result<Option<S
         }
     };
     tx.commit()?;
-    let (kind, id, guild) = (vote.table().label(), vote.id, vote.guild_id);
+    let (kind, id, guild) = (vote.table().name(), vote.id, vote.guild_id);
     tracing::info!("{kind} id={id} guild={guild} resolved={status} ({yes}✅ {no}❌)");
     Ok(Some(reply))
 }
@@ -339,152 +338,158 @@ mod tests {
     use crate::db::gym::models::PostingKey;
     use crate::db::gym::queries as q;
     use crate::db::testing::{
-        self, GUILD, LOGGED_AT, VOTE_ENDS_AT, WEEK, open_dispute, open_leave_request,
+        GUILD, VOTE_ENDS_AT, VoteFixture, WEEK, dispute_fixture, loa_fixture, open_dispute,
+        open_leave_request, status,
     };
 
     fn set(ids: &[u64]) -> HashSet<u64> {
         ids.iter().copied().collect()
     }
 
-    fn data_with(count: u64) -> (Data, i64) {
-        let (db, period) = testing::guild_with_users(count);
-        (Data { db }, period)
+    fn draw(pick: &mut impl FnMut(usize) -> usize) -> HashSet<u64> {
+        (1u64..=4).chain([99]).filter(|_| pick(2) == 0).collect()
     }
 
-    fn on_leave(data: &Data, user: u64) -> bool {
-        q::get_active_loa_for_user(&data.db.conn(), GUILD, user, WEEK.0)
+    fn on_leave(d: &Data, u: u64) -> bool {
+        q::get_active_loa_for_user(&d.db.conn(), GUILD, u, WEEK.0)
             .unwrap()
             .is_some()
     }
 
-    fn logs_for(data: &Data, key: &PostingKey) -> usize {
-        q::get_disputed_users(&data.db.conn(), key).unwrap().len()
+    fn logs_for(d: &Data, k: &PostingKey) -> usize {
+        q::get_disputed_users(&d.db.conn(), k).unwrap().len()
     }
 
-    fn vote_key(vote: &VoteRecord) -> (&'static str, i64) {
-        (vote.table().label(), vote.id)
+    fn majority(y: usize, n: usize) -> bool {
+        matches!((y, n), (1, 0) | (2, 0) | (2, 1) | (3, 0) | (3, 1) | (3, 2))
     }
 
-    fn majority(yes: usize, no: usize) -> bool {
-        matches!(
-            (yes, no),
-            (1, 0) | (2, 0) | (2, 1) | (3, 0) | (3, 1) | (3, 2)
-        )
-    }
-
-    fn expected_loa(yes: usize, no: usize) -> bool {
-        matches!((yes, no), (0, 0)) || majority(yes, no)
-    }
-
-    fn loa_count(all: &[VoteRecord]) -> usize {
-        all.iter()
-            .filter(|v| matches!(&v.kind, VoteKind::Loa { .. }))
-            .count()
-    }
-
-    fn draw(pick: &mut impl FnMut(usize) -> usize, ids: &[u64]) -> HashSet<u64> {
-        ids.iter().copied().filter(|_| pick(2) == 0).collect()
-    }
-
-    fn random_tally(
-        data: &Data,
-        vote: &VoteRecord,
-        pick: &mut impl FnMut(usize) -> usize,
-    ) -> Tally {
-        let ids = [1, 2, 3, 4, 99];
-        let yes = draw(pick, &ids);
-        let no = draw(pick, &ids);
-        Tally::count(&yes, &no, &vote.voters(&data.db.conn()).unwrap())
-    }
-
-    fn check_resolution(data: &Data, vote: &VoteRecord, period: i64, tally: Tally, reply: &str) {
-        let Tally { yes, no } = tally;
-        match &vote.kind {
+    fn check_resolution(d: &Data, v: &VoteRecord, period: i64, t: Tally, r: &str) {
+        let Tally { yes, no } = t;
+        let has = |text: &str| r.contains(text);
+        match &v.kind {
             VoteKind::Loa { user_id, .. } => {
-                let approved = expected_loa(yes, no);
-                assert!(reply.contains("LOA Approved") == approved, "{reply}");
-                assert_eq!(
-                    reply.contains("auto-approved"),
-                    (yes, no) == (0, 0),
-                    "{reply}"
-                );
-                assert_eq!(on_leave(data, *user_id), approved);
+                let approved = (yes, no) == (0, 0) || majority(yes, no);
+                assert_eq!(has("LOA Approved"), approved, "{r}");
+                assert_eq!(has("auto-approved"), (yes, no) == (0, 0), "{r}");
+                assert_eq!(on_leave(d, *user_id), approved);
             }
             VoteKind::Dispute { key } => {
-                let majority = majority(yes, no);
-                let week_open = key.period_id == period;
-                let removed = majority && week_open;
-                assert_eq!(logs_for(data, key), usize::from(!removed), "{reply}");
-                assert!(reply.contains("Workout Removed") == removed, "{reply}");
+                let open = key.period_id == period;
+                let removed = majority(yes, no) && open;
+                assert_eq!(logs_for(d, key), usize::from(!removed), "{r}");
+                assert_eq!(has("Workout Removed"), removed, "{r}");
                 assert_eq!(
-                    reply.contains("week had already closed"),
-                    majority && !week_open,
-                    "{reply}"
+                    has("week had already closed"),
+                    majority(yes, no) && !open,
+                    "{r}"
                 );
             }
         }
     }
 
-    #[test]
-    fn tally_counts_eligible_voters_and_closes_early() {
-        let counted = Tally::count(&set(&[1, 9]), &set(&[2, 9]), &[1, 2, 3]);
-        assert_eq!((counted.yes, counted.no), (1, 1));
-        let both = Tally::count(&set(&[1, 2]), &set(&[2, 3]), &[1, 2, 3]);
-        assert_eq!((both.yes, both.no), (1, 1));
-        for (yes, no, decided) in [
-            (&[1u64, 2][..], &[][..], false),
-            (&[1, 2, 3][..], &[][..], true),
-            (&[1, 2][..], &[3, 4][..], true),
-        ] {
-            let t = Tally::count(&set(yes), &set(no), &[1, 2, 3, 4]);
-            assert_eq!(t.is_decided(4), decided, "{yes:?} {no:?}");
+    fn random_tally(d: &Data, v: &VoteRecord, p: &mut impl FnMut(usize) -> usize) -> Tally {
+        let voters = v.voters(&d.db.conn()).unwrap();
+        Tally::count(&draw(p), &draw(p), &voters)
+    }
+
+    fn expired(d: &Data, now: &str) -> Result<usize, Error> {
+        Ok(q::get_expired_pending_votes(&d.db.conn(), now)?.len())
+    }
+
+    fn log_vote(d: &Data, p: i64, u: u64, at: &str, id: u64) -> Result<Option<VoteRecord>, Error> {
+        let conn = d.db.conn();
+        q::insert_log(&conn, GUILD, u, p, "push", at)?;
+        let post = q::get_disputable_postings(&conn, GUILD)?
+            .into_iter()
+            .find(|p| p.key.logged_at == at);
+        Ok(post.map(|post| open_dispute(&conn, &post, id)))
+    }
+
+    fn outcome_fixture(loa: bool) -> VoteFixture {
+        if loa {
+            loa_fixture(&[1, 2, 3], 1, 500)
+        } else {
+            dispute_fixture(&[1, 2, 3], &[1], 501)
         }
     }
 
     #[test]
-    fn should_remove_only_added_ineligible_reactions() {
-        assert!(should_remove_reaction(false, ReactionChange::Added));
-        assert!(!should_remove_reaction(false, ReactionChange::Removed));
-        assert!(!should_remove_reaction(true, ReactionChange::Added));
-        assert!(!should_remove_reaction(true, ReactionChange::Removed));
-    }
-
-    #[test]
-    fn voters_exclude_requester_and_posted_users() {
-        let (data, period) = data_with(5);
-        let conn = data.db.conn();
-        assert_eq!(
-            open_leave_request(&conn, 2, 500).voters(&conn).unwrap(),
-            [1, 3, 4, 5]
-        );
-        q::insert_log(&conn, GUILD, 1, period, "push", LOGGED_AT).unwrap();
-        q::insert_log(&conn, GUILD, 2, period, "push", LOGGED_AT).unwrap();
-        let posting = q::get_disputable_postings(&conn, GUILD).unwrap().remove(0);
-        assert_eq!(
-            open_dispute(&conn, &posting, 501).voters(&conn).unwrap(),
-            [3, 4, 5]
-        );
-    }
-
-    #[test]
-    fn expiry_boundary_is_inclusive_and_excludes_resolved() {
-        let (data, period) = data_with(3);
-        let conn = data.db.conn();
-        q::insert_log(&conn, GUILD, 1, period, "push", LOGGED_AT).unwrap();
-        let posting = q::get_disputable_postings(&conn, GUILD).unwrap().remove(0);
-        let dispute = open_dispute(&conn, &posting, 500);
-        open_leave_request(&conn, 1, 501);
-        let expired = |now: &str| q::get_expired_pending_votes(&conn, now).unwrap().len();
-        assert_eq!(expired("2025-06-03T09:59:59Z"), 0);
-        assert_eq!(expired(VOTE_ENDS_AT), 2);
-        assert_eq!(expired("2025-06-03T10:00:01Z"), 2);
-        q::resolve_dispute(&conn, dispute.id, DisputeStatus::Kept).unwrap();
+    fn vote_tables() {
+        for (yes, no, voters, counts, decided) in [
+            (&[1u64, 9][..], &[2, 9][..], &[1, 2, 3][..], (1, 1), false),
+            (&[1, 2][..], &[2, 3][..], &[1, 2, 3][..], (1, 1), false),
+            (&[1, 2][..], &[][..], &[1, 2, 3, 4][..], (2, 0), false),
+            (&[1, 2, 3][..], &[][..], &[1, 2, 3, 4][..], (3, 0), true),
+            (&[1, 2][..], &[3, 4][..], &[1, 2, 3, 4][..], (2, 2), true),
+        ] {
+            let tally = Tally::count(&set(yes), &set(no), voters);
+            assert_eq!((tally.yes, tally.no), counts, "{yes:?} {no:?}");
+            assert_eq!(tally.is_decided(voters.len()), decided, "{yes:?} {no:?}");
+        }
+        for (eligible, change, remove) in [
+            (false, ReactionChange::Added, true),
+            (false, ReactionChange::Removed, false),
+            (true, ReactionChange::Added, false),
+            (true, ReactionChange::Removed, false),
+        ] {
+            assert_eq!(should_remove_reaction(eligible, change), remove);
+        }
+        for (loa, expected) in [(true, &[1u64, 3, 4, 5][..]), (false, &[3, 4, 5][..])] {
+            let fx = if loa {
+                loa_fixture(&[1, 2, 3, 4, 5], 2, 500)
+            } else {
+                dispute_fixture(&[1, 2, 3, 4, 5], &[1, 2], 501)
+            };
+            assert_eq!(
+                fx.vote.voters(&fx.data.db.conn()).unwrap(),
+                expected,
+                "loa={loa}"
+            );
+        }
+        for (loa, yes, no, closed, active, phrase) in [
+            (true, &[][..], &[][..], false, true, "auto-approved"),
+            (true, &[2][..], &[3][..], false, false, "LOA Denied"),
+            (true, &[2][..], &[][..], false, true, "LOA Approved"),
+            (true, &[][..], &[2][..], false, false, "LOA Denied"),
+            (false, &[2, 3][..], &[][..], false, true, "Workout Removed"),
+            (false, &[2][..], &[3][..], false, false, "Workout Kept"),
+            (false, &[][..], &[][..], false, false, "Workout Kept"),
+            (false, &[2, 3][..], &[][..], true, false, "already closed"),
+        ] {
+            let f = outcome_fixture(loa);
+            if closed {
+                q::close_current_period(&f.data.db.conn(), GUILD).unwrap();
+            }
+            let voters = f.vote.voters(&f.data.db.conn()).unwrap();
+            let tally = Tally::count(&set(yes), &set(no), &voters);
+            let reply = resolve_vote(&f.data, &f.vote, tally).unwrap().unwrap();
+            assert!(reply.contains(phrase), "{reply}");
+            let table = ["gym_log_disputes", "gym_loa_requests"][usize::from(loa)];
+            let expected = [["kept", "removed"], ["denied", "approved"]][usize::from(loa)]
+                [usize::from(active)];
+            assert_eq!(status(&f.data, table, f.vote.id), expected);
+            let states = [logs_for(&f.data, &f.posting.key) == 0, on_leave(&f.data, 1)];
+            assert_eq!(states[usize::from(loa)], active);
+            assert!(resolve_vote(&f.data, &f.vote, tally).unwrap().is_none());
+        }
+        let f = outcome_fixture(false);
+        open_leave_request(&f.data.db.conn(), 1, 501);
+        for (now, count) in [
+            ("2025-06-03T09:59:59Z", 0),
+            (VOTE_ENDS_AT, 2),
+            ("2025-06-03T10:00:01Z", 2),
+        ] {
+            assert_eq!(expired(&f.data, now).unwrap(), count);
+        }
+        q::resolve_dispute(&f.data.db.conn(), f.vote.id, DisputeStatus::Kept).unwrap();
+        assert_eq!(status(&f.data, "gym_log_disputes", f.vote.id), "kept");
         assert!(
-            q::get_pending_vote_by_message(&conn, 500)
+            q::get_pending_vote_by_message(&f.data.db.conn(), 500)
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(expired(VOTE_ENDS_AT), 1);
+        assert_eq!(expired(&f.data, VOTE_ENDS_AT).unwrap(), 1);
     }
 
     #[test]
@@ -497,47 +502,47 @@ mod tests {
             ((seed >> 33) as usize) % n.max(1)
         };
         for case in 0..80u64 {
-            let (data, mut period) = data_with(4);
-            let (mut all, mut done): (Vec<VoteRecord>, HashSet<(&'static str, i64)>) =
-                (Vec::new(), HashSet::new());
+            let f = dispute_fixture(&[1, 2, 3, 4], &[1], 10_000 + case * 100 + 99);
+            let data = f.data;
+            let mut period = f.period;
+            let mut all = vec![f.vote];
+            let mut done = HashSet::new();
             let mut week_end = WEEK.1.to_string();
             for step in 0..30u64 {
                 match pick(6) {
                     0 | 1 => {
-                        let at = format!("2025-06-02T10:00:{step:02}Z");
-                        let conn = data.db.conn();
-                        q::insert_log(&conn, GUILD, 1 + pick(3) as u64, period, "push", &at)?;
-                        if let Some(post) = q::get_disputable_postings(&conn, GUILD)?
-                            .into_iter()
-                            .find(|p| p.key.logged_at == at)
-                        {
-                            all.push(open_dispute(&conn, &post, 10_000 + case * 100 + step));
+                        let at = format!("2025-06-02T10:00:{:02}Z", step + 1);
+                        let user = 1 + pick(3) as u64;
+                        all.extend(log_vote(
+                            &data,
+                            period,
+                            user,
+                            &at,
+                            10_000 + case * 100 + step,
+                        )?);
+                    }
+                    2 => {
+                        let used = all
+                            .iter()
+                            .filter(|v| matches!(&v.kind, VoteKind::Loa { .. }))
+                            .count();
+                        if used < 4 {
+                            let vote = open_leave_request(
+                                &data.db.conn(),
+                                1 + used as u64,
+                                50_000 + case * 100 + step,
+                            );
+                            all.push(vote);
                         }
                     }
-                    2 if loa_count(&all) < 4 => {
-                        let user = 1 + loa_count(&all) as u64;
-                        all.push(open_leave_request(
-                            &data.db.conn(),
-                            user,
-                            50_000 + case * 100 + step,
-                        ));
-                    }
                     3 => {
-                        let conn = data.db.conn();
-                        assert_eq!(
-                            q::get_expired_pending_votes(&conn, "2025-06-03T09:59:59Z")?.len(),
-                            0
-                        );
-                        let due = q::get_expired_pending_votes(&conn, VOTE_ENDS_AT)?;
-                        assert_eq!(
-                            due.len(),
-                            q::get_expired_pending_votes(&conn, "2025-06-03T10:00:01Z")?.len()
-                        );
-                        drop(conn);
+                        assert_eq!(expired(&data, "2025-06-03T09:59:59Z")?, 0);
+                        let due = q::get_expired_pending_votes(&data.db.conn(), VOTE_ENDS_AT)?;
+                        assert_eq!(expired(&data, "2025-06-03T10:00:01Z")?, due.len());
                         for vote in due {
                             let tally = random_tally(&data, &vote, &mut pick);
                             let reply = resolve_vote(&data, &vote, tally)?.unwrap();
-                            assert!(done.insert(vote_key(&vote)));
+                            assert!(done.insert((vote.table().name(), vote.id)));
                             check_resolution(&data, &vote, period, tally, &reply);
                         }
                     }
@@ -545,9 +550,9 @@ mod tests {
                         let vote = all[pick(all.len())].clone();
                         let tally = random_tally(&data, &vote, &mut pick);
                         let reply = resolve_vote(&data, &vote, tally)?;
-                        if !done.insert(vote_key(&vote)) {
-                            assert!(reply.is_none(), "double close");
-                        } else if let Some(reply) = reply {
+                        let fresh = done.insert((vote.table().name(), vote.id));
+                        assert!(fresh || reply.is_none(), "double close");
+                        if fresh && let Some(reply) = reply {
                             check_resolution(&data, &vote, period, tally, &reply);
                         }
                     }
@@ -555,7 +560,7 @@ mod tests {
                         if pick(2) == 0 {
                             let pending = q::get_pending_disputes(&data.db.conn(), GUILD)?;
                             for vote in pending {
-                                assert!(done.insert(vote_key(&vote)));
+                                assert!(done.insert((vote.table().name(), vote.id)));
                                 assert!(resolve_vote(&data, &vote, Tally::default())?.is_some());
                             }
                         }
@@ -571,14 +576,10 @@ mod tests {
                 let disputable = q::get_disputable_postings(&data.db.conn(), GUILD)?;
                 for vote in &all {
                     if let VoteKind::Dispute { key } = &vote.kind {
-                        let status: String = data.db.conn().query_row(
-                            "SELECT status FROM gym_log_disputes WHERE id = ?",
-                            [vote.id],
-                            |r| r.get(0),
-                        )?;
+                        let outcome = status(&data, "gym_log_disputes", vote.id);
                         let logs = logs_for(&data, key);
-                        assert!(matches!(status.as_str(), "pending" | "kept" | "removed"));
-                        assert_eq!(logs == 0, status == "removed", "{} {}", vote.id, status);
+                        assert!(matches!(outcome.as_str(), "pending" | "kept" | "removed"));
+                        assert_eq!(logs == 0, outcome == "removed", "{} {}", vote.id, outcome);
                         assert!(!disputable.iter().any(|p| p.key == *key));
                     }
                 }

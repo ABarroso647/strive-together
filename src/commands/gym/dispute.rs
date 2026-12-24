@@ -54,13 +54,15 @@ pub async fn dispute(
         (id, posting, config.channel_id, voters, ends_at)
     };
     let activity = &posting.key.activity_type;
-    let workout = match posting.message {
-        Some(m) => format!(
-            "[**{activity}**](https://discord.com/channels/{}/{}/{})",
-            posting.key.guild_id, m.channel_id, m.message_id
-        ),
-        None => format!("**{activity}**"),
-    };
+    let workout = posting.message.map_or_else(
+        || format!("**{activity}**"),
+        |m| {
+            format!(
+                "[**{activity}**](https://discord.com/channels/{}/{}/{})",
+                posting.key.guild_id, m.channel_id, m.message_id
+            )
+        },
+    );
     let logged = parse_datetime(&posting.key.logged_at)
         .map(|dt| format!(" logged <t:{}:f>", dt.timestamp()))
         .unwrap_or_default();
@@ -162,28 +164,27 @@ mod tests {
     use crate::db::testing;
 
     #[test]
-    fn dispute_deadline_rejects_closed_weeks_and_caps_at_week_end() {
+    fn dispute_deadline_table() {
+        const CLOSED: &str = "This week has ended, so its workouts can't be disputed anymore.";
         let at = |s: &str| parse_datetime(s).unwrap();
         let week_end = at("2025-06-08T12:00:00Z");
-        for now in ["2025-06-08T12:00:00Z", "2025-06-08T12:00:01Z"] {
+        for (now, expected) in [
+            ("2025-06-08T12:00:00Z", Err(CLOSED)),
+            ("2025-06-08T12:00:01Z", Err(CLOSED)),
+            ("2025-06-08T11:59:59Z", Ok("2025-06-08T12:00:00Z")),
+            ("2025-06-05T12:00:00Z", Ok("2025-06-06T12:00:00Z")),
+        ] {
             assert_eq!(
                 dispute_deadline(at(now), week_end),
-                Err("This week has ended, so its workouts can't be disputed anymore.")
+                expected.map(at),
+                "{now}"
             );
         }
-        assert_eq!(
-            dispute_deadline(at("2025-06-08T11:59:59Z"), week_end).unwrap(),
-            week_end
-        );
-        assert_eq!(
-            dispute_deadline(at("2025-06-05T12:00:00Z"), week_end).unwrap(),
-            at("2025-06-06T12:00:00Z")
-        );
     }
 
     #[test]
-    fn autocomplete_hides_callers_own_workouts_and_groups_posts() {
-        let (db, period) = testing::guild_with_users(3);
+    fn autocomplete_table() {
+        let (db, period) = testing::configured_guild(&[(1, 3), (2, 3), (3, 3)]);
         let conn = db.conn();
         for (user, activity, at) in [
             (1, "push", "2025-06-02T10:00:00Z"),
@@ -194,15 +195,17 @@ mod tests {
         ] {
             queries::insert_log(&conn, 1, user, period, activity, at).unwrap();
         }
-        let types = |author_id| -> Vec<String> {
-            disputable_postings(&conn, 1, author_id)
+        for (author, expected) in [
+            (1, &["swim", "run"][..]),
+            (2, &["swim", "push"][..]),
+            (3, &["pull", "run", "push"][..]),
+        ] {
+            let types: Vec<_> = disputable_postings(&conn, 1, author)
                 .unwrap()
                 .into_iter()
                 .map(|p| p.key.activity_type)
-                .collect()
-        };
-        assert_eq!(types(1), ["swim", "run"]);
-        assert_eq!(types(2), ["swim", "push"]);
-        assert_eq!(types(3), ["pull", "run", "push"]);
+                .collect();
+            assert_eq!(types, expected, "author {author}");
+        }
     }
 }
