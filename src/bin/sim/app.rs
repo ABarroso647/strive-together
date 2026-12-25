@@ -418,6 +418,8 @@ impl App {
 mod tests {
     use super::*;
     use crate::feed::Bot;
+
+    const CONTENT: u16 = 8;
     use crate::fixture::{
         app as new_app, app_with, app_with_bot, ctrl_key, screen, screen_at, term_key, type_line,
     };
@@ -648,7 +650,7 @@ mod tests {
                         );
                     }
                     if image_rows[usize::from(y)] {
-                        let cell = &buffer[(super::GUTTER, y)];
+                        let cell = &buffer[(CONTENT, y)];
                         let style = cell.style();
                         assert!(
                             !cell.symbol().trim().is_empty()
@@ -656,13 +658,13 @@ mod tests {
                                 || style.bg != Some(palette::BG),
                             "{} {width}: y={y} image missing at col {}: {:?}",
                             scenario.name,
-                            super::GUTTER,
+                            CONTENT,
                             row_text(y)
                         );
                     } else if let Some(&first) = non.iter().find(|&&x| x >= 6) {
                         assert_eq!(
                             first,
-                            super::GUTTER,
+                            CONTENT,
                             "{} {width}: y={y} content starts at col {first}: {:?}",
                             scenario.name,
                             row_text(y)
@@ -751,17 +753,17 @@ mod tests {
                     let (y, x) = found[0];
                     if *first {
                         assert!(
-                            x > super::GUTTER,
+                            x > CONTENT,
                             "{} {width}: first post #{id} id belongs in the header: {x}",
                             scenario.name
                         );
                         for (i, ch) in bot_name.chars().enumerate() {
                             assert_eq!(
-                                sym(super::GUTTER + i as u16, y),
+                                sym(CONTENT + i as u16, y),
                                 ch.to_string(),
                                 "{} {width}: bot name at col {}: {:?}",
                                 scenario.name,
-                                super::GUTTER + i as u16,
+                                CONTENT + i as u16,
                                 row_text(y)
                             );
                         }
@@ -814,7 +816,7 @@ mod tests {
         assert!(footer.contains("Dismiss message"), "{footer}");
         assert_eq!(
             footer.len() - footer.trim_start().len(),
-            super::GUTTER as usize,
+            usize::from(CONTENT),
             "{footer}"
         );
         let header = text
@@ -847,7 +849,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             notice.len() - notice.trim_start().len(),
-            super::GUTTER as usize,
+            usize::from(CONTENT),
             "{notice}"
         );
     }
