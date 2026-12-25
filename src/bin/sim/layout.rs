@@ -127,7 +127,12 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Vec<Block> {
                             Author::Bot => Actor::Bot,
                             Author::User(name) => Actor::User(name),
                         },
-                        markdown::render(&post.content, palette::fg(palette::TEXT), ctx.resolve),
+                        markdown::render(
+                            &post.content,
+                            palette::fg(palette::TEXT),
+                            ctx.resolve,
+                            feed.clock,
+                        ),
                         post.files
                             .iter()
                             .enumerate()
@@ -148,7 +153,7 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Vec<Block> {
                     ),
                     Reply::Ephemeral { text, .. } => (
                         Actor::Bot,
-                        markdown::render(text, palette::fg(palette::TEXT), ctx.resolve),
+                        markdown::render(text, palette::fg(palette::TEXT), ctx.resolve, feed.clock),
                         Vec::new(),
                         Kind::Ephemeral,
                         true,
