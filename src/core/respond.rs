@@ -37,6 +37,13 @@ pub struct Prompt {
     pub timed_out: &'static str,
 }
 
+/// Whether [`Channel::people`] also downloads each member's avatar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Avatars {
+    Skip,
+    Download,
+}
+
 /// The jump link to a message in a guild channel.
 pub fn message_link(guild_id: u64, message: MessageRef) -> String {
     format!(
@@ -48,7 +55,12 @@ pub fn message_link(guild_id: u64, message: MessageRef) -> String {
 /// What the bot can do in a channel, inside or outside a command.
 pub trait Channel: Sync {
     fn now(&self) -> DateTime<Utc>;
-    fn people(&self, guild_id: u64, user_ids: &[u64]) -> impl Future<Output = People> + Send;
+    fn people(
+        &self,
+        guild_id: u64,
+        user_ids: &[u64],
+        avatars: Avatars,
+    ) -> impl Future<Output = People> + Send;
     /// Posts the text and files of `post` without a command line; reactions are added with `react`.
     fn send(
         &self,

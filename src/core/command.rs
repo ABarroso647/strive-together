@@ -2,7 +2,7 @@ use crate::Error;
 use crate::core::dispute;
 use crate::core::loa::{self, Asked};
 use crate::core::log::{self, Logged, WeeksAgo};
-use crate::core::respond::{Channel, Respond, Visibility, message_link};
+use crate::core::respond::{Avatars, Channel, Respond, Visibility, message_link};
 use crate::core::season;
 use crate::core::vote::{self, VOTE_EMOJIS};
 use crate::db::Database;
@@ -252,7 +252,7 @@ async fn close_season(
         };
         (closed, members)
     };
-    let people = channel.people(guild_id, &members).await;
+    let people = channel.people(guild_id, &members, Avatars::Download).await;
     let recap = season::recap(&db.conn(), closed, &people)?;
     let photo = match recap.hyped() {
         Some(hyped) => channel.hyped_photo(hyped).await,

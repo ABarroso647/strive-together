@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 
 use super::{Author, Event, MESSAGE_ID_BASE, Reaction, Sim};
 use crate::Error;
-use crate::core::respond::{Channel, Prompt, Respond, Visibility};
+use crate::core::respond::{Avatars, Channel, Prompt, Respond, Visibility};
 use crate::core::vote::VOTE_EMOJIS;
 use crate::core::{People, Post};
 use crate::db::gym::models::{MessageRef, VoteRecord};
@@ -213,7 +213,7 @@ impl Channel for SimIo<'_> {
         self.now
     }
 
-    async fn people(&self, _guild_id: u64, _user_ids: &[u64]) -> People {
+    async fn people(&self, _guild_id: u64, _user_ids: &[u64], _avatars: Avatars) -> People {
         self.people.clone()
     }
 

@@ -11,7 +11,7 @@ use poise::serenity_prelude::{
 };
 
 use crate::core::command::{self, Command, Ran};
-use crate::core::respond::{ButtonStyle, Channel, Prompt, Respond, Visibility};
+use crate::core::respond::{Avatars, ButtonStyle, Channel, Prompt, Respond, Visibility};
 use crate::core::{People, Person, Post};
 use crate::db::gym::models::MessageRef;
 use crate::{Data, Error};
@@ -20,16 +20,6 @@ const REFRESH_URLS: &str = "https://discord.com/api/v10/attachments/refresh-urls
 
 pub async fn fetch_people(http: &Http, guild_id: u64, user_ids: &[u64]) -> People {
     fetch_people_with(http, guild_id, user_ids, None).await
-}
-
-/// Like [`fetch_people`], also downloading PNG avatars.
-pub async fn fetch_people_with_avatars(
-    http: &Http,
-    client: &reqwest::Client,
-    guild_id: u64,
-    user_ids: &[u64],
-) -> People {
-    fetch_people_with(http, guild_id, user_ids, Some(client)).await
 }
 
 async fn fetch_people_with(
@@ -97,12 +87,17 @@ impl Channel for HttpIo<'_> {
         Utc::now()
     }
 
-    async fn people(&self, guild_id: u64, user_ids: &[u64]) -> People {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        fetch_people_with_avatars(self.0, &client, guild_id, user_ids).await
+    async fn people(&self, guild_id: u64, user_ids: &[u64], avatars: Avatars) -> People {
+        match avatars {
+            Avatars::Skip => fetch_people(self.0, guild_id, user_ids).await,
+            Avatars::Download => {
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(20))
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new());
+                fetch_people_with(self.0, guild_id, user_ids, Some(&client)).await
+            }
+        }
     }
 
     async fn hyped_photo(&self, hyped: &crate::core::wrapped::Hyped) -> Option<Vec<u8>> {

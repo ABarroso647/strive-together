@@ -697,7 +697,7 @@ mod tests {
 
     use super::*;
     use crate::core::reactions::FIRE;
-    use crate::core::respond::{Channel, Prompt};
+    use crate::core::respond::{Avatars, Channel, Prompt};
     use crate::core::{People, loa};
     use crate::db::gym::models::{MessageRef, VoteRecord};
     use crate::tasks::gym::votes::{Tally, VoteIo};
@@ -715,9 +715,19 @@ mod tests {
         now: DateTime<Utc>,
         messages: Mutex<usize>,
         steps: Mutex<Vec<Step>>,
+        avatars: Mutex<Vec<Avatars>>,
     }
 
     impl Recorder {
+        fn new(now: DateTime<Utc>) -> Self {
+            Self {
+                now,
+                messages: Mutex::default(),
+                steps: Mutex::default(),
+                avatars: Mutex::default(),
+            }
+        }
+
         fn record(&self, step: Step) {
             self.steps.lock().unwrap().push(step);
         }
@@ -758,7 +768,8 @@ mod tests {
             self.now
         }
 
-        async fn people(&self, _guild_id: u64, _user_ids: &[u64]) -> People {
+        async fn people(&self, _guild_id: u64, _user_ids: &[u64], avatars: Avatars) -> People {
+            self.avatars.lock().unwrap().push(avatars);
             People::default()
         }
 
@@ -863,11 +874,7 @@ mod tests {
                 vec![Defer(Public), Reply(Public)],
             ),
         ];
-        let rec = Recorder {
-            now: sim.seeded.now,
-            messages: Mutex::default(),
-            steps: Mutex::default(),
-        };
+        let rec = Recorder::new(sim.seeded.now);
         let (mut asked, mut covered) = (None, BTreeSet::new());
         for (who, line, expected) in rows {
             let user_id = cast[who].user_id();
@@ -905,5 +912,32 @@ mod tests {
             "season new",
         ];
         assert_eq!(covered, BTreeSet::from(all));
+    }
+
+    #[test]
+    fn only_the_season_close_downloads_avatars() {
+        let sim = Sim::demo();
+        let (db, guild) = (&sim.seeded.db, sim.seeded.guild_id);
+        let rec = Recorder::new(sim.seeded.now);
+        let config = crate::db::gym::queries::get_guild_config(&db.conn(), guild)
+            .unwrap()
+            .unwrap();
+        let weekly =
+            crate::tasks::gym::weekly_check::post_rollover(&rec, &rec, db, &config, |_, _| {
+                Ok(Vec::new())
+            });
+        block_on(weekly).unwrap();
+        let admin = sim.cast()[0].user_id();
+        let args = ["season", "end", "include_current_week:true"];
+        let close = sim.parse(admin, &args).unwrap().unwrap();
+        let channel = sim.seeded.channel_id;
+        block_on(command::run(
+            &rec, &rec, &rec, db, guild, channel, admin, close,
+        ))
+        .unwrap();
+        assert_eq!(
+            *rec.avatars.lock().unwrap(),
+            [Avatars::Skip, Avatars::Skip, Avatars::Download]
+        );
     }
 }
