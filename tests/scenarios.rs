@@ -81,16 +81,17 @@ fn scenarios_run_their_scripts() {
 
     let (driver, events) = history("season-end");
     let admin = driver.users()[0].clone();
-    let denied = |p: &[Event]| matches!((&p[0], &p[1]), (Event::Command { user, line }, Event::Ephemeral { user: seen, text }) if user != &admin && line == "/gym season end" && seen == user && text == "The application did not respond");
+    let denied = |p: &[Event]| matches!((&p[0], &p[1]), (Event::Command { user, line }, Event::Ephemeral { user: seen, text }) if user != &admin && line == "/gym season end include_current_week:true" && seen == user && text == "The application did not respond");
     assert!(events.windows(2).any(denied));
-    let cmd = events.iter().position(|e| matches!(e, Event::Command { user, line } if user == &admin && line == "/gym season end")).unwrap();
+    let cmd = events.iter().position(|e| matches!(e, Event::Command { user, line } if user == &admin && line == "/gym season end include_current_week:true")).unwrap();
     let pos = |needle| post_at(&events, cmd + 1, needle).0;
-    let (reply, summary, stats) = (
-        pos("**Szn 3** has ended and its final week has been posted."),
-        pos("**Weekly Summary — Dec 20 to Dec 27**"),
-        pos("**Szn 3 Stats — totals through Dec 27**"),
+    let (reply, summary, stats, wrapped) = (
+        pos("closed early; its summary is posted below."),
+        pos("**Weekly Summary — Dec 20 to Dec 20**"),
+        pos("**Szn 3 Stats — totals through Dec 20**"),
+        pos("🏁 **Szn 3 Wrapped**"),
     );
-    assert!(reply < summary && summary < stats);
+    assert!(reply < summary && summary < stats && stats < wrapped);
     let (list, post) = post_at(&events, cmd, "• **Szn 3** — 2026-08-23 to 2026-12-20");
     assert!(!post.content.contains("*(current)*"));
     assert!(
@@ -103,7 +104,7 @@ fn scenarios_run_their_scripts() {
     let (driver, events) = history("season-new");
     assert!(has(
         &events,
-        "**Szn 3** has ended. **Szn 4** is now active — the current week carries over."
+        "**Szn 3** has ended. Its last week was Dec 13 – Dec 20; the week that started Dec 20 counts toward **Szn 4**, which is now active."
     ));
     assert!(has(&events, "• **Szn 4** — 2026-12-20 to now *(current)*"));
     assert!(
@@ -324,4 +325,13 @@ fn loa_vote_scenario_approves_denies_and_auto_approves() {
     assert_eq!(status_for(p1), "approved");
     assert_eq!(status_for(p2), "denied");
     assert_eq!(status_for(p3), "approved");
+}
+
+#[test]
+fn scenarios_are_deterministic() {
+    for scenario in scenarios() {
+        let first = (scenario.build)().history().to_vec();
+        let second = (scenario.build)().history().to_vec();
+        assert_eq!(first, second, "{} is not deterministic", scenario.name);
+    }
 }

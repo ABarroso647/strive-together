@@ -3,111 +3,402 @@ use rusqlite::Connection;
 
 use crate::Error;
 use crate::core::rollover::{self, NextPeriod};
+use crate::core::wrapped::Wrapped;
+use crate::core::wrapped::stats::{Week, season_weeks};
 use crate::core::{People, Post};
 use crate::db::Database;
-use crate::db::gym::models::{GuildConfig, Period};
-use crate::db::gym::queries as q;
-use crate::util::time::format_datetime;
+use crate::db::gym::models::{GuildConfig, Period, Season};
+use crate::db::gym::queries;
+use crate::util::time::{format_datetime, parse_datetime, short_date};
 
-pub fn new(
+/// What follows the closing season.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum After {
+    /// `/gym season end`: no season until `/gym season new`.
+    OffSeason,
+    /// `/gym season new`: the next season starts right away.
+    NextSeason,
+}
+
+/// What to do with the current week when closing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CurrentWeek {
+    /// Leave it for after the close: off-season, or the new season.
+    Exclude,
+    /// Count it in the ending season, closing it now if it is still running.
+    Include,
+}
+
+impl CurrentWeek {
+    fn includes(self) -> bool {
+        self == Self::Include
+    }
+}
+
+impl From<bool> for CurrentWeek {
+    fn from(include: bool) -> Self {
+        if include {
+            Self::Include
+        } else {
+            Self::Exclude
+        }
+    }
+}
+
+/// What a season command will do, decided by [`prepare`].
+pub enum Target {
+    /// Before any season: label past history Szn 1 and open Szn 2.
+    LabelHistory,
+    /// While off-season: open the next season with no season to close.
+    OpenFromOffSeason,
+    /// Close this active season, then either go off-season or open the next one.
+    Close { season: Season, after: After },
+}
+
+/// A season about to close, checked by [`prepare`].
+pub struct Closing {
+    pub config: GuildConfig,
+    pub current_week: CurrentWeek,
+    pub target: Target,
+    /// The current week, if tracking has started.
+    pub period: Option<Period>,
+}
+
+/// Within this long of the current week's natural end, an early rollover uses that end as
+/// its moment, so the next week isn't a sliver the background task immediately rolls over.
+const BOUNDARY_GRACE: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
+
+impl Closing {
+    fn period_end(&self) -> Option<DateTime<Utc>> {
+        self.period
+            .as_ref()
+            .and_then(|p| parse_datetime(&p.end_time).ok())
+    }
+
+    fn closes_a_season(&self) -> bool {
+        matches!(self.target, Target::Close { .. })
+    }
+
+    /// Whether the current week is closed before its natural end and counted in the closing season.
+    pub fn closes_early(&self, now: DateTime<Utc>) -> bool {
+        self.current_week.includes()
+            && self.closes_a_season()
+            && self
+                .period_end()
+                .is_some_and(|end| end - now > BOUNDARY_GRACE)
+    }
+
+    /// Whether [`final_week`] rolls the current week over: it is counted now, or it has ended
+    /// and must be archived into the closing season before the season closes.
+    pub fn needs_rollover(&self, now: DateTime<Utc>) -> bool {
+        self.closes_a_season()
+            && self.period.is_some()
+            && (self.current_week.includes() || self.period_end().is_some_and(|end| now >= end))
+    }
+}
+
+/// A closed season: the reply to the command, and the season whose wrapped follows it.
+pub struct Closed {
+    pub reply: String,
+    pub season_id: Option<i64>,
+}
+
+/// `/gym season end` and `/gym season new`, step 1: checks there is something to close.
+pub fn prepare(
     conn: &Connection,
     guild_id: u64,
-    user_id: u64,
-    now: DateTime<Utc>,
-) -> Result<String, Error> {
-    if q::get_guild_config(conn, guild_id)?.is_none() {
-        return Err("Gym tracker not set up.".into());
-    }
-
-    let now_str = format_datetime(&now);
-    let count = q::count_seasons(conn, guild_id)?;
-    if count == 0 {
-        let first = q::insert_season(conn, guild_id, "Szn 1", &now_str)?;
-        q::tag_unassigned_periods(conn, guild_id, first)?;
-    }
-    q::close_current_season(conn, guild_id, &now_str)?;
-    let previous = format!("Szn {}", count.max(1));
-    let next = format!("Szn {}", count.max(1) + 1);
-    let new_id = q::insert_season(conn, guild_id, &next, &now_str)?;
-    if let Some(period) = q::get_current_period(conn, guild_id)? {
-        q::set_period_season(conn, period.id, new_id)?;
-    }
-    tracing::info!("guild={guild_id} user={user_id} cmd=season_new new_season={next} id={new_id}");
-    Ok(if count == 0 {
-        format!(
-            "All past history labeled **{previous}**. **{next}** is now active — new weeks will count toward it."
-        )
+    after: After,
+    current_week: CurrentWeek,
+) -> Result<Closing, Error> {
+    let config = queries::get_guild_config(conn, guild_id)?.ok_or("Gym tracker not set up.")?;
+    let season = queries::get_current_season(conn, guild_id)?;
+    let target = match (after, season) {
+        (After::OffSeason, None) => return Err("No active season to end.".into()),
+        (After::OffSeason, Some(season)) | (After::NextSeason, Some(season)) => {
+            Target::Close { season, after }
+        }
+        (After::NextSeason, None) if queries::count_seasons(conn, guild_id)? == 0 => {
+            Target::LabelHistory
+        }
+        (After::NextSeason, None) => Target::OpenFromOffSeason,
+    };
+    let period = if config.started {
+        queries::get_current_period(conn, guild_id)?
     } else {
-        format!(
-            "**{previous}** has ended. **{next}** is now active — the current week carries over."
-        )
+        None
+    };
+    Ok(Closing {
+        config,
+        current_week,
+        target,
+        period,
     })
 }
 
-pub enum FinalWeek {
-    None,
-    Active(Period),
-}
-
-pub struct Ending {
-    pub name: String,
-    pub config: GuildConfig,
-    pub week: FinalWeek,
-}
-
-pub fn prepare_end(conn: &Connection, guild_id: u64) -> Result<Ending, Error> {
-    let config = q::get_guild_config(conn, guild_id)?.ok_or("Gym tracker not set up.")?;
-
-    let name = q::get_current_season(conn, guild_id)?
-        .ok_or("No active season to end.")?
-        .name;
-    let week = if config.started {
-        q::get_current_period(conn, guild_id)?.map_or(FinalWeek::None, FinalWeek::Active)
-    } else {
-        FinalWeek::None
-    };
-
-    Ok(Ending { name, config, week })
-}
-
+/// Step 2: before the season closes, rolls over the current week if it is counted now or
+/// already overdue, so its results land in the closing season. Returns the week's summary posts.
 pub fn final_week(
     db: &Database,
-    ending: &Ending,
+    closing: &Closing,
     people: &People,
     now: DateTime<Utc>,
 ) -> Result<Vec<Post>, Error> {
-    let FinalWeek::Active(period) = &ending.week else {
+    if !closing.closes_a_season() {
+        return Ok(Vec::new());
+    }
+    let (Some(period), Some(end)) = (&closing.period, closing.period_end()) else {
         return Ok(Vec::new());
     };
+    if !closing.current_week.includes() {
+        if now < end {
+            return Ok(Vec::new());
+        }
+        // Overdue and not counted early: archive it as a normal week so the closing season
+        // keeps it; the next week starts at its end, which becomes the season boundary.
+        return rollover::rollover_period(
+            db,
+            &closing.config,
+            period,
+            people,
+            now,
+            NextPeriod::default(),
+        );
+    }
+    let at = if now < end && end - now > BOUNDARY_GRACE {
+        now
+    } else {
+        end
+    };
+    let early = (at < end).then(|| Period {
+        end_time: format_datetime(&at),
+        ..period.clone()
+    });
+    if let Some(early) = &early {
+        queries::update_period_end(&db.conn(), early.id, &early.end_time)?;
+    }
     let next = NextPeriod {
-        start: rollover::PeriodStart::At(now),
+        start: if now < end {
+            rollover::PeriodStart::At(at)
+        } else {
+            rollover::PeriodStart::Natural
+        },
         season: rollover::SeasonAssignment::Unassigned,
     };
-    rollover::rollover_period(db, &ending.config, period, people, now, next)
+    let roll_at = if now >= end { now } else { at };
+    rollover::rollover_period(
+        db,
+        &closing.config,
+        early.as_ref().unwrap_or(period),
+        people,
+        roll_at,
+        next,
+    )
 }
 
+fn span(week: &Week) -> String {
+    format!("{} – {}", short_date(&week.start), short_date(&week.end))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplyPlace {
+    Here,
+    Channel(u64),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn close_reply(
+    season_name: &str,
+    weeks: &[Week],
+    early: bool,
+    next: Option<&str>,
+    current_start: Option<DateTime<Utc>>,
+    wrapped_follows: bool,
+    place: ReplyPlace,
+) -> String {
+    let active = next.map_or_else(String::new, |name| format!(" **{name}** is now active."));
+    let suffix = match (weeks.last(), current_start) {
+        (None, _) => format!(" It had no completed weeks.{active}"),
+        (Some(last), _) if early => {
+            let posted = match place {
+                ReplyPlace::Here => "its summary is posted below.".to_string(),
+                ReplyPlace::Channel(id) if wrapped_follows => {
+                    format!("its summary and the wrapped are posted in <#{id}>.")
+                }
+                ReplyPlace::Channel(id) => format!("its summary is posted in <#{id}>."),
+            };
+            format!(
+                " Its last week was {}, closed early; {posted}{active}",
+                span(last)
+            )
+        }
+        (Some(last), Some(start)) => {
+            let detail = match next {
+                Some(name) => format!("counts toward **{name}**, which is now active."),
+                None => "isn't part of it.".to_string(),
+            };
+            format!(
+                " Its last week was {}; the week that started {} {detail}",
+                span(last),
+                short_date(&start)
+            )
+        }
+        (Some(last), None) => format!(" Its last week was {}.{active}", span(last)),
+    };
+    let mut reply = format!("**{season_name}** has ended.{suffix}");
+    if wrapped_follows {
+        match place {
+            ReplyPlace::Here => reply.push_str("\nHere's the wrapped 👇"),
+            ReplyPlace::Channel(_) if early => {}
+            ReplyPlace::Channel(id) => {
+                reply.push_str(&format!("\nThe wrapped is posted in <#{id}>."));
+            }
+        }
+    }
+    reply
+}
+
+/// Step 3: closes the season at the start of the current week (or now, if it was rolled over
+/// or tracking hasn't started), moves the current week out of it, and opens the next season.
 pub fn close(
     conn: &Connection,
     user_id: u64,
-    ending: &Ending,
+    closing: &Closing,
+    command_channel_id: u64,
     now: DateTime<Utc>,
-) -> Result<String, Error> {
-    let guild_id = ending.config.guild_id;
-    q::close_current_season(conn, guild_id, &format_datetime(&now))?;
+) -> Result<Closed, Error> {
+    let guild_id = closing.config.guild_id;
+    let current = closing
+        .config
+        .started
+        .then(|| queries::get_current_period(conn, guild_id))
+        .transpose()?
+        .flatten();
+    let current_start = current
+        .as_ref()
+        .map(|p| parse_datetime(&p.start_time))
+        .transpose()?;
+    let boundary = format_datetime(&current_start.unwrap_or(now));
 
-    tracing::info!(
-        "guild={guild_id} user={user_id} cmd=season_end season={}",
-        ending.name
-    );
-    Ok(format!(
-        "**{}** has ended and its final week has been posted. Use `/gym season new` to start the next one.",
-        ending.name
-    ))
+    match &closing.target {
+        Target::LabelHistory => {
+            let now_str = format_datetime(&now);
+            let szn1_id = queries::insert_season(conn, guild_id, "Szn 1", &now_str)?;
+            queries::tag_unassigned_periods(conn, guild_id, szn1_id)?;
+            queries::close_current_season(conn, guild_id, &now_str)?;
+            let szn2_id = queries::insert_season(conn, guild_id, "Szn 2", &now_str)?;
+            if let Some(period) = &current {
+                queries::set_period_season(conn, period.id, szn2_id)?;
+            }
+            tracing::info!(
+                "guild={guild_id} user={user_id} cmd=season_new szn1_id={szn1_id} szn2_id={szn2_id}"
+            );
+            Ok(Closed {
+                reply: "All past history labeled **Szn 1**. **Szn 2** is now active — new weeks will count toward it.".to_string(),
+                season_id: None,
+            })
+        }
+        Target::OpenFromOffSeason => {
+            let name = format!("Szn {}", queries::count_seasons(conn, guild_id)? + 1);
+            let id = queries::insert_season(conn, guild_id, &name, &boundary)?;
+            if let Some(period) = &current {
+                queries::set_period_season(conn, period.id, id)?;
+            }
+            tracing::info!("guild={guild_id} user={user_id} cmd=season_new new_season={name}");
+            let reply = if current_start.is_some() {
+                format!("**{name}** is now active — the current week counts toward it.")
+            } else {
+                format!("**{name}** is now active.")
+            };
+            Ok(Closed {
+                reply,
+                season_id: None,
+            })
+        }
+        Target::Close { season, after } => {
+            queries::close_current_season(conn, guild_id, &boundary)?;
+            let next = match after {
+                After::OffSeason => {
+                    if let Some(period) = &current {
+                        queries::clear_period_season(conn, period.id)?;
+                    }
+                    None
+                }
+                After::NextSeason => {
+                    let name = format!("Szn {}", queries::count_seasons(conn, guild_id)? + 1);
+                    let id = queries::insert_season(conn, guild_id, &name, &boundary)?;
+                    if let Some(period) = &current {
+                        queries::set_period_season(conn, period.id, id)?;
+                    }
+                    Some(name)
+                }
+            };
+            let weeks = season_weeks(conn, guild_id, season.id)?;
+            let wrapped_follows = !weeks.is_empty()
+                && !queries::get_season_user_stats(conn, guild_id, Some(season.id))?.is_empty();
+            let place = if command_channel_id == closing.config.channel_id {
+                ReplyPlace::Here
+            } else {
+                ReplyPlace::Channel(closing.config.channel_id)
+            };
+            let reply = close_reply(
+                &season.name,
+                &weeks,
+                closing.closes_early(now),
+                next.as_deref(),
+                current_start,
+                wrapped_follows,
+                place,
+            );
+            tracing::info!(
+                "guild={guild_id} user={user_id} cmd=season_close season={} include_current_week={} next={next:?}",
+                season.name,
+                closing.current_week.includes()
+            );
+            Ok(Closed {
+                reply,
+                season_id: Some(season.id),
+            })
+        }
+    }
 }
 
+/// The reply and the closed season's wrapped stats, ready to render.
+pub struct Recap {
+    reply: String,
+    wrapped: Option<Wrapped>,
+}
+
+/// Step 4: loads the closed season's wrapped when it has completed weeks.
+pub fn recap(conn: &Connection, closed: Closed, people: &People) -> Result<Recap, Error> {
+    let wrapped = match closed.season_id {
+        Some(season_id) => Wrapped::load(conn, season_id, people)?,
+        None => None,
+    };
+    Ok(Recap {
+        reply: closed.reply,
+        wrapped,
+    })
+}
+
+impl Recap {
+    /// The season's most hyped workout, if any post got a 🔥.
+    pub fn hyped(&self) -> Option<&crate::core::wrapped::Hyped> {
+        self.wrapped.as_ref().and_then(|w| w.hyped.as_ref())
+    }
+
+    /// The command reply and the wrapped.
+    pub fn into_parts(self) -> (String, Option<Wrapped>) {
+        (self.reply, self.wrapped)
+    }
+}
+
+/// `/gym season list`.
 pub fn list(conn: &Connection, guild_id: u64) -> Result<String, Error> {
-    q::get_guild_config(conn, guild_id)?.ok_or("Gym tracker not set up.")?;
-    let seasons = q::get_all_seasons(conn, guild_id)?;
+    if queries::get_guild_config(conn, guild_id)?.is_none() {
+        return Err("Gym tracker not set up.".into());
+    }
+
+    let seasons = queries::get_all_seasons(conn, guild_id)?;
     if seasons.is_empty() {
         return Ok(
             "No seasons yet. Use `/gym season new` to label your history and start a new season."
@@ -115,43 +406,225 @@ pub fn list(conn: &Connection, guild_id: u64) -> Result<String, Error> {
         );
     }
 
-    Ok(seasons
+    let lines: Vec<String> = seasons
         .iter()
         .map(|s| {
-            let end = s.end_time.as_deref().map_or("now", |e| &e[..10]);
+            let start = &s.start_time[..10];
+            let end = s.end_time.as_deref().map(|e| &e[..10]).unwrap_or("now");
             let status = if s.is_current { " *(current)*" } else { "" };
-            format!(
-                "• **{}** — {} to {}{}",
-                s.name,
-                &s.start_time[..10],
-                end,
-                status
-            )
+            format!("• **{}** — {} to {}{}", s.name, start, end, status)
         })
-        .collect::<Vec<_>>()
-        .join("\n"))
+        .collect();
+    Ok(lines.join("\n"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sim"))]
 mod tests {
     use super::*;
-    use crate::db::testing::{self, GUILD, WEEK};
-    use crate::util::time::parse_datetime;
+    use crate::db::testing::{self, CHANNEL, GUILD, WEEK};
+    use crate::sim::seed::{Seeded, demo_season};
+
+    const WEEK_START: &str = "2026-12-20T12:00:00+00:00";
+    const NEXT_WEEK_START: &str = "2026-12-27T12:00:00+00:00";
+    const OVERDUE: &str = "2026-12-27T12:00:30+00:00";
+
+    fn at(text: &str) -> DateTime<Utc> {
+        parse_datetime(text).unwrap()
+    }
+    fn season(conn: &Connection, guild: u64, name: &str) -> Season {
+        queries::get_all_seasons(conn, guild)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.name == name)
+            .unwrap()
+    }
+    fn period_end_time(conn: &Connection, id: i64) -> String {
+        conn.query_row("SELECT end_time FROM gym_periods WHERE id=?", [id], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+    fn current(conn: &Connection, guild: u64) -> Period {
+        queries::get_current_period(conn, guild).unwrap().unwrap()
+    }
+    fn period_season(conn: &Connection) -> Option<i64> {
+        conn.query_row(
+            "SELECT season_id FROM gym_periods WHERE is_current=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    struct Run {
+        closed: Closed,
+        rollover: Vec<Post>,
+        old_period: i64,
+        needs: bool,
+        early: bool,
+    }
+
+    fn close_demo(
+        after: After,
+        current_week: CurrentWeek,
+        when: Option<&str>,
+        elsewhere: bool,
+    ) -> (Seeded, Run, DateTime<Utc>) {
+        let seeded = demo_season();
+        let now = when.map_or(seeded.now, at);
+        let closing = prepare(&seeded.db.conn(), seeded.guild_id, after, current_week).unwrap();
+        let (needs, early) = (closing.needs_rollover(now), closing.closes_early(now));
+        let old_period = closing.period.as_ref().unwrap().id;
+        let rollover = final_week(&seeded.db, &closing, &seeded.people, now).unwrap();
+        let command_channel = if elsewhere {
+            seeded.channel_id + 1
+        } else {
+            seeded.channel_id
+        };
+        let closed = close(&seeded.db.conn(), 1, &closing, command_channel, now).unwrap();
+        let run = Run {
+            closed,
+            rollover,
+            old_period,
+            needs,
+            early,
+        };
+        (seeded, run, now)
+    }
+
+    #[test]
+    fn season_close_cases() {
+        use After::{NextSeason, OffSeason};
+        use CurrentWeek::{Exclude, Include};
+        type Case = (After, CurrentWeek, Option<&'static str>, bool, bool, bool);
+        let cases: &[Case] = &[
+            (OffSeason, Exclude, None, false, false, false),
+            (NextSeason, Exclude, None, false, false, false),
+            (OffSeason, Include, None, true, true, false),
+            (NextSeason, Include, None, true, true, false),
+            (OffSeason, Exclude, Some(OVERDUE), false, true, false),
+            (NextSeason, Exclude, Some(OVERDUE), false, true, false),
+            (NextSeason, Include, Some(OVERDUE), false, true, false),
+            (
+                OffSeason,
+                Include,
+                Some("2026-12-27T11:59:00+00:00"),
+                false,
+                true,
+                false,
+            ),
+            (OffSeason, Include, None, true, true, true),
+            (NextSeason, Exclude, None, false, false, true),
+        ];
+        for &(after, current_week, when, early, needs, elsewhere) in cases {
+            let next = (after == After::NextSeason).then_some("Szn 4");
+            let (s, run, now) = close_demo(after, current_week, when, elsewhere);
+            assert_eq!(
+                (run.early, run.needs, run.rollover.len()),
+                (early, needs, if needs { 2 } else { 0 })
+            );
+            assert_eq!(run.closed.reply.contains("closed early"), early);
+            if elsewhere {
+                let expected = if early {
+                    format!(
+                        "its summary and the wrapped are posted in <#{}>.",
+                        s.channel_id
+                    )
+                } else {
+                    format!("The wrapped is posted in <#{}>.", s.channel_id)
+                };
+                assert!(run.closed.reply.contains(&expected));
+                assert!(!run.closed.reply.contains("below") && !run.closed.reply.contains('👇'));
+            } else {
+                assert!(run.closed.reply.ends_with("Here's the wrapped 👇"));
+                assert_eq!(
+                    run.closed.reply.contains("its summary is posted below."),
+                    early
+                );
+            }
+            let conn = s.db.conn();
+            let szn3 = season(&conn, s.guild_id, "Szn 3");
+            let natural_end = if needs { NEXT_WEEK_START } else { WEEK_START };
+            let stamp = if early {
+                format_datetime(&now)
+            } else {
+                natural_end.into()
+            };
+            assert_eq!(szn3.end_time.as_deref(), Some(stamp.as_str()));
+            let expected_weeks = if needs { 18 } else { 17 };
+            let weeks =
+                queries::get_completed_period_count(&conn, s.guild_id, Some(szn3.id)).unwrap();
+            assert_eq!(weeks, expected_weeks);
+            let cur = current(&conn, s.guild_id);
+            assert_eq!(cur.start_time, stamp);
+            if needs && !early {
+                assert_eq!(cur.end_time, "2027-01-03T12:00:00+00:00");
+            }
+            let next_end = NEXT_WEEK_START.to_string();
+            let period_end = if early { stamp.clone() } else { next_end };
+            assert_eq!(period_end_time(&conn, run.old_period), period_end);
+            let szn4 = queries::get_current_season(&conn, s.guild_id).unwrap();
+            assert_eq!(szn4.as_ref().map(|s| s.name.as_str()), next);
+            assert_eq!(period_season(&conn), szn4.map(|s| s.id));
+        }
+    }
 
     #[test]
     fn first_season_new_labels_history_szn1_and_opens_szn2() {
         let (db, _) = testing::configured_guild(&[(10, 3)]);
         let conn = db.conn();
-        let reply = new(&conn, GUILD, 10, parse_datetime(WEEK.0).unwrap()).unwrap();
+        let closing = prepare(&conn, GUILD, After::NextSeason, CurrentWeek::Exclude).unwrap();
+        let closed = close(&conn, 10, &closing, CHANNEL, at(WEEK.0)).unwrap();
         assert_eq!(
-            reply,
+            closed.reply,
             "All past history labeled **Szn 1**. **Szn 2** is now active — new weeks will count toward it."
         );
-        let seasons = q::get_all_seasons(&conn, GUILD).unwrap();
+        let seasons = queries::get_all_seasons(&conn, GUILD).unwrap();
         assert_eq!(seasons.len(), 2);
         assert_eq!(seasons[0].name, "Szn 1");
         assert!(!seasons[0].is_current && seasons[0].end_time.is_some());
         assert_eq!(seasons[1].name, "Szn 2");
         assert!(seasons[1].is_current && seasons[1].end_time.is_none());
+    }
+
+    #[test]
+    fn seasons_without_completed_weeks_get_no_wrapped() {
+        let s = demo_season();
+        let conn = s.db.conn();
+        let to_szn4 = prepare(&conn, s.guild_id, After::NextSeason, CurrentWeek::Exclude).unwrap();
+        close(&conn, 1, &to_szn4, s.channel_id, s.now).unwrap();
+        let closing = prepare(&conn, s.guild_id, After::OffSeason, CurrentWeek::Exclude).unwrap();
+        assert!(matches!(
+            &closing.target,
+            Target::Close { season, .. } if season.name == "Szn 4"
+        ));
+        let closed = close(&conn, 1, &closing, s.channel_id, s.now).unwrap();
+        let (reply, wrapped) = recap(&conn, closed, &s.people).unwrap().into_parts();
+        assert_eq!(reply, "**Szn 4** has ended. It had no completed weeks.");
+        assert!(wrapped.is_none());
+
+        let db = Database::open_in_memory().unwrap();
+        let now = at("2026-12-20T12:00:00+00:00");
+        let conn = db.conn();
+        let at = format_datetime(&now);
+        queries::insert_guild_config(&conn, 1, 2).unwrap();
+        queries::insert_season(&conn, 1, "Szn 1", &at).unwrap();
+        queries::close_current_season(&conn, 1, &at).unwrap();
+        queries::insert_season(&conn, 1, "Szn 2", &at).unwrap();
+        let closing = prepare(&conn, 1, After::OffSeason, CurrentWeek::Include).unwrap();
+        assert!(closing.period.is_none() && !closing.needs_rollover(now));
+        let rollover = final_week(&db, &closing, &People::default(), now).unwrap();
+        assert!(rollover.is_empty());
+        let closed = close(&conn, 1, &closing, closing.config.channel_id, now).unwrap();
+        assert_eq!(season(&conn, 1, "Szn 2").end_time, Some(at));
+        assert!(queries::get_current_season(&conn, 1).unwrap().is_none());
+        let (reply, wrapped) = recap(&conn, closed, &People::default())
+            .unwrap()
+            .into_parts();
+        assert!(wrapped.is_none() && !reply.contains("Here's the wrapped"));
+        let err = prepare(&conn, 1, After::OffSeason, CurrentWeek::Exclude)
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), "No active season to end.");
     }
 }

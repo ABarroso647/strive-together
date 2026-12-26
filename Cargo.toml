@@ -14,7 +14,6 @@ sim = [
   "dep:dicebear-styles",
   "dep:noise",
   "dep:imageproc",
-  "dep:image",
 ]
 # Cheap demo seed and no avatar rendering for cargo-fuzz runs.
 sim-fuzz = ["sim"]
@@ -31,6 +30,7 @@ sim-tui = [
 # Discord
 poise = "0.6"
 serenity = { version = "0.12", features = ["client", "gateway", "model", "cache"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
@@ -50,7 +50,8 @@ chrono-tz = "0.10"
 resvg = "0.44"
 usvg = "0.44"
 tiny-skia = "0.11"
-image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg", "webp"] }
+base64 = "0.22"
 
 # Logging
 tracing = "0.1"
@@ -77,7 +78,17 @@ ratatui-image = { version = "12", optional = true, default-features = false, fea
 unicode-width = { version = "0.2", optional = true }
 rustix = { version = "1", optional = true, features = ["event", "fs", "pty", "termios"] }
 
+[[example]]
+name = "wrapped"
+required-features = ["sim"]
+
 [[bin]]
 name = "sim"
 path = "src/bin/sim/main.rs"
 required-features = ["sim-tui"]
+
+[dev-dependencies]
+gif = "0.13"
+
+[profile.dev.package."*"]
+opt-level = 2

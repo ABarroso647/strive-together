@@ -39,22 +39,42 @@ fn season_end() -> Sim {
         .log(&p[1], "pull", Some("rows.png"))
         .expect("pull should post");
     sim.react(&p[5], rows, "🔥");
-    sim.season_end(&p[1]);
-    sim.season_end(&p[0]);
+    sim.season_end(&p[1], true);
+    sim.season_end(&p[0], true);
     sim.season_list(&p[0]);
     let _ = sim.log(&p[2], "run", None);
     sim
 }
 
+fn season_end_wrapped() -> Sim {
+    let (mut sim, p) = demo();
+    sim.season_end(&p[0], false);
+    let _ = sim.log(&p[2], "run", None);
+    sim.time(&p[0], "2026-12-27T12:00");
+    sim
+}
+
 fn season_new() -> Sim {
     let (mut sim, p) = demo();
-    sim.season_new(&p[0]);
+    sim.season_new(&p[0], false);
     sim.season_list(&p[0]);
     let push = sim
         .log(&p[1], "push", Some("incline.png"))
         .expect("push should post");
     sim.react(&p[3], push, "🔥");
     sim.time(&p[0], "+7d");
+    sim
+}
+
+fn season_new_wrapped() -> Sim {
+    let (mut sim, p) = demo();
+    let push = sim
+        .log(&p[1], "push", Some("incline.png"))
+        .expect("push should post");
+    sim.react(&p[3], push, "🔥");
+    sim.season_new(&p[0], true);
+    sim.season_list(&p[0]);
+    sim.time(&p[0], "2026-12-27T12:00");
     sim
 }
 
@@ -145,10 +165,24 @@ pub(super) fn all() -> Vec<Scenario> {
         ),
         scenario(
             "season-end",
-            "The admin ends Szn 3 and goes off-season",
+            "The admin ends Szn 3 counting the current week: it closes early, then the wrapped posts",
             season_end,
         ),
-        scenario("season-new", "The admin starts Szn 4 mid-week", season_new),
+        scenario(
+            "season-end-wrapped",
+            "The admin ends Szn 3 at its last completed week: the wrapped posts and the current week is off-season",
+            season_end_wrapped,
+        ),
+        scenario(
+            "season-new",
+            "The admin starts Szn 4 mid-week; Szn 3's wrapped posts and the current week counts toward Szn 4",
+            season_new,
+        ),
+        scenario(
+            "season-new-wrapped",
+            "The admin starts Szn 4 counting the current week in Szn 3: it closes early, then the wrapped posts",
+            season_new_wrapped,
+        ),
         scenario(
             "dispute-vote",
             "Disputes: early majority removal, a tie keeps, an ineligible vote is dropped, and rollover settles what is left",

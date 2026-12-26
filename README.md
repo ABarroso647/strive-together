@@ -18,8 +18,9 @@ A Discord bot for tracking fitness goals with weekly accountability. Currently s
 - **Season Stats**: Season-scoped totals image with per-user breakdown
 - **History**: Heatmap overview for all users; per-user table with week-by-week breakdown and goal changes
 - **Seasons**: Named seasons (Szn 1, Szn 2, …); history is scoped per season
-- **Reaction Tracking**: 🔥 reactions on log posts are recorded for end-of-season highlights
-- **Image Storage**: Workout image URLs stored for end-of-season recap
+- **Season Wrapped**: When a season closes, the bot posts a recap: a lead-in message tagging every participant, headline stats, most hyped workout, most consistent, everyone's season, last place, a week-by-week dot-bar race GIF, an animated champion podium GIF and final standings
+- **Reaction Tracking**: 🔥 reactions on log posts are recorded for the season wrapped
+- **Image Storage**: Workout image URLs stored for the season wrapped
 - **Disputes**: Vote to remove a logged workout that shouldn't count
 - **Leave of Absence**: Community-voted LOA requests pause goal tracking while still counting logs
 
@@ -51,8 +52,8 @@ All gym tracker commands are under the `/gym` parent:
 | `/gym group list` | Show groups and their assigned types |
 | `/gym group assign <group> <type>` | Assign a type to a group |
 | `/gym group unassign <type>` | Remove a type from its group |
-| `/gym season new` | End current season and start the next |
-| `/gym season end` | End the current season without starting a new one |
+| `/gym season new <include_current_week>` | End current season, post its wrapped, and start the next |
+| `/gym season end <include_current_week>` | End the current season and post its wrapped, without starting a new one |
 | `/gym season list` | List all seasons |
 | `/gym force_rollover` | Manually trigger a weekly rollover (dev/admin) |
 | `/gym re-evaluate` | Re-check and fix goal results for this season's completed weeks |
@@ -97,6 +98,7 @@ src/
 │   ├── season.rs              # season new/end/list
 │   ├── loa.rs                 # loa request (leave of absence)
 │   └── debug.rs               # force_rollover, re-evaluate
+├── core/                      # Discord-free command logic returning Posts; season close + wrapped recap
 ├── db/gym/
 │   ├── schema.rs              # All gym_ tables + indexes
 │   ├── models.rs              # GuildConfig, Period, UserGoalConfig, Season
@@ -105,6 +107,7 @@ src/
 │   ├── summary.rs             # Weekly per-user card layout (progress bar + type grid)
 │   ├── season.rs              # Season stats table image
 │   └── history.rs             # Heatmap overview + per-user history table
+├── sim/                       # Plays scenarios on a seeded demo season without Discord
 ├── tasks/gym/
 │   ├── weekly_check.rs        # Smart-sleep rollover task, posts summary + season images
 │   └── votes.rs               # Community votes: LOA requests, disputed workouts
