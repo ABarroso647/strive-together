@@ -6,7 +6,7 @@ use std::time::Duration;
 use poise::serenity_prelude::{ClientBuilder, GatewayIntents};
 use serde_json::{Value, json};
 
-use super::{FakeDiscord, Guild, Member};
+use super::{FakeDiscord, Guild, Member, Message};
 use crate::db::Database;
 use crate::sim::seed::Seeded;
 use crate::tasks::gym::{votes, weekly_check};
@@ -258,6 +258,30 @@ impl ProofBot {
     /// A new connection to the bot's database.
     pub fn db(&self) -> Database {
         Database::new(&self.db_path).unwrap()
+    }
+
+    /// The first column of the first row `sql` returns, if any.
+    pub fn one<T: rusqlite::types::FromSql>(
+        &self,
+        sql: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> Option<T> {
+        use rusqlite::OptionalExtension;
+        self.db()
+            .conn()
+            .query_row(sql, params, |r| r.get(0))
+            .optional()
+            .unwrap()
+    }
+
+    /// Messages the bot posted in channels (not interaction responses), oldest first.
+    pub fn channel_posts(&self) -> Vec<Message> {
+        self.discord
+            .state()
+            .channel_messages()
+            .into_iter()
+            .cloned()
+            .collect()
     }
 
     pub fn assert_accepted(&self) {

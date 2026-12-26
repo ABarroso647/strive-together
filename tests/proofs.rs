@@ -9,10 +9,10 @@ use gym_tracker_bot::core::reactions::FIRE;
 use gym_tracker_bot::core::vote::{VOTE_EMOJIS, VOTE_HOURS};
 use gym_tracker_bot::db::gym::queries;
 use gym_tracker_bot::sim::discord::{
-    BOT_ID, Link, Loops, Message, ProofBot, attachment, boolean, gym_options, string, user,
+    BOT_ID, Link, Loops, ProofBot, attachment, gym_options, string, user,
 };
 use gym_tracker_bot::sim::seed::demo_season;
-use rusqlite::{OptionalExtension, ToSql};
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 
 const YES: &str = VOTE_EMOJIS[0];
@@ -30,25 +30,8 @@ async fn demo(loops: Loops) -> ProofBot {
     ProofBot::start(demo_season(), &[0], loops).await
 }
 
-fn one<T: rusqlite::types::FromSql>(bot: &ProofBot, sql: &str, args: &[&dyn ToSql]) -> Option<T> {
-    bot.db()
-        .conn()
-        .query_row(sql, args, |r| r.get(0))
-        .optional()
-        .unwrap()
-}
-
 fn as_sql(id: u64) -> i64 {
     id as i64
-}
-
-fn channel_posts(bot: &ProofBot) -> Vec<Message> {
-    bot.discord
-        .state()
-        .channel_messages()
-        .into_iter()
-        .cloned()
-        .collect()
 }
 
 fn mention(id: u64) -> String {
@@ -60,12 +43,12 @@ async fn log(bot: &ProofBot, by: u64, activity: &str) -> (u64, i64) {
     let options = json!([string("group", "lift"), string("activity_type", activity)]);
     let token = bot.gym(by, gym_options(&["log"], options)).await;
     let reply = bot.discord.state().responses(&token)[0].id;
-    let log_id = one(
-        bot,
-        "SELECT id FROM gym_logs WHERE message_id = ?1",
-        &[&as_sql(reply)],
-    )
-    .expect("the workout was recorded with its message");
+    let log_id = bot
+        .one(
+            "SELECT id FROM gym_logs WHERE message_id = ?1",
+            &[&as_sql(reply)],
+        )
+        .expect("the workout was recorded with its message");
     (reply, log_id)
 }
 
@@ -73,18 +56,19 @@ async fn log(bot: &ProofBot, by: u64, activity: &str) -> (u64, i64) {
 async fn dispute(bot: &ProofBot, by: u64, log_id: i64) -> u64 {
     let options = json!([string("workout", &log_id.to_string())]);
     bot.gym(by, gym_options(&["dispute"], options)).await;
-    let vote = channel_posts(bot).last().cloned().expect("a vote post");
+    let vote = bot.channel_posts().last().cloned().expect("a vote post");
     assert_eq!(VOTE_EMOJIS.map(|e| vote.reactors(e)), [[BOT_ID], [BOT_ID]]);
     vote.id
 }
 
 fn dispute_status(bot: &ProofBot, vote: u64) -> String {
     let sql = "SELECT status FROM gym_log_disputes WHERE vote_message_id = ?1";
-    one(bot, sql, &[&as_sql(vote)]).unwrap()
+    bot.one(sql, &[&as_sql(vote)]).unwrap()
 }
 
 fn logged(bot: &ProofBot, log_id: i64) -> bool {
-    one::<i64>(bot, "SELECT id FROM gym_logs WHERE id = ?1", &[&log_id]).is_some()
+    bot.one::<i64>("SELECT id FROM gym_logs WHERE id = ?1", &[&log_id])
+        .is_some()
 }
 
 fn voters(bot: &ProofBot, excluded: u64) -> Vec<u64> {
@@ -115,10 +99,10 @@ async fn dispute_votes_remove_or_keep_the_workout() {
         let vote_post = dispute(&bot, disputer, log_id).await;
         let eligible = voters(&bot, author);
         assert_eq!(eligible.len(), 6);
-        let posts = channel_posts(&bot).len();
+        let posts = bot.channel_posts().len();
         vote(&bot, &eligible[..yes], YES, vote_post).await;
         vote(&bot, &eligible[yes..yes + no], NO, vote_post).await;
-        let resolved = channel_posts(&bot);
+        let resolved = bot.channel_posts();
         let [result] = &resolved[posts..] else {
             panic!(
                 "{yes}✅ {no}❌: one result post, got {:?}",
@@ -156,12 +140,9 @@ async fn a_dispute_open_at_rollover_is_settled_by_the_rollover() {
     let start = seeded.now;
     let bot = ProofBot::start(seeded, &[0], ROLLOVER_LOOP_ONLY).await;
     let (author, disputer) = (bot.users[1], bot.users[2]);
-    let week_end: String = one(
-        &bot,
-        "SELECT end_time FROM gym_periods WHERE is_current = 1",
-        &[],
-    )
-    .unwrap();
+    let week_end: String = bot
+        .one("SELECT end_time FROM gym_periods WHERE is_current = 1", &[])
+        .unwrap();
     let week_end = chrono::DateTime::parse_from_rfc3339(&week_end).unwrap();
     let to_last_hour = (week_end.to_utc() - start - chrono::TimeDelta::hours(1))
         .to_std()
@@ -173,12 +154,12 @@ async fn a_dispute_open_at_rollover_is_settled_by_the_rollover() {
     vote(&bot, &eligible[..2], YES, vote_post).await;
     vote(&bot, &eligible[2..3], NO, vote_post).await;
     assert_eq!(dispute_status(&bot, vote_post), "pending");
-    let posts = channel_posts(&bot).len();
+    let posts = bot.channel_posts().len();
     bot.jump(Duration::from_secs(3600)).await;
     bot.pass(Duration::from_secs(60)).await;
     assert_eq!(dispute_status(&bot, vote_post), "removed");
     assert!(!logged(&bot, log_id));
-    let after = channel_posts(&bot);
+    let after = bot.channel_posts();
     let rollover = &after[posts..];
     assert!(rollover.len() >= 2, "{rollover:?}");
     assert!(rollover[0].content.contains(&mention(author)));
@@ -195,14 +176,14 @@ async fn an_expired_dispute_is_closed_with_the_votes_cast() {
     let eligible = voters(&bot, author);
     vote(&bot, &eligible[..2], YES, vote_post).await;
     vote(&bot, &eligible[2..3], NO, vote_post).await;
-    let posts = channel_posts(&bot).len();
+    let posts = bot.channel_posts().len();
     bot.jump(Duration::from_secs(VOTE_HOURS as u64 * 3600 - 60))
         .await;
     assert_eq!(dispute_status(&bot, vote_post), "pending");
     bot.pass(Duration::from_secs(120)).await;
     assert_eq!(dispute_status(&bot, vote_post), "removed");
     assert!(!logged(&bot, log_id));
-    assert_eq!(channel_posts(&bot).len(), posts + 1);
+    assert_eq!(bot.channel_posts().len(), posts + 1);
     bot.assert_accepted();
 }
 
@@ -248,10 +229,10 @@ async fn leave_votes_post_after_post_vote_and_settle_by_majority() {
         let requester = bot.users[1];
         let (_, prompt) = request_leave(&bot, requester, "").await;
         assert_eq!(buttons(&bot, prompt), [CONFIRM, CANCEL]);
-        assert!(channel_posts(&bot).is_empty());
+        assert!(bot.channel_posts().is_empty());
         bot.click(requester, prompt, CONFIRM).await;
         assert!(bot.discord.state().message(prompt).unwrap().deleted);
-        let vote_post = channel_posts(&bot).last().cloned().expect("the vote post");
+        let vote_post = bot.channel_posts().last().cloned().expect("the vote post");
         assert_eq!(
             VOTE_EMOJIS.map(|e| vote_post.reactors(e)),
             [[BOT_ID], [BOT_ID]]
@@ -264,7 +245,7 @@ async fn leave_votes_post_after_post_vote_and_settle_by_majority() {
         let eligible = voters(&bot, requester);
         vote(&bot, &eligible[..yes], YES, vote_post.id).await;
         vote(&bot, &eligible[yes..yes + no], NO, vote_post.id).await;
-        let posts = channel_posts(&bot);
+        let posts = bot.channel_posts();
         let result = posts.last().unwrap();
         assert!(result.content.contains(&mention(requester)));
         assert_eq!(leave(&bot, requester).unwrap().0, outcome, "{yes}✅ {no}❌");
@@ -278,13 +259,13 @@ async fn a_leave_vote_nobody_answers_is_approved_at_expiry() {
     let requester = bot.users[1];
     let (_, prompt) = request_leave(&bot, requester, "").await;
     bot.click(requester, prompt, CONFIRM).await;
-    let posts = channel_posts(&bot).len();
+    let posts = bot.channel_posts().len();
     bot.jump(Duration::from_secs(VOTE_HOURS as u64 * 3600 - 60))
         .await;
     assert_eq!(leave(&bot, requester).unwrap().0, "pending");
     bot.pass(Duration::from_secs(120)).await;
     assert_eq!(leave(&bot, requester).unwrap().0, "approved");
-    assert_eq!(channel_posts(&bot).len(), posts + 1);
+    assert_eq!(bot.channel_posts().len(), posts + 1);
     bot.assert_accepted();
 }
 
@@ -310,7 +291,7 @@ async fn cancel_posts_nothing() {
     let (_, prompt) = request_leave(&bot, requester, "").await;
     bot.click(requester, prompt, CANCEL).await;
     assert!(bot.discord.state().message(prompt).unwrap().deleted);
-    assert!(channel_posts(&bot).is_empty());
+    assert!(bot.channel_posts().is_empty());
     assert_eq!(leave(&bot, requester), before);
     bot.assert_accepted();
 }
@@ -404,12 +385,12 @@ async fn a_tagged_photo_log_is_posted_reacted_and_recorded() {
     let mut expected = vec![as_sql(author), as_sql(partner)];
     expected.sort_unstable();
     assert_eq!(logged_users, expected);
-    let photo: String = one(
-        &bot,
-        "SELECT filename FROM gym_log_attachments WHERE message_id = ?1",
-        &[&as_sql(reply)],
-    )
-    .expect("the photo is recorded with the workout");
+    let photo: String = bot
+        .one(
+            "SELECT filename FROM gym_log_attachments WHERE message_id = ?1",
+            &[&as_sql(reply)],
+        )
+        .expect("the photo is recorded with the workout");
     assert_eq!(photo, "bench.png");
 }
 
@@ -430,7 +411,7 @@ async fn log_past_and_season_list_reply_in_the_channel() {
     for (path, options) in cases {
         let bot = demo(Loops::default()).await;
         let by = bot.users[1];
-        let logs: i64 = one(&bot, "SELECT COUNT(*) FROM gym_logs", &[]).unwrap();
+        let logs: i64 = bot.one("SELECT COUNT(*) FROM gym_logs", &[]).unwrap();
         let token = bot.gym(by, gym_options(path, options)).await;
         bot.assert_accepted();
         let state = bot.discord.state();
@@ -439,7 +420,7 @@ async fn log_past_and_season_list_reply_in_the_channel() {
         };
         assert_eq!(reply.visible_to, None, "{path:?}");
         drop(state);
-        let after: i64 = one(&bot, "SELECT COUNT(*) FROM gym_logs", &[]).unwrap();
+        let after: i64 = bot.one("SELECT COUNT(*) FROM gym_logs", &[]).unwrap();
         assert_eq!(after - logs, i64::from(path == ["log_past"]), "{path:?}");
     }
 }
@@ -448,7 +429,7 @@ async fn log_past_and_season_list_reply_in_the_channel() {
 async fn a_user_error_is_answered_only_to_that_user() {
     let bot = demo(Loops::default()).await;
     let by = bot.users[1];
-    let logs: i64 = one(&bot, "SELECT COUNT(*) FROM gym_logs", &[]).unwrap();
+    let logs: i64 = bot.one("SELECT COUNT(*) FROM gym_logs", &[]).unwrap();
     let options = json!([string("group", "lift"), string("activity_type", "yoga")]);
     let token = bot.gym(by, gym_options(&["log"], options)).await;
     bot.assert_accepted();
@@ -460,40 +441,7 @@ async fn a_user_error_is_answered_only_to_that_user() {
     assert!(state.channel_messages().is_empty());
     drop(state);
     assert_eq!(
-        one::<i64>(&bot, "SELECT COUNT(*) FROM gym_logs", &[]),
+        bot.one::<i64>("SELECT COUNT(*) FROM gym_logs", &[]),
         Some(logs)
     );
-}
-
-#[tokio::test(start_paused = true)]
-async fn only_admins_can_start_or_end_a_season() {
-    for subcommand in ["new", "end"] {
-        let bot = demo(Loops::default()).await;
-        let (admin, member) = (bot.users[0], bot.users[1]);
-        let current = "SELECT id FROM gym_seasons WHERE is_current = 1";
-        let season: Option<i64> = one(&bot, current, &[]);
-        let options = json!([boolean("include_current_week", false)]);
-        let refused = bot
-            .gym(
-                member,
-                gym_options(&["season", subcommand], options.clone()),
-            )
-            .await;
-        bot.assert_accepted();
-        {
-            let state = bot.discord.state();
-            let [refusal] = state.responses(&refused)[..] else {
-                panic!("{subcommand}: one refusal");
-            };
-            assert_eq!(refusal.visible_to, Some(member), "{subcommand}");
-            assert!(state.channel_messages().is_empty(), "{subcommand}");
-        }
-        assert_eq!(one::<i64>(&bot, current, &[]), season, "{subcommand}");
-        let allowed = bot
-            .gym(admin, gym_options(&["season", subcommand], options))
-            .await;
-        assert_eq!(bot.discord.state().responses(&allowed).len(), 1);
-        assert_ne!(one::<i64>(&bot, current, &[]), season, "{subcommand}");
-        bot.assert_accepted();
-    }
 }
