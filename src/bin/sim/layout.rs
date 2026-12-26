@@ -27,6 +27,9 @@ pub const YESTERDAY_AT: &str = "Yesterday at ";
 pub const APP_LABEL: &str = "APP";
 pub const USED_SEPARATOR: &str = " used ";
 pub const ADD_REACTION_EMOJI: &str = "🙂";
+/// Discord's four-square app-command icon; `∷` is in DejaVu Sans Mono and in terminal fonts.
+pub const COMMAND_ICON: &str = "∷";
+const BUTTON_PAD: &str = "  ";
 pub type MediaKey = (usize, usize);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -44,9 +47,20 @@ pub struct AvatarPlacement {
     pub rows: u16,
 }
 
+/// A prompt button's cell run, reported so the image taker draws chips from layout data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ButtonPlacement {
+    pub row: u16,
+    pub col: u16,
+    pub cols: u16,
+    pub color: Color,
+    pub label: String,
+}
+
 pub struct Layout {
     pub blocks: Vec<Block>,
     pub avatars: Vec<AvatarPlacement>,
+    pub buttons: Vec<ButtonPlacement>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -167,6 +181,7 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Layout {
     let mut out = Out {
         blocks: Vec::new(),
         avatars: Vec::new(),
+        buttons: Vec::new(),
         rows: 0,
         ctx,
         now: feed.clock,
@@ -291,12 +306,14 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Layout {
     Layout {
         blocks: out.blocks,
         avatars: out.avatars,
+        buttons: out.buttons,
     }
 }
 
 struct Out<'a> {
     blocks: Vec<Block>,
     avatars: Vec<AvatarPlacement>,
+    buttons: Vec<ButtonPlacement>,
     rows: u16,
     ctx: &'a Ctx<'a>,
     now: DateTime<Utc>,
@@ -448,21 +465,31 @@ impl Out<'_> {
         let buttons = message.kind.buttons();
         if !buttons.is_empty() {
             let mut spans = gutter(row).spans;
+            let mut col = Line::from(spans.clone()).width() as u16;
             for (i, button) in buttons.iter().enumerate() {
                 if i > 0 {
                     spans.push(Span::raw(" "));
+                    col += 1;
                 }
                 let color = button_color(button.style);
-                let label = button.label.as_str();
-                spans.push(palette::span(
-                    format!("{label}    "),
+                let chip = palette::span(
+                    format!("{BUTTON_PAD}{}{BUTTON_PAD}", button.label),
                     palette::bold(palette::WHITE).bg(color),
-                ));
+                );
+                let cols = chip.width() as u16;
+                self.buttons.push(ButtonPlacement {
+                    row: self.rows,
+                    col,
+                    cols,
+                    color,
+                    label: button.label.clone(),
+                });
+                spans.push(chip);
+                col += cols;
             }
             self.text(tint(Line::from(spans), self.ctx.width, highlight));
             row += 1;
         }
-        let had_files = !message.files.is_empty();
         for (key, file) in message.files {
             match (self.ctx.image_size)(key) {
                 Some((width, height)) => {
@@ -495,52 +522,40 @@ impl Out<'_> {
         }
         let reactions = message.kind.reactions();
         if !reactions.is_empty() {
-            if had_files {
-                self.text(tint(Line::default(), self.ctx.width, highlight));
+            let pills = reactions
+                .iter()
+                .map(|reaction| {
+                    let border = if reaction.users.iter().any(|u| u == self.ctx.viewer) {
+                        palette::BLURPLE
+                    } else {
+                        palette::PILL_BORDER
+                    };
+                    (
+                        border,
+                        format!("{} {} ", reaction.emoji, reaction.users.len()),
+                    )
+                })
+                .chain([(palette::PILL_BORDER, ADD_REACTION_EMOJI.to_string())]);
+            // Pill = thin box: `▁` closes the top on the row above, `▏`/`▕` the sides, `▔` the bottom.
+            let [mut top, mut middle, mut bottom] = [0, 1, 2].map(|i| gutter(row + i).spans);
+            for (i, (border, label)) in pills.enumerate() {
+                if i > 0 {
+                    for spans in [&mut top, &mut middle, &mut bottom] {
+                        spans.push(Span::raw(" "));
+                    }
+                }
+                let inner = palette::span(label, palette::chip(palette::TEXT, palette::PILL_BG));
+                let width = inner.width() + 2;
+                top.push(palette::span("▁".repeat(width), palette::fg(border)));
+                middle.push(palette::span("▏", palette::chip(border, palette::PILL_BG)));
+                middle.push(inner);
+                middle.push(palette::span("▕", palette::chip(border, palette::PILL_BG)));
+                bottom.push(palette::span("▔".repeat(width), palette::fg(border)));
+            }
+            for spans in [top, middle, bottom] {
+                self.text(tint(Line::from(spans), self.ctx.width, highlight));
                 row += 1;
             }
-            let mut spans = gutter(row).spans;
-            for (i, reaction) in reactions.iter().enumerate() {
-                if i > 0 {
-                    spans.push(Span::raw(" "));
-                }
-                let border = if reaction.users.iter().any(|u| u == self.ctx.viewer) {
-                    palette::BLURPLE
-                } else {
-                    palette::PILL_BORDER
-                };
-                spans.push(palette::span(
-                    "▏",
-                    Style::default().fg(border).bg(palette::PILL_BG),
-                ));
-                spans.push(palette::span(
-                    format!("{} {} ", reaction.emoji, reaction.users.len()),
-                    palette::chip(palette::TEXT, palette::PILL_BG),
-                ));
-                spans.push(palette::span(
-                    "▕",
-                    Style::default().fg(border).bg(palette::PILL_BG),
-                ));
-            }
-            spans.push(Span::raw(" "));
-            spans.push(palette::span(
-                "▏",
-                Style::default()
-                    .fg(palette::PILL_BORDER)
-                    .bg(palette::PILL_BG),
-            ));
-            spans.push(palette::span(
-                ADD_REACTION_EMOJI,
-                palette::chip(palette::TEXT, palette::PILL_BG),
-            ));
-            spans.push(palette::span(
-                "▕",
-                Style::default()
-                    .fg(palette::PILL_BORDER)
-                    .bg(palette::PILL_BG),
-            ));
-            self.text(tint(Line::from(spans), self.ctx.width, highlight));
-            row += 1;
         }
         if message.kind.ephemeral() {
             let mut spans = gutter(row).spans;
@@ -676,7 +691,10 @@ pub fn invocation_spans(invocation: &Invocation) -> Vec<Span<'static>> {
         palette::span("◖◗", palette::fg(palette::avatar(user)).bg(palette::BG)),
         palette::span(user.to_string(), palette::bold(palette::NAME)),
         palette::span(USED_SEPARATOR, palette::fg(palette::USED)),
-        palette::span("⌗ ", palette::fg(palette::APP_BG).bg(palette::COMMAND_BG)),
+        palette::span(
+            format!("{COMMAND_ICON} "),
+            palette::fg(palette::APP_BG).bg(palette::COMMAND_BG),
+        ),
         palette::span(
             format!("{} ", invocation.command()),
             palette::fg(palette::COMMAND_FG).bg(palette::COMMAND_BG),
@@ -689,7 +707,8 @@ mod tests {
     use super::*;
     use crate::fixture::{
         at, bot_post, click_event, clock, command, feed, feed_with, file, files, invocation,
-        layout_blocks, layout_texts, link_preview, now, post, post_event, prompt_event, reaction,
+        layout_blocks, layout_of, layout_texts, link_preview, now, post, post_event, prompt_event,
+        reaction,
     };
     use chrono::TimeZone;
     use gym_tracker_bot::core::respond::{Button, ButtonStyle};
@@ -705,7 +724,7 @@ mod tests {
         let expected = [
             "  ─── December 20, 2026 ────".to_string(),
             String::new(),
-            format!("   ╭──  ◖◗Adam{USED_SEPARATOR}⌗ gym season end"),
+            format!("   ╭──  ◖◗Adam{USED_SEPARATOR}{COMMAND_ICON} gym season end"),
             format!("  ▄TB▄  Test Bot  {APP_LABEL}   {TODAY_AT}12:05 PM"),
             "  ▀██▀  Szn 3 has ended for".to_string(),
             "        @Jess".to_string(),
@@ -766,7 +785,7 @@ mod tests {
         };
         assert_eq!(
             line("/gym log push note:big day out"),
-            format!("   ╭──  ◖◗Adam{USED_SEPARATOR}⌗ gym log")
+            format!("   ╭──  ◖◗Adam{USED_SEPARATOR}{COMMAND_ICON} gym log")
         );
         for (text, want) in [
             (
@@ -813,7 +832,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             line.to_string().trim_end(),
-            format!("   ╭──  ◖◗Adam{USED_SEPARATOR}⌗ gym log")
+            format!("   ╭──  ◖◗Adam{USED_SEPARATOR}{COMMAND_ICON} gym log")
         );
         let span = |text: &str| line.spans.iter().find(|s| s.content == text).unwrap();
         let color = palette::avatar("Adam");
@@ -825,7 +844,7 @@ mod tests {
         let name = span("Adam");
         assert_eq!(name.style.fg, Some(palette::NAME));
         assert!(name.style.add_modifier.contains(Modifier::BOLD));
-        let icon = span("⌗ ");
+        let icon = span(&format!("{COMMAND_ICON} "));
         assert_eq!(
             (icon.style.fg, icon.style.bg),
             (Some(palette::APP_BG), Some(palette::COMMAND_BG))
@@ -980,6 +999,25 @@ mod tests {
 
     #[test]
     fn reaction_pills_have_borders_gap_and_add_button() {
+        use unicode_width::UnicodeWidthChar;
+
+        /// One (symbol, style) per terminal cell, wide symbols followed by an empty cell.
+        fn cells(block: &Block) -> Vec<(String, Style)> {
+            let Block::Text(line) = block else {
+                panic!("pill rows are text");
+            };
+            let mut out = Vec::new();
+            for span in &line.spans {
+                for ch in span.content.chars() {
+                    out.push((ch.to_string(), span.style));
+                    for _ in 1..ch.width().unwrap_or(1) {
+                        out.push((String::new(), span.style));
+                    }
+                }
+            }
+            out
+        }
+
         let mut picture = post("pic", files(1));
         picture.react_with = vec!["🔥".into()];
         let feed = feed_with(&[
@@ -991,50 +1029,50 @@ mod tests {
             .iter()
             .position(|block| matches!(block, Block::Image { .. }))
             .unwrap();
-        assert!(
-            matches!(&blocks[image + 1], Block::Text(line) if line.to_string().trim().is_empty()),
-            "gap below image"
-        );
-        let pill = match &blocks[image + 2] {
-            Block::Text(line) => line,
-            _ => panic!("reaction pill after image"),
-        };
-        assert!(pill.to_string().contains("🔥 2"), "{}", pill);
-        assert!(pill.to_string().contains(ADD_REACTION_EMOJI), "{}", pill);
-        let border = |content: &str| {
-            pill.spans
-                .iter()
-                .find(|span| span.content == content)
-                .unwrap()
-        };
-        let left = border("▏");
-        assert_eq!(
-            (left.style.fg, left.style.bg),
-            (Some(palette::BLURPLE), Some(palette::PILL_BG))
-        );
-        let button = pill
-            .spans
-            .iter()
-            .position(|span| span.content == ADD_REACTION_EMOJI)
-            .unwrap();
-        for side in [button - 1, button + 1] {
-            let span = &pill.spans[side];
-            assert!(
-                span.content == "▏" || span.content == "▕",
-                "{:?}",
-                span.content
-            );
-            assert_eq!(
-                (span.style.fg, span.style.bg),
-                (Some(palette::PILL_BORDER), Some(palette::PILL_BG))
-            );
+        let [top, middle, bottom] = [1, 2, 3].map(|i| cells(&blocks[image + i]));
+        let text: String = middle.iter().map(|(symbol, _)| symbol.as_str()).collect();
+        assert!(text.contains("🔥 2"), "{text}");
+        assert!(text.contains(ADD_REACTION_EMOJI), "{text}");
+        let mut pills = Vec::new();
+        let mut start = None;
+        for (col, (symbol, style)) in middle.iter().enumerate() {
+            match symbol.as_str() {
+                "▏" => start = Some((col, style.fg)),
+                "▕" => {
+                    let (from, fg) = start.take().expect("pill opens before it closes");
+                    assert_eq!(style.fg, fg, "both sides share the border colour");
+                    pills.push((from, col + 1, fg));
+                }
+                _ => {}
+            }
         }
-        let count = pill
-            .spans
-            .iter()
-            .find(|span| span.content.starts_with("🔥 2"))
-            .unwrap();
-        assert_eq!(count.style.bg, Some(palette::PILL_BG));
+        assert_eq!(
+            pills.iter().map(|pill| pill.2).collect::<Vec<_>>(),
+            [Some(palette::BLURPLE), Some(palette::PILL_BORDER)],
+            "own reaction is blurple, add-reaction is grey"
+        );
+        assert_eq!(pills[1].0, pills[0].1 + 1, "one-cell gap between pills");
+        for &(from, to, border) in &pills {
+            for col in from..to {
+                assert_eq!(middle[col].1.bg, Some(palette::PILL_BG), "fill at {col}");
+                for (row, edge) in [(&top, "▁"), (&bottom, "▔")] {
+                    assert_eq!(
+                        (row[col].0.as_str(), row[col].1.fg),
+                        (edge, border),
+                        "border closes the pill at {col}"
+                    );
+                }
+            }
+            for row in [&top, &bottom] {
+                for col in [from - 1, to] {
+                    assert!(
+                        row.get(col)
+                            .is_none_or(|(symbol, _)| symbol.trim().is_empty()),
+                        "border stops at the pill edge ({col})"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1182,34 +1220,49 @@ mod tests {
         assert!(joined.contains("Post a leave vote?"), "{joined}");
         assert!(joined.contains(EPHEMERAL_PREFIX), "{joined}");
         assert!(joined.contains(DISMISS_LABEL), "{joined}");
-        let line = blocks
+        let (row, line) = blocks
             .iter()
-            .find_map(|block| match block {
-                Block::Text(line) if line.to_string().contains("Post Vote") => Some(line),
+            .enumerate()
+            .find_map(|(row, block)| match block {
+                Block::Text(line) if line.to_string().contains("Post Vote") => Some((row, line)),
                 _ => None,
             })
             .unwrap();
-        for (label, rgb) in [
+        let placed = layout_of(&feed, "Adam", 100, None).buttons;
+        let expected = [
             ("Post Vote", [0x58, 0x65, 0xf2]),
             ("Cancel", [0x4e, 0x50, 0x58]),
             ("2 weeks", [0x24, 0x80, 0x46]),
-        ] {
+        ];
+        assert_eq!(placed.len(), expected.len());
+        assert_eq!(placed[0].col, GUTTER, "buttons start on the content column");
+        for ((label, rgb), button) in expected.into_iter().zip(&placed) {
+            assert_eq!(
+                (
+                    button.label.as_str(),
+                    palette::rgb(button.color),
+                    button.row
+                ),
+                (label, rgb, row as u16),
+                "{label}"
+            );
+            let mut col = 0u16;
             let span = line
                 .spans
                 .iter()
-                .find(|span| span.content.starts_with(label))
-                .unwrap();
+                .find(|span| {
+                    let at = col;
+                    col += span.width() as u16;
+                    at == button.col
+                })
+                .unwrap_or_else(|| panic!("{label}: no span at its placement"));
+            assert_eq!(span.width() as u16, button.cols, "{label}");
+            assert_eq!(span.content.trim(), label);
             assert_eq!(span.style.bg.map(palette::rgb), Some(rgb), "{label}");
             assert_eq!(span.style.fg, Some(palette::WHITE), "{label}");
             assert!(span.style.add_modifier.contains(Modifier::BOLD), "{label}");
         }
-        let first = line
-            .spans
-            .iter()
-            .flat_map(|span| span.content.chars())
-            .position(|ch| !ch.is_whitespace())
-            .unwrap();
-        assert_eq!(first, usize::from(GUTTER));
+        assert!(layout_of(&feed, "Jess", 100, None).buttons.is_empty());
 
         let other = layout_texts(&feed, "Jess", 100, None).join("\n");
         assert!(!other.contains("Post a leave vote?"), "{other}");

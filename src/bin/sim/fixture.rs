@@ -200,6 +200,15 @@ pub fn layout_blocks(
     width: u16,
     image: Option<(u32, u32)>,
 ) -> Vec<Block> {
+    layout_of(feed, viewer, width, image).blocks
+}
+
+pub fn layout_of(
+    feed: &Feed,
+    viewer: &str,
+    width: u16,
+    image: Option<(u32, u32)>,
+) -> layout::Layout {
     let resolve = |id: u64| (id == 7).then(|| "Jess".to_string());
     let image_size = move |_: (usize, usize)| image;
     let ctx = Ctx {
@@ -213,7 +222,7 @@ pub fn layout_blocks(
         max_content: layout::DESKTOP_CONTENT,
         debug_ids: false,
     };
-    layout::layout(feed, &ctx).blocks
+    layout::layout(feed, &ctx)
 }
 
 pub fn layout_texts(

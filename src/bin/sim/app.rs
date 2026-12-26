@@ -16,10 +16,10 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::feed::{Bot, Feed, Pending, steps};
 use crate::images::Images;
-use crate::layout::{self, AvatarPlacement, Block, Ctx, GUTTER};
+use crate::layout::{self, AvatarPlacement, Block, ButtonPlacement, Ctx, GUTTER};
 use crate::palette;
 use crate::player::Player;
-use crate::shot::{self, Capture, ShotImage};
+use crate::shot::{self, Capture, Placed, ShotButton, ShotImage};
 use crate::tz::Zone;
 
 /// Destination cells and visible source slice after clipping to the feed viewport.
@@ -92,6 +92,7 @@ pub struct App {
     scroll: u16,
     blocks: Vec<Block>,
     avatars: Vec<AvatarPlacement>,
+    buttons: Vec<ButtonPlacement>,
     layout_width: u16,
     dirty: Dirty,
     tick: usize,
@@ -141,6 +142,7 @@ impl App {
             scroll: 0,
             blocks: Vec::new(),
             avatars: Vec::new(),
+            buttons: Vec::new(),
             layout_width: 0,
             dirty: Dirty {
                 layout: true,
@@ -348,11 +350,11 @@ impl App {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
                 .expect("test backend");
-        let mut images = Vec::new();
+        let mut placed = Placed::default();
         terminal
-            .draw(|frame| self.draw_with(frame, now, Some(&mut images)))
+            .draw(|frame| self.draw_with(frame, now, Some(&mut placed)))
             .expect("capture draws");
-        Capture::from_buffer(terminal.backend().buffer(), images)
+        Capture::from_buffer(terminal.backend().buffer(), placed)
     }
 
     pub fn capture_pages(&mut self, width: u16, height: u16, now: Instant) -> Vec<Capture> {
@@ -409,7 +411,7 @@ impl App {
         captures
     }
 
-    fn draw_with(&mut self, frame: &mut Frame, now: Instant, shots: Option<&mut Vec<ShotImage>>) {
+    fn draw_with(&mut self, frame: &mut Frame, now: Instant, shots: Option<&mut Placed>) {
         let area = frame.area();
         self.screen = (area.width, area.height);
         Fill::default()
@@ -461,6 +463,7 @@ impl App {
         );
         self.blocks = rendered.blocks;
         self.avatars = rendered.avatars;
+        self.buttons = rendered.buttons;
         for placement in &self.avatars {
             self.images.load_avatar(&placement.key);
         }
@@ -472,7 +475,7 @@ impl App {
         frame: &mut Frame,
         area: Rect,
         now: Instant,
-        mut shots: Option<&mut Vec<ShotImage>>,
+        mut shots: Option<&mut Placed>,
     ) {
         let previous_total = self.total_height();
         self.relayout(area.width);
@@ -516,9 +519,9 @@ impl App {
                         let position = SignedPosition::from((GUTTER as i16, y as i16));
                         let size = Size::new(*cols, *rows);
                         if let Some(slice) = place_image(size, position, area) {
-                            if let Some(images) = shots.as_deref_mut() {
+                            if let Some(placed) = shots.as_deref_mut() {
                                 if let Some(image) = self.images.attachment_image(*key) {
-                                    images.push(ShotImage {
+                                    placed.images.push(ShotImage {
                                         col: slice.col,
                                         row: i32::from(slice.row),
                                         cols: slice.cols,
@@ -550,9 +553,9 @@ impl App {
             let Some(slice) = place_image(size, position, area) else {
                 continue;
             };
-            if let Some(images) = shots.as_deref_mut() {
+            if let Some(placed) = shots.as_deref_mut() {
                 if let Some(image) = self.images.avatar_image(&placement.key) {
-                    images.push(ShotImage {
+                    placed.images.push(ShotImage {
                         col: slice.col,
                         row: i32::from(slice.row),
                         cols: slice.cols,
@@ -567,6 +570,22 @@ impl App {
             }
             if let Some(protocol) = self.images.frame_avatar(&placement.key, size) {
                 SlicedImage::new(protocol, position).render(area, frame.buffer_mut());
+            }
+        }
+        let Some(placed) = shots else {
+            return;
+        };
+        for button in &self.buttons {
+            let by = base_y + i32::from(button.row);
+            let position = SignedPosition::from((button.col as i16, by as i16));
+            if let Some(slice) = place_image(Size::new(button.cols, 1), position, area) {
+                placed.buttons.push(ShotButton {
+                    col: slice.col,
+                    row: slice.row,
+                    cols: slice.cols,
+                    color: palette::rgb(button.color),
+                    label: button.label.clone(),
+                });
             }
         }
     }

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -13,8 +14,6 @@ use unicode_width::UnicodeWidthStr;
 use crate::media;
 use crate::palette;
 
-const COMMAND_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1.2" fill="#546ceb"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1.2" fill="#546ceb"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1.2" fill="#546ceb"/><rect x="9" y="9" width="4.5" height="4.5" rx="1.2" fill="#546ceb"/></svg>"##;
-
 fn emoji_asset(symbol: &str) -> Option<&'static SvgTwemojiAsset> {
     let symbol = symbol.trim();
     if symbol.is_empty() {
@@ -26,8 +25,9 @@ fn emoji_asset(symbol: &str) -> Option<&'static SvgTwemojiAsset> {
     })
 }
 
-fn glyph_image_symbol(symbol: &str) -> bool {
-    symbol.trim() == "⌗" || emoji_asset(symbol).is_some()
+/// Twemoji for a two-cell emoji; one-cell symbols (`©`, `™`) stay font text like in the terminal.
+fn emoji_cell(cell: &ShotCell) -> Option<&'static SvgTwemojiAsset> {
+    cell.wide.then(|| emoji_asset(&cell.symbol)).flatten()
 }
 
 const MONO: &[u8] = include_bytes!("fonts/DejaVuSansMono.ttf");
@@ -37,6 +37,9 @@ pub const CELL_W: u32 = 10;
 pub const CELL_H: u32 = 20;
 const FONT_SIZE: f64 = CELL_W as f64 * 2048.0 / 1233.0;
 const BASELINE: u32 = 15;
+/// Every emoji is drawn at this size, centered in its two-cell box on the text row.
+const EMOJI_PX: u32 = 18;
+const EMOJI_BOX_W: u32 = 2 * CELL_W;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShotCell {
@@ -61,11 +64,29 @@ pub struct ShotImage {
     pub image: DynamicImage,
 }
 
+/// A prompt button chip from `layout::ButtonPlacement`, clipped by `app::place_image`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShotButton {
+    pub col: u16,
+    pub row: u16,
+    pub cols: u16,
+    pub color: [u8; 3],
+    pub label: String,
+}
+
+/// Everything `App::draw` placed over the cells for this frame.
+#[derive(Default)]
+pub struct Placed {
+    pub images: Vec<ShotImage>,
+    pub buttons: Vec<ShotButton>,
+}
+
 pub struct Capture {
     pub cols: u16,
     pub rows: u16,
     pub cells: Vec<ShotCell>,
     pub images: Vec<ShotImage>,
+    pub buttons: Vec<ShotButton>,
 }
 
 fn rgb(color: Color, default: [u8; 3]) -> [u8; 3] {
@@ -76,19 +97,31 @@ fn rgb(color: Color, default: [u8; 3]) -> [u8; 3] {
 }
 
 impl Capture {
-    pub fn from_buffer(buffer: &Buffer, images: Vec<ShotImage>) -> Self {
+    pub fn from_buffer(buffer: &Buffer, placed: Placed) -> Self {
         let area = buffer.area;
         let mut cells = Vec::with_capacity(usize::from(area.width) * usize::from(area.height));
         for y in 0..area.height {
+            // Cells under a wide symbol: `Buffer::diff` never sends them, so the terminal shows
+            // the wide symbol's background across its whole width.
+            let mut covered = (0, palette::BG_RGB);
             for x in 0..area.width {
                 let cell = &buffer[(x, y)];
                 let style = cell.style();
                 let symbol = cell.symbol().to_string();
+                let width = symbol.width();
+                let mut bg = rgb(style.bg.unwrap_or(Color::Reset), palette::BG_RGB);
+                if covered.0 > 0 {
+                    covered.0 -= 1;
+                    bg = covered.1;
+                }
+                if width > 1 {
+                    covered = (width - 1, bg);
+                }
                 cells.push(ShotCell {
-                    wide: symbol.width() > 1,
+                    wide: width > 1,
                     symbol,
                     fg: rgb(style.fg.unwrap_or(Color::Reset), palette::TEXT_RGB),
-                    bg: rgb(style.bg.unwrap_or(Color::Reset), palette::BG_RGB),
+                    bg,
                     bold: style.add_modifier.contains(Modifier::BOLD),
                     underline: style.add_modifier.contains(Modifier::UNDERLINED),
                 });
@@ -98,24 +131,46 @@ impl Capture {
             cols: area.width,
             rows: area.height,
             cells,
-            images,
+            images: placed.images,
+            buttons: placed.buttons,
         }
     }
 
     fn cell(&self, x: u16, y: u16) -> &ShotCell {
         &self.cells[usize::from(y) * usize::from(self.cols) + usize::from(x)]
     }
+
+    fn under_button(&self, x: u16, y: u16) -> bool {
+        self.buttons
+            .iter()
+            .any(|b| b.row == y && (b.col..b.col + b.cols).contains(&x))
+    }
 }
 
-fn button_color(bg: [u8; 3]) -> Option<[u8; 3]> {
-    [
-        palette::BUTTON_PRIMARY,
-        palette::BUTTON_SECONDARY,
-        palette::BUTTON_SUCCESS,
-    ]
-    .into_iter()
-    .map(palette::rgb)
-    .find(|color| *color == bg)
+fn hex(color: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2])
+}
+
+/// Block elements as terminals draw them: a solid part of the cell (x, y, w, h), not a font glyph.
+fn block_rect(symbol: &str) -> Option<(u32, u32, u32, u32)> {
+    let mut chars = symbol.chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else {
+        return None;
+    };
+    let eighths = |n: u32, dim: u32| (n * dim / 8).max(1);
+    let (w, h) = (CELL_W, CELL_H);
+    Some(match ch {
+        '▀' => (0, 0, w, h / 2),
+        '▔' => (0, 0, w, eighths(1, h)),
+        '\u{2581}'..='\u{2588}' => {
+            let rows = eighths(ch as u32 - 0x2580, h);
+            (0, h - rows, w, rows)
+        }
+        '\u{2589}'..='\u{258f}' => (0, 0, eighths(0x2590 - ch as u32, w), h),
+        '▐' => (w / 2, 0, w - w / 2, h),
+        '▕' => (w - eighths(1, w), 0, eighths(1, w), h),
+        _ => return None,
+    })
 }
 
 pub fn render(capture: &Capture) -> RgbImage {
@@ -123,7 +178,6 @@ pub fn render(capture: &Capture) -> RgbImage {
     let height = u32::from(capture.rows) * CELL_H;
     let mut svg =
         format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">"##);
-    let mut buttons = Vec::new();
     for y in 0..capture.rows {
         let mut x = 0;
         while x < capture.cols {
@@ -132,51 +186,53 @@ pub fn render(capture: &Capture) -> RgbImage {
             while x < capture.cols && capture.cell(x, y).bg == bg {
                 x += 1;
             }
-            if button_color(bg).is_some() {
-                let label: String = (start..x)
-                    .map(|cx| capture.cell(cx, y).symbol.as_str())
-                    .collect::<String>();
-                buttons.push((y, start, x, bg, label.trim().to_string()));
-                continue;
-            }
             svg.push_str(&format!(
-                r##"<rect x="{}" y="{}" width="{}" height="{}" fill="#{:02x}{:02x}{:02x}"/>"##,
+                r##"<rect x="{}" y="{}" width="{}" height="{CELL_H}" fill="{}"/>"##,
                 u32::from(start) * CELL_W,
                 u32::from(y) * CELL_H,
                 u32::from(x - start) * CELL_W,
-                CELL_H,
-                bg[0],
-                bg[1],
-                bg[2]
+                hex(bg)
             ));
         }
     }
-    for (y, start, end, bg, label) in &buttons {
-        let px = u32::from(*start) * CELL_W;
-        let py = u32::from(*y) * CELL_H;
-        let run_w = u32::from(*end - *start) * CELL_W;
+    for button in &capture.buttons {
+        let px = u32::from(button.col) * CELL_W;
+        let py = u32::from(button.row) * CELL_H;
+        let run_w = u32::from(button.cols) * CELL_W;
+        let under = match button.col {
+            0 => palette::BG_RGB,
+            col => capture.cell(col - 1, button.row).bg,
+        };
         svg.push_str(&format!(
-            r##"<rect x="{px}" y="{py}" width="{run_w}" height="{CELL_H}" rx="6" ry="6" fill="#{:02x}{:02x}{:02x}"/>"##,
-            bg[0], bg[1], bg[2]
+            r##"<rect x="{px}" y="{py}" width="{run_w}" height="{CELL_H}" fill="{}"/><rect x="{px}" y="{py}" width="{run_w}" height="{CELL_H}" rx="6" ry="6" fill="{}"/>"##,
+            hex(under),
+            hex(button.color)
         ));
-        if !label.is_empty() {
-            svg.push_str(&format!(
-                r##"<text x="{}" y="{}" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="{FONT_SIZE:.2}" font-weight="bold" fill="#ffffff" xml:space="preserve">{}</text>"##,
-                px + run_w / 2,
-                py + BASELINE,
-                gym_tracker_bot::images::escape_svg(label)
-            ));
-        }
+        svg.push_str(&format!(
+            r##"<text x="{}" y="{}" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="{FONT_SIZE:.2}" font-weight="bold" fill="#ffffff" xml:space="preserve">{}</text>"##,
+            px + run_w / 2,
+            py + BASELINE,
+            gym_tracker_bot::images::escape_svg(&button.label)
+        ));
     }
+    let skip = |cell: &ShotCell, x: u16, y: u16| {
+        cell.symbol.trim().is_empty() || cell.wide || capture.under_button(x, y)
+    };
     for y in 0..capture.rows {
         let mut x = 0;
         while x < capture.cols {
             let cell = capture.cell(x, y);
-            if cell.symbol.trim().is_empty()
-                || cell.wide
-                || glyph_image_symbol(&cell.symbol)
-                || button_color(cell.bg).is_some()
-            {
+            if skip(cell, x, y) {
+                x += 1;
+                continue;
+            }
+            if let Some((bx, by, bw, bh)) = block_rect(&cell.symbol) {
+                svg.push_str(&format!(
+                    r##"<rect x="{}" y="{}" width="{bw}" height="{bh}" fill="{}"/>"##,
+                    u32::from(x) * CELL_W + bx,
+                    u32::from(y) * CELL_H + by,
+                    hex(cell.fg)
+                ));
                 x += 1;
                 continue;
             }
@@ -185,10 +241,8 @@ pub fn render(capture: &Capture) -> RgbImage {
             let mut text = String::new();
             while x < capture.cols {
                 let next = capture.cell(x, y);
-                if next.symbol.trim().is_empty()
-                    || next.wide
-                    || glyph_image_symbol(&next.symbol)
-                    || button_color(next.bg).is_some()
+                if skip(next, x, y)
+                    || block_rect(&next.symbol).is_some()
                     || next.fg != fg
                     || next.bold != bold
                     || next.underline != underline
@@ -222,54 +276,51 @@ pub fn render(capture: &Capture) -> RgbImage {
     }
     svg.push_str("</svg>");
     let mut canvas = rasterize(&svg, width, height);
-    draw_glyph_images(&mut canvas, capture);
+    draw_emoji(&mut canvas, capture);
     for placed in &capture.images {
         composite(&mut canvas, placed);
     }
     canvas
 }
 
-fn rasterize_transparent(svg: &str, width: u32, height: u32) -> RgbaImage {
-    let options = Options::default();
-    let tree = Tree::from_str(svg, &options).expect("glyph SVG should parse");
-    let mut pixmap = Pixmap::new(width, height).expect("glyph pixmap allocates");
-    resvg::render(&tree, Transform::default(), &mut pixmap.as_mut());
-    let png = pixmap.encode_png().expect("glyph pixmap encodes");
-    image::load_from_memory(&png)
-        .expect("glyph pixmap decodes")
-        .to_rgba8()
+/// The whole Twemoji scaled to `EMOJI_PX` square, straight (non-premultiplied) alpha.
+fn emoji_layer(svg: &str) -> RgbaImage {
+    let tree = Tree::from_str(svg, &Options::default()).expect("Twemoji SVG should parse");
+    let size = tree.size();
+    let scale = EMOJI_PX as f32 / size.width().max(size.height());
+    let mut pixmap = Pixmap::new(EMOJI_PX, EMOJI_PX).expect("emoji pixmap allocates");
+    resvg::render(
+        &tree,
+        Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    let pixels = pixmap.pixels();
+    RgbaImage::from_fn(EMOJI_PX, EMOJI_PX, |x, y| {
+        let px = pixels[(y * EMOJI_PX + x) as usize].demultiply();
+        image::Rgba([px.red(), px.green(), px.blue(), px.alpha()])
+    })
 }
 
-fn draw_glyph_images(canvas: &mut RgbImage, capture: &Capture) {
+fn draw_emoji(canvas: &mut RgbImage, capture: &Capture) {
+    let mut layers: HashMap<&str, RgbaImage> = HashMap::new();
     for y in 0..capture.rows {
         for x in 0..capture.cols {
             let cell = capture.cell(x, y);
-            let symbol = cell.symbol.trim();
-            if let Some(asset) = emoji_asset(symbol) {
-                let cols = if cell.wide { 2 } else { 1 };
-                let width = cols * CELL_W;
-                let layer = rasterize_transparent(&asset, width, CELL_H);
-                media::blend_over(
-                    canvas,
-                    &layer,
-                    i32::from(x) * CELL_W as i32,
-                    i32::from(y) * CELL_H as i32,
-                    0,
-                    width,
-                    CELL_H,
-                );
-            } else if symbol == "⌗" {
-                let layer = rasterize_transparent(COMMAND_ICON, CELL_W, CELL_H);
-                media::blend_over(
-                    canvas,
-                    &layer,
-                    i32::from(x) * CELL_W as i32,
-                    i32::from(y) * CELL_H as i32,
-                    0,
-                    CELL_W,
-                    CELL_H,
-                );
-            }
+            let Some(asset) = emoji_cell(cell) else {
+                continue;
+            };
+            let layer = layers
+                .entry(cell.symbol.as_str())
+                .or_insert_with(|| emoji_layer(asset));
+            media::blend_over(
+                canvas,
+                layer,
+                (u32::from(x) * CELL_W + (EMOJI_BOX_W - EMOJI_PX) / 2) as i32,
+                (u32::from(y) * CELL_H + (CELL_H - EMOJI_PX) / 2) as i32,
+                0,
+                EMOJI_PX,
+                EMOJI_PX,
+            );
         }
     }
 }
@@ -411,6 +462,7 @@ mod tests {
     use crate::feed::Bot;
     use crate::fixture::app;
     use crate::images::Images;
+    use crate::layout::{ADD_REACTION_EMOJI as ADD_REACTION, COMMAND_ICON};
     use gym_tracker_bot::core::Post;
     use gym_tracker_bot::sim::{Author, Driver, Event, Sim, scenarios};
     use image::Rgb;
@@ -428,7 +480,7 @@ mod tests {
                 .fg(Color::Rgb(1, 2, 3))
                 .bg(Color::Rgb(4, 5, 6)),
         );
-        let capture = Capture::from_buffer(&buffer, Vec::new());
+        let capture = Capture::from_buffer(&buffer, Placed::default());
         let image = render(&capture);
         assert_eq!((image.width(), image.height()), (2 * CELL_W, CELL_H));
         assert_eq!(capture.cell(0, 0).fg, [1, 2, 3]);
@@ -460,16 +512,19 @@ mod tests {
         let solid = DynamicImage::ImageRgb8(RgbImage::from_pixel(20, 20, Rgb([255, 0, 255])));
         let capture = Capture::from_buffer(
             &buffer,
-            vec![ShotImage {
-                col: 4,
-                row: 2,
-                cols: 4,
-                rows: 2,
-                full_cols: 4,
-                full_rows: 2,
-                skip_rows: 0,
-                image: solid,
-            }],
+            Placed {
+                images: vec![ShotImage {
+                    col: 4,
+                    row: 2,
+                    cols: 4,
+                    rows: 2,
+                    full_cols: 4,
+                    full_rows: 2,
+                    skip_rows: 0,
+                    image: solid,
+                }],
+                buttons: Vec::new(),
+            },
         );
         let image = render(&capture);
         let bg = palette::BG_RGB;
@@ -509,7 +564,7 @@ mod tests {
         buffer.set_string(1, 0, "MM", color.add_modifier(Modifier::BOLD));
         buffer.set_string(4, 0, "MM", color);
         buffer.set_string(7, 0, "M", color.add_modifier(Modifier::UNDERLINED));
-        let capture = Capture::from_buffer(&buffer, Vec::new());
+        let capture = Capture::from_buffer(&buffer, Placed::default());
         let image = render(&capture);
         let count = |x0: u32, x1: u32, target: [u8; 3]| {
             (0..CELL_H)
@@ -526,6 +581,186 @@ mod tests {
         assert!((7 * CELL_W..8 * CELL_W).any(|x| image.get_pixel(x, underline_y).0 == red));
     }
 
+    /// Pixels that differ from the same capture rendered with every symbol blanked.
+    fn drawn(capture: &Capture) -> Vec<(u32, u32)> {
+        let blank = Capture {
+            cells: capture
+                .cells
+                .iter()
+                .map(|cell| ShotCell {
+                    symbol: " ".into(),
+                    wide: false,
+                    ..cell.clone()
+                })
+                .collect(),
+            images: Vec::new(),
+            buttons: Vec::new(),
+            ..*capture
+        };
+        let (with, without) = (render(capture), render(&blank));
+        with.enumerate_pixels()
+            .filter(|(x, y, px)| without.get_pixel(*x, *y) != *px)
+            .map(|(x, y, _)| (x, y))
+            .collect()
+    }
+
+    fn bounds(pixels: &[(u32, u32)]) -> (u32, u32, u32, u32) {
+        let xs = pixels.iter().map(|p| p.0);
+        let ys = pixels.iter().map(|p| p.1);
+        (
+            xs.clone().min().unwrap(),
+            ys.clone().min().unwrap(),
+            xs.max().unwrap() + 1,
+            ys.max().unwrap() + 1,
+        )
+    }
+
+    #[test]
+    fn emoji_fill_their_two_cell_box_centered_on_the_row_at_one_size() {
+        let emoji_at = |symbol: &str, x: u16, y: u16| {
+            let mut buffer = Buffer::empty(ratatui::layout::Rect::new(0, 0, 8, 4));
+            buffer.set_string(x, y, symbol, Style::default().bg(palette::BG));
+            let capture = Capture::from_buffer(&buffer, Placed::default());
+            assert!(capture.cell(x, y).wide, "{symbol} takes two cells");
+            let pixels = drawn(&capture);
+            let (x0, y0) = (u32::from(x) * CELL_W, u32::from(y) * CELL_H);
+            for &(px, py) in &pixels {
+                assert!(
+                    (x0..x0 + 2 * CELL_W).contains(&px) && (y0..y0 + CELL_H).contains(&py),
+                    "{symbol} pixel {px},{py} leaves its box at cell {x},{y}"
+                );
+            }
+            let (left, top, right, bottom) = bounds(&pixels);
+            let image = render(&capture);
+            (
+                (
+                    left - x0,
+                    top - y0,
+                    x0 + 2 * CELL_W - right,
+                    y0 + CELL_H - bottom,
+                ),
+                image,
+            )
+        };
+        // 🙂 is a full circle, so its box must show the whole face: all margins even, corners empty.
+        let (margins, image) = emoji_at(ADD_REACTION, 2, 1);
+        let (left, top, right, bottom) = margins;
+        assert!(
+            left.abs_diff(right) <= 1,
+            "centered across both cells {margins:?}"
+        );
+        assert!(
+            top.abs_diff(bottom) <= 1,
+            "centered on the text row {margins:?}"
+        );
+        assert!(
+            2 * CELL_W - left - right >= 2 * CELL_W - 4,
+            "covers both cells {margins:?}"
+        );
+        let (x0, y0) = (2 * CELL_W + left, CELL_H + top);
+        let (x1, y1) = (2 * CELL_W - right + 2 * CELL_W - 1, 2 * CELL_H - bottom - 1);
+        for (cx, cy) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+            assert_eq!(
+                image.get_pixel(cx, cy).0,
+                palette::BG_RGB,
+                "circle corner {cx},{cy} must be empty, not a clipped face"
+            );
+        }
+        let [r, g, b] = image.get_pixel((x0 + x1) / 2, y0 + 3).0;
+        assert!(
+            r > 200 && g > 150 && b < 120,
+            "yellow face at the top center"
+        );
+        assert_eq!(emoji_at(ADD_REACTION, 5, 2).0, margins, "same box anywhere");
+        for (symbol, x, y) in [("💪", 0, 0), ("🔥", 6, 3)] {
+            let (other, _) = emoji_at(symbol, x, y);
+            assert!(
+                other.0 + 1 >= left
+                    && other.1 + 1 >= top
+                    && other.2 + 1 >= right
+                    && other.3 + 1 >= bottom,
+                "{symbol} stays in the shared emoji square: {other:?} vs {margins:?}"
+            );
+            assert!(
+                2 * CELL_W - other.0 - other.2 > CELL_W,
+                "{symbol} spans both cells: {other:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn block_elements_fill_their_cell_like_a_terminal() {
+        let red = [255, 0, 0];
+        let mut buffer = Buffer::empty(ratatui::layout::Rect::new(0, 0, 4, 1));
+        buffer.set_string(
+            0,
+            0,
+            "▁▔▏▕",
+            Style::default().fg(Color::Rgb(255, 0, 0)).bg(palette::BG),
+        );
+        let image = render(&Capture::from_buffer(&buffer, Placed::default()));
+        let filled = |cell: u32, x: u32, y: u32| image.get_pixel(cell * CELL_W + x, y).0 == red;
+        let thick = CELL_H / 8;
+        for x in 0..CELL_W {
+            for y in 0..CELL_H {
+                assert_eq!(filled(0, x, y), y >= CELL_H - thick, "▁ at {x},{y}");
+                assert_eq!(filled(1, x, y), y < thick, "▔ at {x},{y}");
+                assert_eq!(filled(2, x, y), x == 0, "▏ at {x},{y}");
+                assert_eq!(filled(3, x, y), x == CELL_W - 1, "▕ at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn reaction_pills_render_as_closed_boxes() {
+        let t = Instant::now();
+        let mut sim = Sim::demo();
+        let users = sim.users();
+        sim.run_line(&users[1], "/gym log push");
+        let mut picker = ratatui_image::picker::Picker::halfblocks();
+        picker.set_protocol_type(ratatui_image::picker::ProtocolType::Halfblocks);
+        let mut app = crate::app::App::new(
+            Box::new(sim),
+            Images::new(picker),
+            1.0,
+            true,
+            Bot::default(),
+        );
+        let capture = app.capture(100, 30, t);
+        let image = render(&capture);
+        let (y, x) = (0..capture.rows)
+            .flat_map(|y| (0..capture.cols).map(move |x| (y, x)))
+            .find(|&(y, x)| capture.cell(x, y).symbol == "▏")
+            .expect("a reaction pill");
+        let border = capture.cell(x, y).fg;
+        let end = (x..capture.cols)
+            .find(|&cx| capture.cell(cx, y).symbol == "▕")
+            .expect("pill closes");
+        let (left, right) = (u32::from(x) * CELL_W, u32::from(end + 1) * CELL_W - 1);
+        let (top, bottom) = (u32::from(y) * CELL_H - 1, u32::from(y + 1) * CELL_H);
+        for px in left..=right {
+            assert_eq!(image.get_pixel(px, top).0, border, "top edge at {px}");
+            assert_eq!(image.get_pixel(px, bottom).0, border, "bottom edge at {px}");
+        }
+        for py in top..=bottom {
+            assert_eq!(image.get_pixel(left, py).0, border, "left edge at {py}");
+            assert_eq!(image.get_pixel(right, py).0, border, "right edge at {py}");
+        }
+        let fill = palette::rgb(palette::PILL_BG);
+        for cx in x + 1..end {
+            let px = image.get_pixel(u32::from(cx) * CELL_W + CELL_W / 2, u32::from(y) * CELL_H);
+            assert_eq!(
+                px.0, fill,
+                "pill fill behind cell {cx}, emoji cells included"
+            );
+        }
+        assert_eq!(
+            image.get_pixel(left - 1, top - 3).0,
+            capture.cell(x - 1, y - 1).bg,
+            "nothing outside the pill"
+        );
+    }
+
     #[test]
     fn twemoji_assets_crate_covers_emoji_beyond_the_old_subset() {
         for emoji in ["❤️‍🔥", "🏳️‍🌈", "👍🏽", "🇺🇸", "1️⃣", "🫠", "🧑‍🔬"]
@@ -536,7 +771,7 @@ mod tests {
     }
 
     #[test]
-    fn image_taker_draws_prompt_buttons_rounded_and_only_for_owner() {
+    fn image_taker_draws_prompt_buttons_from_layout_placements_only() {
         use gym_tracker_bot::core::respond::{Button, ButtonStyle};
 
         let t = Instant::now();
@@ -603,56 +838,77 @@ mod tests {
         let mut app = app_with(events.clone(), vec!["Adam".into()]);
         let capture = app.capture(120, 30, t);
         let button_colors = [[0x58, 0x65, 0xf2], [0x4e, 0x50, 0x58], [0x24, 0x80, 0x46]];
-        for color in button_colors {
-            assert!(
-                capture.cells.iter().any(|cell| cell.bg == color),
-                "button style {color:?} missing from cells"
-            );
-        }
-        let image = render(&capture);
-        for (name, color) in [
-            ("primary", button_colors[0]),
-            ("secondary", button_colors[1]),
-            ("success", button_colors[2]),
-        ] {
-            assert!(
-                image.pixels().any(|pixel| pixel.0 == color),
-                "missing {name} button pixels"
-            );
-        }
-        let primary = [0x58, 0x65, 0xf2];
-        let mut start = None;
-        for y in 0..capture.rows {
-            for x in 0..capture.cols {
-                let cell = capture.cell(x, y);
-                if cell.bg == primary && !cell.symbol.trim().is_empty() {
-                    start.get_or_insert((y, x));
-                }
-            }
-        }
-        let (row, col) = start.expect("primary button cells");
-        let mut end = col;
-        while end < capture.cols && capture.cell(end, row).bg == primary {
-            end += 1;
-        }
-        let (x0, y0) = (u32::from(col) * CELL_W, u32::from(row) * CELL_H);
-        let run_w = u32::from(end - col) * CELL_W;
         assert_eq!(
-            image.get_pixel(x0, y0).0,
-            palette::BG_RGB,
-            "rounded button corner"
+            capture
+                .buttons
+                .iter()
+                .map(|button| (button.label.as_str(), button.color))
+                .collect::<Vec<_>>(),
+            [
+                ("Post Vote", button_colors[0]),
+                ("Cancel", button_colors[1]),
+                ("2 weeks", button_colors[2]),
+            ]
         );
-        assert_eq!(image.get_pixel(x0 + 2, y0 + 10).0, primary);
-        assert!(
-            (x0..x0 + run_w).any(|x| (y0..y0 + CELL_H).any(|y| {
-                let p = image.get_pixel(x, y).0;
-                p[0] > 230 && p[1] > 230 && p[2] > 230
-            })),
-            "white label pixels missing"
+        let image = render(&capture);
+        for button in &capture.buttons {
+            for x in button.col..button.col + button.cols {
+                assert_eq!(
+                    capture.cell(x, button.row).bg,
+                    button.color,
+                    "chip on its cells"
+                );
+            }
+            let (x0, y0) = (
+                u32::from(button.col) * CELL_W,
+                u32::from(button.row) * CELL_H,
+            );
+            let run_w = u32::from(button.cols) * CELL_W;
+            for (cx, cy) in [
+                (x0, y0),
+                (x0 + run_w - 1, y0),
+                (x0, y0 + CELL_H - 1),
+                (x0 + run_w - 1, y0 + CELL_H - 1),
+            ] {
+                assert_eq!(image.get_pixel(cx, cy).0, palette::BG_RGB, "rounded corner");
+            }
+            assert_eq!(image.get_pixel(x0 + 2, y0 + 10).0, button.color);
+            let white: Vec<u32> = (x0..x0 + run_w)
+                .filter(|&x| {
+                    (y0..y0 + CELL_H).any(|y| {
+                        let p = image.get_pixel(x, y).0;
+                        p[0] > 230 && p[1] > 230 && p[2] > 230
+                    })
+                })
+                .collect();
+            let (first, last) = (white[0], *white.last().unwrap());
+            assert!(
+                (first - x0).abs_diff(x0 + run_w - 1 - last) <= CELL_W,
+                "{} label centered in its chip",
+                button.label
+            );
+        }
+
+        // Cells that merely share a button colour are not chips: no placement, no rounding.
+        let mut buffer = Buffer::empty(ratatui::layout::Rect::new(0, 0, 6, 1));
+        buffer.set_string(
+            1,
+            0,
+            "Post",
+            Style::default()
+                .fg(palette::WHITE)
+                .bg(palette::BUTTON_PRIMARY),
+        );
+        let plain = render(&Capture::from_buffer(&buffer, Placed::default()));
+        assert_eq!(
+            plain.get_pixel(CELL_W, 0).0,
+            button_colors[0],
+            "square cell, no chip"
         );
 
         let mut other = app_with(events, vec!["Jess".into(), "Adam".into()]);
         let other_capture = other.capture(120, 30, t);
+        assert!(other_capture.buttons.is_empty());
         assert!(
             !other_capture
                 .cells
@@ -666,6 +922,10 @@ mod tests {
         assert!(glyph_renders("A"));
         assert!(!glyph_renders("\u{10fffd}"));
         assert!(!glyph_renders("💪"));
+        assert!(
+            glyph_renders(COMMAND_ICON),
+            "command icon is a DejaVu Sans Mono glyph"
+        );
         for y in 0..capture.rows {
             for x in 0..capture.cols {
                 let cell =
@@ -678,7 +938,7 @@ mod tests {
                 {
                     continue;
                 }
-                if glyph_renders(symbol) || emoji_asset(symbol).is_some() || symbol == "⌗" {
+                if glyph_renders(symbol) || emoji_cell(cell).is_some() {
                     continue;
                 }
                 panic!(
@@ -689,7 +949,7 @@ mod tests {
     }
 
     #[test]
-    fn image_taker_has_no_missing_glyphs_and_draws_emoji_and_command_icon() {
+    fn image_taker_has_no_missing_glyphs_and_draws_emoji() {
         let t = Instant::now();
         let at = crate::fixture::now();
         let content = "💪 📷 🚩 ✅ ❌ 🗑️ 🏖️ 🏁 🔥 🎯 🪪 🪦 📈 🏆 📊 👇 🙂 📎";
@@ -745,18 +1005,10 @@ mod tests {
         let capture = app.capture(120, 30, t);
         check_capture_glyphs(&capture);
         assert!(
-            capture.cells.iter().any(|cell| cell.symbol.trim() == "⌗"),
+            capture.cells.iter().any(|cell| cell.symbol == COMMAND_ICON),
             "command icon cell missing"
         );
         let image = render(&capture);
-        assert!(
-            image.pixels().any(|p| {
-                (p.0[0] as i16 - 0x54).abs() < 12
-                    && (p.0[1] as i16 - 0x6c).abs() < 12
-                    && (p.0[2] as i16 - 0xeb).abs() < 12
-            }),
-            "command icon blue pixels missing"
-        );
         assert!(
             image
                 .pixels()
@@ -767,10 +1019,10 @@ mod tests {
             for x in 0..capture.cols {
                 let cell = capture.cell(x, y);
                 let symbol = cell.symbol.trim();
-                if emoji_asset(symbol).is_none() || symbol.is_empty() {
+                if emoji_cell(cell).is_none() {
                     continue;
                 }
-                let width = if cell.wide { 2 * CELL_W } else { CELL_W };
+                let width = 2 * CELL_W;
                 let x0 = u32::from(x) * CELL_W;
                 let y0 = u32::from(y) * CELL_H;
                 assert!(
