@@ -1,4 +1,5 @@
 mod actions;
+pub mod discord;
 mod io;
 mod people;
 mod photos;
