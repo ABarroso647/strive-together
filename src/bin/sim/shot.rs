@@ -89,11 +89,23 @@ impl Capture {
     }
 }
 
+fn button_color(bg: [u8; 3]) -> Option<[u8; 3]> {
+    [
+        palette::BUTTON_PRIMARY,
+        palette::BUTTON_SECONDARY,
+        palette::BUTTON_SUCCESS,
+    ]
+    .into_iter()
+    .map(palette::rgb)
+    .find(|color| *color == bg)
+}
+
 pub fn render(capture: &Capture) -> RgbImage {
     let width = u32::from(capture.cols) * CELL_W;
     let height = u32::from(capture.rows) * CELL_H;
     let mut svg =
         format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">"##);
+    let mut buttons = Vec::new();
     for y in 0..capture.rows {
         let mut x = 0;
         while x < capture.cols {
@@ -101,6 +113,13 @@ pub fn render(capture: &Capture) -> RgbImage {
             let start = x;
             while x < capture.cols && capture.cell(x, y).bg == bg {
                 x += 1;
+            }
+            if button_color(bg).is_some() {
+                let label: String = (start..x)
+                    .map(|cx| capture.cell(cx, y).symbol.as_str())
+                    .collect::<String>();
+                buttons.push((y, start, x, bg, label.trim().to_string()));
+                continue;
             }
             svg.push_str(&format!(
                 r##"<rect x="{}" y="{}" width="{}" height="{}" fill="#{:02x}{:02x}{:02x}"/>"##,
@@ -111,6 +130,23 @@ pub fn render(capture: &Capture) -> RgbImage {
                 bg[0],
                 bg[1],
                 bg[2]
+            ));
+        }
+    }
+    for (y, start, end, bg, label) in &buttons {
+        let px = u32::from(*start) * CELL_W;
+        let py = u32::from(*y) * CELL_H;
+        let run_w = u32::from(*end - *start) * CELL_W;
+        svg.push_str(&format!(
+            r##"<rect x="{px}" y="{py}" width="{run_w}" height="{CELL_H}" rx="6" ry="6" fill="#{:02x}{:02x}{:02x}"/>"##,
+            bg[0], bg[1], bg[2]
+        ));
+        if !label.is_empty() {
+            svg.push_str(&format!(
+                r##"<text x="{}" y="{}" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="{FONT_SIZE:.2}" font-weight="bold" fill="#ffffff" xml:space="preserve">{}</text>"##,
+                px + run_w / 2,
+                py + BASELINE,
+                gym_tracker_bot::images::escape_svg(label)
             ));
         }
     }
@@ -125,6 +161,7 @@ pub fn render(capture: &Capture) -> RgbImage {
                     .chars()
                     .next()
                     .is_some_and(|c| crate::emoji::key(c).is_some())
+                || button_color(cell.bg).is_some()
             {
                 x += 1;
                 continue;
@@ -141,6 +178,7 @@ pub fn render(capture: &Capture) -> RgbImage {
                         .chars()
                         .next()
                         .is_some_and(|c| crate::emoji::key(c).is_some())
+                    || button_color(next.bg).is_some()
                     || next.fg != fg
                     || next.bold != bold
                     || next.underline != underline
@@ -466,6 +504,133 @@ mod tests {
         assert!(count(CELL_W, 3 * CELL_W, red) > count(4 * CELL_W, 6 * CELL_W, red));
         let underline_y = BASELINE + 2;
         assert!((7 * CELL_W..8 * CELL_W).any(|x| image.get_pixel(x, underline_y).0 == red));
+    }
+
+    #[test]
+    fn image_taker_draws_prompt_buttons_rounded_and_only_for_owner() {
+        use gym_tracker_bot::core::respond::{Button, ButtonStyle};
+
+        let t = Instant::now();
+        let at = crate::fixture::now();
+        let events = vec![
+            Event::Clock(at),
+            crate::fixture::command("Adam", "/gym loa request 1"),
+            crate::fixture::prompt_event(
+                1,
+                "Adam",
+                "Post a leave vote?",
+                vec![
+                    Button {
+                        id: "post",
+                        label: "Post Vote".into(),
+                        style: ButtonStyle::Primary,
+                    },
+                    Button {
+                        id: "cancel",
+                        label: "Cancel".into(),
+                        style: ButtonStyle::Secondary,
+                    },
+                    Button {
+                        id: "weeks",
+                        label: "2 weeks".into(),
+                        style: ButtonStyle::Success,
+                    },
+                ],
+            ),
+        ];
+        struct PromptDriver {
+            events: Vec<Event>,
+            at: chrono::DateTime<chrono::Utc>,
+            users: Vec<String>,
+        }
+        impl Driver for PromptDriver {
+            fn users(&self) -> Vec<String> {
+                self.users.clone()
+            }
+            fn now(&self) -> chrono::DateTime<chrono::Utc> {
+                self.at
+            }
+            fn history(&self) -> &[Event] {
+                &self.events
+            }
+            fn mention(&self, _: u64) -> Option<String> {
+                None
+            }
+            fn run_line(&mut self, _: &str, _: &str) -> Vec<Event> {
+                Vec::new()
+            }
+        }
+        let app_with = |events: Vec<Event>, users: Vec<String>| {
+            let mut picker = ratatui_image::picker::Picker::halfblocks();
+            picker.set_protocol_type(ratatui_image::picker::ProtocolType::Halfblocks);
+            crate::app::App::new(
+                Box::new(PromptDriver { events, at, users }),
+                Images::new(picker),
+                1.0,
+                true,
+                Bot::default(),
+            )
+        };
+        let mut app = app_with(events.clone(), vec!["Adam".into()]);
+        let capture = app.capture(120, 30, t);
+        let button_colors = [[0x58, 0x65, 0xf2], [0x4e, 0x50, 0x58], [0x24, 0x80, 0x46]];
+        for color in button_colors {
+            assert!(
+                capture.cells.iter().any(|cell| cell.bg == color),
+                "button style {color:?} missing from cells"
+            );
+        }
+        let image = render(&capture);
+        for (name, color) in [
+            ("primary", button_colors[0]),
+            ("secondary", button_colors[1]),
+            ("success", button_colors[2]),
+        ] {
+            assert!(
+                image.pixels().any(|pixel| pixel.0 == color),
+                "missing {name} button pixels"
+            );
+        }
+        let primary = [0x58, 0x65, 0xf2];
+        let mut start = None;
+        for y in 0..capture.rows {
+            for x in 0..capture.cols {
+                let cell = capture.cell(x, y);
+                if cell.bg == primary && !cell.symbol.trim().is_empty() {
+                    start.get_or_insert((y, x));
+                }
+            }
+        }
+        let (row, col) = start.expect("primary button cells");
+        let mut end = col;
+        while end < capture.cols && capture.cell(end, row).bg == primary {
+            end += 1;
+        }
+        let (x0, y0) = (u32::from(col) * CELL_W, u32::from(row) * CELL_H);
+        let run_w = u32::from(end - col) * CELL_W;
+        assert_eq!(
+            image.get_pixel(x0, y0).0,
+            palette::BG_RGB,
+            "rounded button corner"
+        );
+        assert_eq!(image.get_pixel(x0 + 2, y0 + 10).0, primary);
+        assert!(
+            (x0..x0 + run_w).any(|x| (y0..y0 + CELL_H).any(|y| {
+                let p = image.get_pixel(x, y).0;
+                p[0] > 230 && p[1] > 230 && p[2] > 230
+            })),
+            "white label pixels missing"
+        );
+
+        let mut other = app_with(events, vec!["Jess".into(), "Adam".into()]);
+        let other_capture = other.capture(120, 30, t);
+        assert!(
+            !other_capture
+                .cells
+                .iter()
+                .any(|cell| button_colors.contains(&cell.bg)),
+            "prompt buttons must be hidden from another viewer"
+        );
     }
 
     fn check_capture_glyphs(capture: &Capture) {
