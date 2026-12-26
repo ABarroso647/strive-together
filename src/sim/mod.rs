@@ -42,9 +42,16 @@ pub enum Author {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    /// `user` ran `line`; `deferred` is how the bot deferred its answer, if it did.
     Command {
         user: String,
         line: String,
+        deferred: Option<Visibility>,
+    },
+    /// The command `user` just ran got no answer; Discord tells them the application did not
+    /// respond.
+    NoResponse {
+        user: String,
     },
     Post {
         id: usize,
@@ -100,7 +107,6 @@ pub fn scenarios() -> Vec<Scenario> {
 
 const CHANNEL_NAME: &str = "gym-tracker";
 const MESSAGE_ID_BASE: u64 = 500_000_000_000_000_000;
-const NO_RESPONSE: &str = "The application did not respond";
 const BOT_USER_ID: u64 = 0;
 
 fn parse_args<'a>(tokens: &[&'a str]) -> (Vec<&'a str>, Vec<(&'a str, &'a str)>) {
@@ -242,7 +248,7 @@ impl Sim {
             self.history.push(Event::Prompt {
                 id: p.prompt,
                 user: self.seeded.people.name(user_id),
-                text: timed_out,
+                text: timed_out.to_string(),
                 buttons: Vec::new(),
             });
         }
@@ -565,7 +571,7 @@ impl Sim {
             }
         };
         if io.unanswered() {
-            let _ = block_on(io.reply(NO_RESPONSE.to_string(), Visibility::Ephemeral));
+            io.no_response();
         }
         let mut out = io.finish();
         match ran {
@@ -651,6 +657,7 @@ impl Driver for Sim {
                 self.history.push(Event::Command {
                     user: user.to_string(),
                     line: line.to_string(),
+                    deferred: None,
                 });
                 self.ephemeral(user, format!("Unknown command: {line}"));
             }

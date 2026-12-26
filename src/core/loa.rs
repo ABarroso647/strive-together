@@ -186,7 +186,7 @@ impl Request {
             buttons,
             user_id: self.user_id,
             timeout_secs: PROMPT_TIMEOUT_SECS,
-            timed_out: TIMED_OUT.to_string(),
+            timed_out: TIMED_OUT,
         }
     }
 

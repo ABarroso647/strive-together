@@ -34,7 +34,7 @@ pub struct Prompt {
     pub buttons: Vec<Button>,
     pub user_id: u64,
     pub timeout_secs: u64,
-    pub timed_out: String,
+    pub timed_out: &'static str,
 }
 
 /// The jump link to a message in a guild channel.

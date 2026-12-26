@@ -141,16 +141,11 @@ impl<'a> Interaction<'a> {
     }
 }
 
-fn is_ephemeral(visibility: Visibility) -> bool {
-    visibility == Visibility::Ephemeral
-}
-
 fn text_reply(content: String, visibility: Visibility) -> CreateReply {
     let reply = CreateReply::default().content(content);
-    if is_ephemeral(visibility) {
-        reply.ephemeral(true)
-    } else {
-        reply
+    match visibility {
+        Visibility::Ephemeral => reply.ephemeral(true),
+        Visibility::Public => reply,
     }
 }
 
@@ -174,16 +169,15 @@ fn prompt_reply(prompt: &Prompt) -> CreateReply {
 
 fn timed_out_reply(prompt: &Prompt) -> CreateReply {
     CreateReply::default()
-        .content(&prompt.timed_out)
+        .content(prompt.timed_out)
         .components(Vec::new())
 }
 
 impl Respond for Interaction<'_> {
     async fn defer(&self, visibility: Visibility) -> Result<(), Error> {
-        if is_ephemeral(visibility) {
-            self.ctx.defer_ephemeral().await?;
-        } else {
-            self.ctx.defer().await?;
+        match visibility {
+            Visibility::Ephemeral => self.ctx.defer_ephemeral().await?,
+            Visibility::Public => self.ctx.defer().await?,
         }
         Ok(())
     }
@@ -248,7 +242,7 @@ mod tests {
             ],
             user_id: 7,
             timeout_secs: loa::PROMPT_TIMEOUT_SECS,
-            timed_out: loa::TIMED_OUT.into(),
+            timed_out: loa::TIMED_OUT,
         }
     }
 
@@ -307,7 +301,7 @@ mod tests {
     fn timed_out_prompt_loses_its_buttons() {
         let prompt = prompt();
         let json = followup(timed_out_reply(&prompt));
-        assert_eq!(json["content"], prompt.timed_out.as_str());
+        assert_eq!(json["content"], prompt.timed_out);
         assert_eq!(json["components"], json!([]));
     }
 }

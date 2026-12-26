@@ -1,9 +1,11 @@
 #![cfg(feature = "sim")]
 
 use chrono::{Duration, TimeZone, Utc};
+use gym_tracker_bot::core::dispute::vote_posted;
 use gym_tracker_bot::core::loa::{CANCEL, CONFIRM, CONFIRM_EXTRA, TIMED_OUT};
+use gym_tracker_bot::core::respond::{Visibility, message_link};
 use gym_tracker_bot::core::vote::VOTE_EMOJIS;
-use gym_tracker_bot::db::gym::models::VoteKind;
+use gym_tracker_bot::db::gym::models::{MessageRef, VoteKind};
 use gym_tracker_bot::db::gym::queries;
 use gym_tracker_bot::images::gym::summary::{UserSummary, generate_summary_image};
 use gym_tracker_bot::sim::testing::{at, mentioned, only_post, posts};
@@ -19,36 +21,49 @@ fn invalid_inputs_emit_expected_events_and_keep_the_clock() {
         "Usage: /time +7d | +3h | +30m | {}",
         start.format("%Y-%m-%dT%H:%M")
     );
+    let reply = |text: &str| Event::Ephemeral {
+        user: jess.clone(),
+        text: text.to_string(),
+    };
+    let unanswered = Event::NoResponse { user: jess.clone() };
+    let weeks_ago = reply("weeks_ago must be a number from 1 to 12.");
     let cases = [
-        ("/time +3ä", usage.clone(), false),
-        ("/time +99999999999d", usage.clone(), false),
-        ("/time +100000000d", usage, false),
-        ("/gym season end", "The application did not respond".into(), true),
-        ("/gym season new", "The application did not respond".into(), true),
-        ("/gym log", "Missing activity_type.".into(), true),
-        ("/gym log push user2:Nobody", "No user named Nobody.".into(), true),
-        ("/gym log_past pull 0", "weeks_ago must be a number from 1 to 12.".into(), true),
-        ("/gym log_past pull -1", "weeks_ago must be a number from 1 to 12.".into(), true),
-        ("/gym log_past pull 13", "weeks_ago must be a number from 1 to 12.".into(), true),
-        ("/gym log yoga", "Activity type 'yoga' doesn't exist.\nAvailable types: bike, hiit, legs, lower, machine_cardio, pull, push, run, upper".into(), true),
-        ("/gym dance", "Unknown command /gym dance.".into(), true),
-        ("/dance", "Unknown command: /dance".into(), true),
+        ("/time +3ä", reply(&usage), false),
+        ("/time +99999999999d", reply(&usage), false),
+        ("/time +100000000d", reply(&usage), false),
+        ("/gym season end", unanswered.clone(), true),
+        ("/gym season new", unanswered, true),
+        ("/gym log", reply("Missing activity_type."), true),
+        (
+            "/gym log push user2:Nobody",
+            reply("No user named Nobody."),
+            true,
+        ),
+        ("/gym log_past pull 0", weeks_ago.clone(), true),
+        ("/gym log_past pull -1", weeks_ago.clone(), true),
+        ("/gym log_past pull 13", weeks_ago, true),
+        (
+            "/gym log yoga",
+            reply(
+                "Activity type 'yoga' doesn't exist.\nAvailable types: bike, hiit, legs, lower, machine_cardio, pull, push, run, upper",
+            ),
+            true,
+        ),
+        ("/gym dance", reply("Unknown command /gym dance."), true),
+        ("/dance", reply("Unknown command: /dance"), true),
     ];
-    for (line, text, command) in cases {
-        let ephemeral = Event::Ephemeral {
-            user: jess.clone(),
-            text,
-        };
+    for (line, answer, command) in cases {
         let expected = if command {
             vec![
                 Event::Command {
                     user: jess.clone(),
                     line: line.to_string(),
+                    deferred: None,
                 },
-                ephemeral,
+                answer,
             ]
         } else {
-            vec![ephemeral]
+            vec![answer]
         };
         assert_eq!(sim.run_line(&jess, line), expected, "{line}");
         assert_eq!(sim.now(), start);
@@ -165,7 +180,11 @@ fn dispute_reply_is_ephemeral_and_the_vote_is_a_plain_channel_post() {
         })
         .unwrap();
     let [
-        Event::Command { user, line: shown },
+        Event::Command {
+            user,
+            line: shown,
+            deferred,
+        },
         Event::Ephemeral { user: to, text },
         Event::Post { id, .. },
     ] = events.as_slice()
@@ -173,18 +192,23 @@ fn dispute_reply_is_ephemeral_and_the_vote_is_a_plain_channel_post() {
         panic!("{events:?}");
     };
     assert_eq!(
-        (user, shown, to, *id),
-        (&names[2], &line, &names[2], vote_id)
+        (user, shown, *deferred, to, *id),
+        (
+            &names[2],
+            &line,
+            Some(Visibility::Ephemeral),
+            &names[2],
+            vote_id
+        )
     );
-    let ids: Vec<_> = text
-        .split_whitespace()
-        .find_map(|word| word.strip_prefix("https://discord.com/channels/"))
-        .unwrap_or_else(|| panic!("no message link in {text}"))
-        .split('/')
-        .collect();
-    let (guild, channel) = (sim.seeded().guild_id, sim.seeded().channel_id);
-    let expected = [guild, channel, vote_message].map(|id| id.to_string());
-    assert_eq!(ids, expected);
+    let vote = MessageRef {
+        channel_id: sim.seeded().channel_id,
+        message_id: vote_message,
+    };
+    assert_eq!(
+        *text,
+        vote_posted(&message_link(sim.seeded().guild_id, vote))
+    );
 }
 
 #[test]
@@ -207,6 +231,7 @@ fn loa_votes_post_only_after_the_requester_clicks() {
             Event::Command {
                 user: by,
                 line: shown,
+                deferred: None,
             },
             Event::Prompt {
                 id,

@@ -78,11 +78,12 @@ impl Out {
         })
     }
 
-    fn open(&mut self, user: &str) {
+    fn open(&mut self, user: &str, deferred: Option<Visibility>) {
         if let Some(line) = self.command.take() {
             self.events.push(Event::Command {
                 user: user.to_string(),
                 line,
+                deferred,
             });
         }
     }
@@ -91,7 +92,7 @@ impl Out {
         let (at, visibility, reserved) = match self.deferred.take() {
             Some(d) => (d.at, d.visibility, d.post_id),
             None => {
-                self.open(user);
+                self.open(user, None);
                 (self.events.len(), visibility, None)
             }
         };
@@ -159,6 +160,14 @@ impl<'a> SimIo<'a> {
         self.out().command.is_some()
     }
 
+    /// Records that the command got no answer at all.
+    pub fn no_response(&self) {
+        let mut out = self.out();
+        out.open(self.user, None);
+        let user = self.user.to_string();
+        out.events.push(Event::NoResponse { user });
+    }
+
     pub fn finish(self) -> Out {
         self.out.into_inner().unwrap()
     }
@@ -167,7 +176,7 @@ impl<'a> SimIo<'a> {
 impl Respond for SimIo<'_> {
     async fn defer(&self, visibility: Visibility) -> Result<(), Error> {
         let mut out = self.out();
-        out.open(self.user);
+        out.open(self.user, Some(visibility));
         let post_id = (visibility == Visibility::Public).then(|| {
             out.posts += 1;
             out.posts

@@ -80,11 +80,14 @@ fn resolution_posts(events: &[Event]) -> usize {
     events
         .iter()
         .filter(|event| match event {
-            Event::Post { post, .. } => {
-                ["LOA Approved", "LOA Denied", "Workout Removed", "Workout Kept"]
-                    .iter()
-                    .any(|marker| post.content.contains(marker))
-            }
+            Event::Post { post, .. } => [
+                "LOA Approved",
+                "LOA Denied",
+                "Workout Removed",
+                "Workout Kept",
+            ]
+            .iter()
+            .any(|marker| post.content.contains(marker)),
             _ => false,
         })
         .count()
@@ -175,8 +178,12 @@ fn check(sim: &Sim, events: &[Event], baseline_final: i64) {
                         .into_iter()
                         .all(|id| sim.mention(id).is_some())
                 );
-                assert!(post.files.iter().all(|f| !f.name.is_empty()
-                    && f.bytes.starts_with(&[0x89, b'P', b'N', b'G'])));
+                assert!(
+                    post.files
+                        .iter()
+                        .all(|f| !f.name.is_empty()
+                            && f.bytes.starts_with(&[0x89, b'P', b'N', b'G']))
+                );
                 assert!(
                     post.react_with.is_empty()
                         || post.react_with == ["🔥"]
@@ -188,7 +195,8 @@ fn check(sim: &Sim, events: &[Event], baseline_final: i64) {
                 clock = Some(*at);
             }
             Event::Ephemeral { user, text } => assert!(!user.is_empty() && !text.is_empty()),
-            Event::Command { user, line } => assert!(!user.is_empty() && !line.is_empty()),
+            Event::Command { user, line, .. } => assert!(!user.is_empty() && !line.is_empty()),
+            Event::NoResponse { user } => assert!(!user.is_empty()),
             Event::Prompt { user, text, .. } => assert!(!user.is_empty() && !text.is_empty()),
             Event::Click { user, label, .. } => assert!(!user.is_empty() && !label.is_empty()),
             Event::Reaction {

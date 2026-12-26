@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use gym_tracker_bot::core::FileKind;
+use gym_tracker_bot::core::respond::Visibility;
 use gym_tracker_bot::db::gym::queries as q;
 use gym_tracker_bot::sim::testing::{at, mentioned, post_at};
 use gym_tracker_bot::sim::{Driver, Event, Sim, scenarios};
@@ -81,9 +82,9 @@ fn scenarios_run_their_scripts() {
 
     let (driver, events) = history("season-end");
     let admin = driver.users()[0].clone();
-    let denied = |p: &[Event]| matches!((&p[0], &p[1]), (Event::Command { user, line }, Event::Ephemeral { user: seen, text }) if user != &admin && line == "/gym season end" && seen == user && text == "The application did not respond");
+    let denied = |p: &[Event]| matches!((&p[0], &p[1]), (Event::Command { user, line, deferred: None }, Event::NoResponse { user: seen }) if user != &admin && line == "/gym season end" && seen == user);
     assert!(events.windows(2).any(denied));
-    let cmd = events.iter().position(|e| matches!(e, Event::Command { user, line } if user == &admin && line == "/gym season end")).unwrap();
+    let cmd = events.iter().position(|e| matches!(e, Event::Command { user, line, deferred: Some(Visibility::Public) } if user == &admin && line == "/gym season end")).unwrap();
     let pos = |needle| post_at(&events, cmd + 1, needle).0;
     let (reply, summary, stats) = (
         pos("**Szn 3** has ended and its final week has been posted."),
