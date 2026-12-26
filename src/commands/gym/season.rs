@@ -13,7 +13,7 @@ pub async fn season(_ctx: Context<'_>) -> Result<(), Error> {
 #[poise::command(slash_command, guild_only, required_permissions = "ADMINISTRATOR")]
 pub async fn new(
     ctx: Context<'_>,
-    #[description = "True: close the current week now and count it in the ending season. False: it counts toward the new season."]
+    #[description = "True: close the current week now and count it in the ending season. False: it joins the new season."]
     include_current_week: bool,
 ) -> Result<(), Error> {
     Interaction::new(ctx)
