@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-pub use bot::{ProofBot, gym_options, settle, string};
+pub use bot::{Loops, ProofBot, attachment, gym_options, settle, string, user};
 
 pub const APPLICATION_ID: u64 = 900_000_000_000_000_001;
 pub const BOT_ID: u64 = 900_000_000_000_000_002;
@@ -516,6 +516,45 @@ impl State {
             .ok_or(UNKNOWN_MESSAGE)
     }
 
+    /// Fills `resolved` for user (type 6) and attachment (type 11) options, as Discord does.
+    fn resolve(&mut self, options: &mut Value, resolved: &mut Value) {
+        for option in options.as_array_mut().into_iter().flatten() {
+            match option["type"].as_u64() {
+                Some(6) => {
+                    let id = option["value"].as_str().unwrap_or_default().to_string();
+                    let user: u64 = id.parse().unwrap_or(0);
+                    resolved["users"][&id] = self.user(user);
+                    let mut member = self.member(user);
+                    member.as_object_mut().unwrap().remove("user");
+                    resolved["members"][&id] = member;
+                }
+                Some(11) => {
+                    let id = self.id().to_string();
+                    let filename = option
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("filename")
+                        .unwrap_or(json!("image.png"));
+                    let url = format!(
+                        "https://cdn.discordapp.com/ephemeral-attachments/{}/{id}/{}",
+                        self.guild.channel_id,
+                        filename.as_str().unwrap_or_default()
+                    );
+                    resolved["attachments"][&id] = json!({
+                        "id": id, "filename": filename, "size": 1024, "url": url, "proxy_url": url,
+                        "content_type": "image/png",
+                    });
+                    option["value"] = json!(id);
+                }
+                _ => {
+                    if let Some(inner) = option.get_mut("options") {
+                        self.resolve(inner, resolved);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn emit(&self, kind: &str, data: Value) {
         if let Some(gateway) = &self.gateway {
             let _ = gateway.send((kind.to_string(), data));
@@ -950,8 +989,12 @@ impl FakeDiscord {
     }
 
     /// `user` runs `/gym …`; `options` are the `gym` command's options. Returns its token.
-    pub fn gym(&self, user: u64, options: Value) -> String {
-        let data = json!({ "id": "1", "name": "gym", "type": 1, "options": options });
+    pub fn gym(&self, user: u64, mut options: Value) -> String {
+        let mut resolved = json!({ "users": {}, "members": {}, "attachments": {} });
+        self.state().resolve(&mut options, &mut resolved);
+        let data = json!({
+            "id": "1", "name": "gym", "type": 1, "options": options, "resolved": resolved,
+        });
         self.dispatch(Kind::Command, user, data, None)
     }
 
@@ -987,6 +1030,12 @@ impl FakeDiscord {
                 "message {message} has no button {custom_id}"
             );
         }
+        self.forge_click(user, message, custom_id)
+    }
+
+    /// A click Discord would never deliver (e.g. on someone else's ephemeral prompt), to prove the
+    /// bot ignores it.
+    pub fn forge_click(&self, user: u64, message: u64, custom_id: &str) -> String {
         let data = json!({ "custom_id": custom_id, "component_type": 2 });
         self.dispatch(Kind::Component, user, data, Some(message))
     }

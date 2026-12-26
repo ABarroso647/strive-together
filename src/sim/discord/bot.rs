@@ -9,8 +9,9 @@ use serde_json::{Value, json};
 use super::{FakeDiscord, Guild, Member, permissions};
 use crate::db::Database;
 use crate::sim::seed::Seeded;
+use crate::tasks::gym::{votes, weekly_check};
 use crate::util::clock::Clock;
-use crate::{Data, commands, tasks};
+use crate::{Data, commands};
 
 /// How long the fake must see no socket activity before the bot counts as waiting. Loopback
 /// delivery takes microseconds; this only covers the kernel handing over connections and bytes.
@@ -55,6 +56,23 @@ pub fn string(name: &str, value: &str) -> Value {
     json!({ "name": name, "type": 3, "value": value })
 }
 
+/// A user option; the fake resolves the user and member like Discord.
+pub fn user(name: &str, id: u64) -> Value {
+    json!({ "name": name, "type": 6, "value": id.to_string() })
+}
+
+/// An attachment option uploading `filename`; the fake resolves it to a CDN attachment.
+pub fn attachment(name: &str, filename: &str) -> Value {
+    json!({ "name": name, "type": 11, "value": "", "filename": filename })
+}
+
+/// Which background loops `ProofBot` runs next to the commands.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Loops {
+    pub rollover: bool,
+    pub votes: bool,
+}
+
 /// The real bot (framework, handlers, serenity client) connected to a fake Discord.
 pub struct ProofBot {
     pub discord: FakeDiscord,
@@ -65,8 +83,8 @@ pub struct ProofBot {
 
 impl ProofBot {
     /// Hosts `seeded`'s guild with the cast members at `admins` as administrators, and starts the bot
-    /// on a clock starting at `seeded.now`. `tasks` also runs the weekly rollover and vote loops.
-    pub async fn start(seeded: Seeded, admins: &[usize], tasks: bool) -> Self {
+    /// on a clock starting at `seeded.now`, with the background `loops` it should run.
+    pub async fn start(seeded: Seeded, admins: &[usize], loops: Loops) -> Self {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
             .with_test_writer()
@@ -114,8 +132,11 @@ impl ProofBot {
             .framework(framework)
             .await
             .unwrap();
-        if tasks {
-            tasks::start_gym_weekly_check(client.http.clone(), Arc::new(open()));
+        if loops.rollover {
+            weekly_check::start_weekly_check_task(client.http.clone(), Arc::new(open()));
+        }
+        if loops.votes {
+            votes::start_vote_check_task(client.http.clone(), Arc::new(open()));
         }
         tokio::spawn(async move { client.start().await });
         let bot = Self {
@@ -167,6 +188,13 @@ impl ProofBot {
 
     pub async fn unreact(&self, user: u64, message: u64, emoji: &str) {
         self.discord.unreact(user, message, emoji);
+        self.settle().await;
+    }
+
+    /// Moves the bot's clock and timers forward by `by` in one step; every timer due fires at once.
+    /// Use for long gaps with at most one thing due, then `pass` for the moment that matters.
+    pub async fn jump(&self, by: Duration) {
+        tokio::time::advance(by).await;
         self.settle().await;
     }
 
