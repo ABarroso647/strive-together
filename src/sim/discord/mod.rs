@@ -21,7 +21,12 @@ pub use bot::{Loops, ProofBot, attachment, gym_options, settle, string, user};
 pub const APPLICATION_ID: u64 = 900_000_000_000_000_001;
 pub const BOT_ID: u64 = 900_000_000_000_000_002;
 pub const MAX_CONTENT_CHARS: usize = 2000;
-pub const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_CHOICES: usize = 25;
+/// Discord's upload limits without boosts: 20 MiB per file, 25 MiB per request.
+pub const DEFAULT_UPLOADS: Uploads = Uploads {
+    per_file: 20 * 1024 * 1024,
+    per_request: 25 * 1024 * 1024,
+};
 pub const ACK_DEADLINE: Duration = Duration::from_secs(3);
 pub const TOKEN_LIFE: Duration = Duration::from_secs(15 * 60);
 const EPHEMERAL: u64 = 1 << 6;
@@ -48,13 +53,40 @@ pub mod permissions {
     pub const BOT: u64 = MEMBER | MANAGE_MESSAGES;
 }
 
-/// The guild the fake hosts: one text channel, its members, and the bot's role permissions.
+/// Upload limits in bytes; boosted servers raise them.
+#[derive(Debug, Clone, Copy)]
+pub struct Uploads {
+    pub per_file: usize,
+    pub per_request: usize,
+}
+
+/// The guild the fake hosts: the bot's channel and other text channels, its members, the bot's
+/// role permissions, the upload limits, and messages sent before the fake started.
 #[derive(Debug, Clone)]
 pub struct Guild {
     pub id: u64,
     pub channel_id: u64,
+    pub other_channels: Vec<u64>,
     pub members: BTreeMap<u64, Member>,
     pub bot_permissions: u64,
+    pub uploads: Uploads,
+    /// (channel, message) ids of messages that already exist.
+    pub history: Vec<(u64, u64)>,
+}
+
+impl Guild {
+    /// A guild with only the bot's channel, the bot's usual permissions and default upload limits.
+    pub fn new(id: u64, channel_id: u64, members: BTreeMap<u64, Member>) -> Self {
+        Self {
+            id,
+            channel_id,
+            other_channels: Vec::new(),
+            members,
+            bot_permissions: permissions::BOT,
+            uploads: DEFAULT_UPLOADS,
+            history: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +109,7 @@ pub struct Message {
     /// The only user who sees it, for ephemeral messages.
     pub visible_to: Option<u64>,
     pub components: Value,
+    pub embeds: Vec<Value>,
     pub attachments: Vec<Attachment>,
     /// (emoji, user) pairs, in the order they were added.
     pub reactions: Vec<(String, u64)>,
@@ -124,12 +157,14 @@ pub enum Link {
 enum Kind {
     Command = 2,
     Component = 3,
+    Autocomplete = 4,
     ModalSubmit = 5,
 }
 
 struct Interaction {
     id: u64,
     user: u64,
+    channel: u64,
     kind: Kind,
     created: Instant,
     acked: bool,
@@ -137,6 +172,7 @@ struct Interaction {
     original: Option<u64>,
     filled: bool,
     modal: Option<String>,
+    choices: Option<Vec<Value>>,
     message: Option<u64>,
 }
 
@@ -158,8 +194,82 @@ pub(crate) type Rejection = (u16, &'static str);
 type Reply = Result<(u16, Option<Value>), Rejection>;
 
 const UNKNOWN_MESSAGE: Rejection = (404, "Unknown Message");
+const UNKNOWN_CHANNEL: Rejection = (404, "Unknown Channel");
 const MISSING_PERMISSIONS: Rejection = (403, "Missing Permissions");
 const TOO_LONG: Rejection = (400, "Must be 2000 or fewer in length");
+const EMPTY: Rejection = (400, "Cannot send an empty message (50006)");
+const EMBED_LIMITS: Rejection = (400, "Invalid Form Body: embed over its limits");
+const COMPONENT_LIMITS: Rejection = (400, "Invalid Form Body: component over its limits");
+const TOO_MANY_CHOICES: Rejection = (400, "Invalid Form Body: more than 25 choices");
+
+fn chars(value: &Value) -> usize {
+    value.as_str().map_or(0, |s| s.chars().count())
+}
+
+fn within(value: &Value, range: std::ops::RangeInclusive<usize>) -> bool {
+    range.contains(&chars(value))
+}
+
+/// Discord's embed limits: at most 10 embeds; title 256, description 4096, 25 fields with names
+/// 1–256 and values 1–1024, footer 2048, author 256; 6000 characters across all embeds.
+fn embeds_fit(embeds: &[Value]) -> bool {
+    let mut total = 0;
+    let each = embeds.iter().all(|e| {
+        let fields = e["fields"].as_array().map_or(&[][..], Vec::as_slice);
+        total += chars(&e["title"])
+            + chars(&e["description"])
+            + chars(&e["footer"]["text"])
+            + chars(&e["author"]["name"])
+            + fields
+                .iter()
+                .map(|f| chars(&f["name"]) + chars(&f["value"]))
+                .sum::<usize>();
+        chars(&e["title"]) <= 256
+            && chars(&e["description"]) <= 4096
+            && chars(&e["footer"]["text"]) <= 2048
+            && chars(&e["author"]["name"]) <= 256
+            && fields.len() <= 25
+            && fields
+                .iter()
+                .all(|f| within(&f["name"], 1..=256) && within(&f["value"], 1..=1024))
+    });
+    embeds.len() <= 10 && each && total <= 6000
+}
+
+/// Discord's component limits: custom ids 1–100, button labels 80, select placeholders 150, text
+/// input labels 45 and placeholders 100.
+fn components_fit(rows: &Value) -> bool {
+    rows.as_array().into_iter().flatten().all(|row| {
+        row["components"].as_array().into_iter().flatten().all(|c| {
+            let link = c["type"] == 2 && c["style"] == 5;
+            let id = link || within(&c["custom_id"], 1..=100);
+            id && match c["type"].as_u64() {
+                Some(2) => chars(&c["label"]) <= 80,
+                Some(4) => within(&c["label"], 1..=45) && chars(&c["placeholder"]) <= 100,
+                _ => chars(&c["placeholder"]) <= 150,
+            }
+        })
+    })
+}
+
+/// A message body's content, embeds and components within Discord's limits.
+fn fits(data: &Value) -> Result<(), Rejection> {
+    if chars(&data["content"]) > MAX_CONTENT_CHARS {
+        return Err(TOO_LONG);
+    }
+    let embeds = data["embeds"].as_array().map_or(&[][..], Vec::as_slice);
+    if !embeds_fit(embeds) {
+        return Err(EMBED_LIMITS);
+    }
+    if !components_fit(&data["components"]) {
+        return Err(COMPONENT_LIMITS);
+    }
+    Ok(())
+}
+
+fn non_empty(value: &Value) -> bool {
+    value.as_array().is_some_and(|a| !a.is_empty())
+}
 
 pub struct State {
     pub guild: Guild,
@@ -202,21 +312,49 @@ impl State {
         self.interactions.get(token)?.modal.as_deref()
     }
 
+    /// The autocomplete choices the bot answered `token` with.
+    pub fn choices(&self, token: &str) -> Option<&[Value]> {
+        self.interactions.get(token)?.choices.as_deref()
+    }
+
+    /// The bot's channel, then the other text channels.
+    pub fn channels(&self) -> impl Iterator<Item = u64> + '_ {
+        std::iter::once(self.guild.channel_id).chain(self.guild.other_channels.iter().copied())
+    }
+
+    fn known_channel(&self, channel: &str) -> Result<u64, Rejection> {
+        let id: u64 = channel.parse().unwrap_or(0);
+        self.channels()
+            .any(|c| c == id)
+            .then_some(id)
+            .ok_or(UNKNOWN_CHANNEL)
+    }
+
     fn reject(&mut self, method: &str, path: &str, (status, reason): Rejection) {
         self.violations
             .push(format!("{method} {path} rejected: {status} {reason}"));
     }
 
-    /// Interactions older than the acknowledgement deadline that the bot never answered.
-    pub fn unanswered(&self) -> Vec<u64> {
+    fn interaction_ids(&self, pick: impl Fn(&Interaction) -> bool) -> Vec<u64> {
         let mut ids: Vec<u64> = self
             .interactions
             .values()
-            .filter(|i| !i.acked && i.created.elapsed() > ACK_DEADLINE)
+            .filter(|i| pick(i))
             .map(|i| i.id)
             .collect();
         ids.sort_unstable();
         ids
+    }
+
+    /// Interactions the bot has not acknowledged (yet): once it waits, Discord shows the user "The
+    /// application did not respond".
+    pub fn unanswered(&self) -> Vec<u64> {
+        self.interaction_ids(|i| !i.acked)
+    }
+
+    /// Deferred interactions whose "thinking…" placeholder the bot never replaced.
+    pub fn unfilled(&self) -> Vec<u64> {
+        self.interaction_ids(|i| i.deferred.is_some() && !i.filled)
     }
 
     fn admin_role(&self) -> u64 {
@@ -297,12 +435,17 @@ impl State {
         })
     }
 
-    pub(crate) fn channel(&self) -> Value {
+    pub(crate) fn channel(&self, id: u64) -> Value {
+        let name = if id == self.guild.channel_id {
+            "gym-tracker".to_string()
+        } else {
+            format!("general-{id}")
+        };
         json!({
-            "id": self.guild.channel_id.to_string(),
+            "id": id.to_string(),
             "type": 0,
             "guild_id": self.guild.id.to_string(),
-            "name": "gym-tracker",
+            "name": name,
             "position": 0,
             "permission_overwrites": [],
             "nsfw": false,
@@ -313,12 +456,16 @@ impl State {
         })
     }
 
-    pub(crate) fn partial_guild(&self) -> Value {
-        let roles = [
+    fn roles(&self) -> [Value; 3] {
+        [
             Self::role(self.guild.id, "@everyone", permissions::MEMBER, 0),
             Self::role(self.admin_role(), "admin", permissions::ADMINISTRATOR, 1),
             Self::role(self.bot_role(), "bot", self.guild.bot_permissions, 2),
-        ];
+        ]
+    }
+
+    pub(crate) fn partial_guild(&self) -> Value {
+        let roles = self.roles();
         json!({
             "id": self.guild.id.to_string(),
             "name": "proof-guild",
@@ -351,22 +498,17 @@ impl State {
         })
     }
 
+    /// Without the presences intent, GUILD_CREATE lists only the bot (and voice users) as members.
     pub(crate) fn guild_create(&self) -> Value {
         let mut guild = self.partial_guild();
-        let members: Vec<Value> = self
-            .guild
-            .members
-            .keys()
-            .chain([&BOT_ID])
-            .map(|id| self.member(*id))
-            .collect();
+        let channels: Vec<Value> = self.channels().map(|c| self.channel(c)).collect();
         let extra = json!({
             "joined_at": "2026-01-01T00:00:00.000000+00:00",
             "large": false,
             "unavailable": false,
-            "member_count": members.len(),
-            "members": members,
-            "channels": [self.channel()],
+            "member_count": self.guild.members.len() + 1,
+            "members": [self.member(BOT_ID)],
+            "channels": channels,
             "threads": [],
             "presences": [],
             "voice_states": [],
@@ -411,7 +553,7 @@ impl State {
             "mentions": [],
             "mention_roles": [],
             "attachments": attachments,
-            "embeds": [],
+            "embeds": m.embeds,
             "pinned": false,
             "type": 0,
             "flags": if m.ephemeral() { EPHEMERAL } else { 0 },
@@ -421,22 +563,19 @@ impl State {
 
     fn check_links(&mut self, content: &str) {
         for url in content
-            .split(|c: char| c.is_whitespace() || c == ')' || c == '>')
+            .split(|c: char| c.is_whitespace() || "()<>".contains(c))
             .filter(|word| word.starts_with(LINK_PREFIX))
+            .map(|word| word.trim_end_matches(|c: char| ".,;:!?*_~|'\"".contains(c)))
         {
             let ids: Vec<_> = url[LINK_PREFIX.len()..].split('/').collect();
             let live = match ids.as_slice() {
                 [guild, channel, message] if *guild == self.guild.id.to_string() => {
-                    let (channel, message) = (channel.parse().ok(), message.parse().ok());
-                    self.messages
-                        .iter()
-                        .find(|m| {
-                            Some(m.id) == message
-                                && Some(m.channel_id) == channel
-                                && !m.ephemeral()
-                                && !m.deleted
-                        })
-                        .map(|m| m.id)
+                    let (channel, message): (u64, u64) =
+                        (channel.parse().unwrap_or(0), message.parse().unwrap_or(0));
+                    let sent = self.messages.iter().any(|m| {
+                        m.id == message && m.channel_id == channel && !m.ephemeral() && !m.deleted
+                    });
+                    (sent || self.guild.history.contains(&(channel, message))).then_some(message)
                 }
                 _ => None,
             };
@@ -451,11 +590,34 @@ impl State {
         }
     }
 
-    fn content_fits(data: &Value) -> Result<(), Rejection> {
-        let long = data["content"]
+    /// Stores a message without checking it, as Discord does for its own placeholders.
+    fn insert(
+        &mut self,
+        channel_id: u64,
+        body: Body,
+        visible_to: Option<u64>,
+        token: Option<&str>,
+    ) -> u64 {
+        let id = self.id();
+        let content = body.json["content"]
             .as_str()
-            .is_some_and(|c| c.chars().count() > MAX_CONTENT_CHARS);
-        if long { Err(TOO_LONG) } else { Ok(()) }
+            .unwrap_or_default()
+            .to_string();
+        self.check_links(&content);
+        let embeds = body.json["embeds"].as_array().cloned().unwrap_or_default();
+        self.messages.push(Message {
+            id,
+            channel_id,
+            content,
+            visible_to,
+            components: body.json.get("components").cloned().unwrap_or(json!([])),
+            embeds,
+            attachments: body.files,
+            reactions: Vec::new(),
+            token: token.map(str::to_string),
+            deleted: false,
+        });
+        id
     }
 
     fn create(
@@ -465,70 +627,94 @@ impl State {
         visible_to: Option<u64>,
         token: Option<&str>,
     ) -> Result<u64, Rejection> {
-        Self::content_fits(&body.json)?;
-        let id = self.id();
-        let content = body.json["content"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
-        self.check_links(&content);
-        self.messages.push(Message {
-            id,
-            channel_id,
-            content,
-            visible_to,
-            components: body.json.get("components").cloned().unwrap_or(json!([])),
-            attachments: body.files,
-            reactions: Vec::new(),
-            token: token.map(str::to_string),
-            deleted: false,
-        });
-        Ok(id)
+        fits(&body.json)?;
+        let json = &body.json;
+        let something = chars(&json["content"]) > 0
+            || non_empty(&json["embeds"])
+            || non_empty(&json["components"])
+            || !body.files.is_empty()
+            || json.get("poll").is_some()
+            || non_empty(&json["sticker_ids"]);
+        if !something {
+            return Err(EMPTY);
+        }
+        Ok(self.insert(channel_id, body, visible_to, token))
     }
 
-    fn edit(&mut self, id: u64, data: &Value) -> Result<Value, Rejection> {
-        Self::content_fits(data)?;
-        if let Some(content) = data["content"].as_str() {
-            self.check_links(content);
-        }
-        let message = self.messages.iter_mut().find(|m| m.id == id).unwrap();
+    /// Applies an edit; new files replace the attachments. Rejects an edit that leaves the message
+    /// with nothing to show.
+    fn edit(&mut self, id: u64, body: Body) -> Result<Value, Rejection> {
+        let data = &body.json;
+        fits(data)?;
+        let mut message = self.message(id).unwrap().clone();
         if let Some(content) = data["content"].as_str() {
             message.content = content.to_string();
         }
         if let Some(components) = data.get("components") {
             message.components = components.clone();
         }
-        let message = message.clone();
-        Ok(self.message_json(&message))
+        if let Some(embeds) = data["embeds"].as_array() {
+            message.embeds = embeds.clone();
+        }
+        if !body.files.is_empty() {
+            message.attachments = body.files;
+        }
+        let something = !message.content.is_empty()
+            || !message.embeds.is_empty()
+            || non_empty(&message.components)
+            || !message.attachments.is_empty();
+        if !something {
+            return Err(EMPTY);
+        }
+        if let Some(content) = data["content"].as_str() {
+            self.check_links(content);
+        }
+        let json = self.message_json(&message);
+        *self.messages.iter_mut().find(|m| m.id == id).unwrap() = message;
+        Ok(json)
     }
 
-    /// A message the route may reach: channel routes never reach ephemeral messages, webhook
-    /// routes reach only their own interaction's messages.
-    fn reachable(&self, id: u64, token: Option<&str>) -> Result<u64, Rejection> {
+    /// A message a channel route reaches: in that channel, and never an ephemeral one.
+    fn channel_message(&self, channel: &str, id: &str) -> Result<u64, Rejection> {
+        let channel = self.known_channel(channel)?;
+        let id: u64 = id.parse().unwrap_or(0);
         self.messages
             .iter()
-            .find(|m| m.id == id && !m.deleted)
-            .filter(|m| match token {
-                None => !m.ephemeral(),
-                Some(t) => m.token.as_deref() == Some(t),
-            })
+            .find(|m| m.id == id && !m.deleted && m.channel_id == channel && !m.ephemeral())
             .map(|m| m.id)
             .ok_or(UNKNOWN_MESSAGE)
     }
 
-    /// Fills `resolved` for user (type 6) and attachment (type 11) options, as Discord does.
+    /// A message a webhook route reaches: one its interaction sent, or the message a clicked
+    /// component sits on.
+    fn webhook_message(&self, id: u64, token: &str) -> Result<u64, Rejection> {
+        let parent = self.interactions.get(token).and_then(|i| i.message);
+        self.messages
+            .iter()
+            .find(|m| m.id == id && !m.deleted)
+            .filter(|m| m.token.as_deref() == Some(token) || Some(m.id) == parent)
+            .map(|m| m.id)
+            .ok_or(UNKNOWN_MESSAGE)
+    }
+
+    fn resolve_user(&self, id: &str, resolved: &mut Value) {
+        let user: u64 = id.parse().unwrap_or(0);
+        resolved["users"][id] = self.user(user);
+        let mut member = self.member(user);
+        member.as_object_mut().unwrap().remove("user");
+        resolved["members"][id] = member;
+    }
+
+    /// Fills `resolved` for user (6), role (8), mentionable (9) and attachment (11) options, as
+    /// Discord does.
     fn resolve(&mut self, options: &mut Value, resolved: &mut Value) {
         for option in options.as_array_mut().into_iter().flatten() {
-            match option["type"].as_u64() {
-                Some(6) => {
-                    let id = option["value"].as_str().unwrap_or_default().to_string();
-                    let user: u64 = id.parse().unwrap_or(0);
-                    resolved["users"][&id] = self.user(user);
-                    let mut member = self.member(user);
-                    member.as_object_mut().unwrap().remove("user");
-                    resolved["members"][&id] = member;
-                }
-                Some(11) => {
+            let id = option["value"].as_str().unwrap_or_default().to_string();
+            let role = self.roles().into_iter().find(|r| r["id"] == id);
+            match (option["type"].as_u64(), role) {
+                (Some(6), _) | (Some(9), None) => self.resolve_user(&id, resolved),
+                (Some(8 | 9), Some(role)) => resolved["roles"][&id] = role,
+                (Some(11), _) => {
                     let id = self.id().to_string();
                     let filename = option
                         .as_object_mut()
@@ -642,8 +828,9 @@ impl State {
                 }
                 Ok((200, Some(self.member(user))))
             }
-            ("GET", ["channels", channel]) if *channel == self.guild.channel_id.to_string() => {
-                Ok((200, Some(self.channel())))
+            ("GET", ["channels", channel]) => {
+                let channel = self.known_channel(channel)?;
+                Ok((200, Some(self.channel(channel))))
             }
             ("POST", ["interactions", id, token, "callback"]) => self.callback(id, token, body),
             (_, ["webhooks", app, token, rest @ ..]) => {
@@ -653,25 +840,23 @@ impl State {
                 self.webhook(method, token, rest, body)
             }
             ("POST", ["channels", channel, "messages"]) => {
-                if *channel != self.guild.channel_id.to_string() {
-                    return Err((404, "Unknown Channel"));
-                }
+                let channel = self.known_channel(channel)?;
                 self.require(permissions::SEND_MESSAGES)?;
                 if !body.files.is_empty() {
                     self.require(permissions::ATTACH_FILES)?;
                 }
-                let id = self.create(self.guild.channel_id, body, None, None)?;
+                let id = self.create(channel, body, None, None)?;
                 let message = self.message(id).unwrap().clone();
                 Ok((200, Some(self.message_json(&message))))
             }
-            (method, ["channels", _, "messages", message]) => {
-                let id = self.reachable(message.parse().unwrap_or(0), None)?;
+            (method, ["channels", channel, "messages", message]) => {
+                let id = self.channel_message(channel, message)?;
                 match method {
                     "GET" => {
                         let message = self.message(id).unwrap().clone();
                         Ok((200, Some(self.message_json(&message))))
                     }
-                    "PATCH" => Ok((200, Some(self.edit(id, &body.json)?))),
+                    "PATCH" => Ok((200, Some(self.edit(id, body)?))),
                     _ => Err((405, "Method Not Allowed")),
                 }
             }
@@ -679,7 +864,7 @@ impl State {
                 method,
                 [
                     "channels",
-                    _,
+                    channel,
                     "messages",
                     message,
                     "reactions",
@@ -687,7 +872,7 @@ impl State {
                     rest @ ..,
                 ],
             ) => {
-                let id = self.reachable(message.parse().unwrap_or(0), None)?;
+                let id = self.channel_message(channel, message)?;
                 let emoji = server::percent_decode(emoji);
                 self.reactions(method, id, &emoji, rest, query)
             }
@@ -705,7 +890,9 @@ impl State {
     ) -> Reply {
         match (method, rest) {
             ("PUT", ["@me"]) => {
-                self.require(permissions::ADD_REACTIONS | permissions::READ_MESSAGE_HISTORY)?;
+                let first = self.message(id).unwrap().reactors(emoji).is_empty();
+                let add = if first { permissions::ADD_REACTIONS } else { 0 };
+                self.require(add | permissions::READ_MESSAGE_HISTORY)?;
                 self.set_reaction(id, BOT_ID, emoji, true);
                 Ok((204, None))
             }
@@ -757,12 +944,18 @@ impl State {
         if interaction.created.elapsed() > ACK_DEADLINE {
             return Err((404, "Unknown interaction"));
         }
-        let (kind, user, message) = (interaction.kind, interaction.user, interaction.message);
+        let (kind, user, message, channel) = (
+            interaction.kind,
+            interaction.user,
+            interaction.message,
+            interaction.channel,
+        );
         let response = body.json["type"].as_u64().unwrap_or(0);
         // Modal submits are acknowledged with type 6 in the owner's real server; Discord accepts it.
         let allowed: &[u64] = match kind {
             Kind::Command => &[4, 5, 9],
             Kind::Component => &[4, 5, 6, 7, 9],
+            Kind::Autocomplete => &[8],
             Kind::ModalSubmit => &[4, 5, 6, 7],
         };
         if !allowed.contains(&response) {
@@ -771,17 +964,16 @@ impl State {
                 "Interaction response type is invalid for this interaction",
             ));
         }
-        let data = &body.json["data"];
-        Self::content_fits(data)?;
+        let data = body.json["data"].clone();
         let visible_to = (data["flags"].as_u64().unwrap_or(0) & EPHEMERAL != 0).then_some(user);
-        let channel = self.guild.channel_id;
         let mut original = None;
         let mut deferred = None;
         let mut modal = None;
+        let mut choices = None;
         match response {
             4 => {
                 let body = Body {
-                    json: data.clone(),
+                    json: data,
                     files: body.files,
                 };
                 original = Some(self.create(channel, body, visible_to, Some(token))?);
@@ -791,15 +983,38 @@ impl State {
                     json: json!({ "content": "" }),
                     files: Vec::new(),
                 };
-                original = Some(self.create(channel, placeholder, visible_to, Some(token))?);
+                original = Some(self.insert(channel, placeholder, visible_to, Some(token)));
                 deferred = Some(visible_to.is_some());
             }
             7 => {
                 if let Some(message) = message {
-                    self.edit(message, data)?;
+                    let body = Body {
+                        json: data,
+                        files: body.files,
+                    };
+                    self.edit(message, body)?;
                 }
             }
-            9 => modal = data["custom_id"].as_str().map(str::to_string),
+            8 => {
+                let offered = data["choices"].as_array().cloned().unwrap_or_default();
+                if offered.len() > MAX_CHOICES {
+                    return Err(TOO_MANY_CHOICES);
+                }
+                choices = Some(offered);
+            }
+            9 => {
+                let row = json!([{ "type": 1, "components": data["components"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|row| row["components"].as_array().cloned().unwrap_or_default())
+                    .collect::<Vec<_>>() }]);
+                let titled = within(&data["title"], 1..=45);
+                if !titled || !within(&data["custom_id"], 1..=100) || !components_fit(&row) {
+                    return Err(COMPONENT_LIMITS);
+                }
+                modal = data["custom_id"].as_str().map(str::to_string);
+            }
             _ => {}
         }
         let interaction = self.interactions.get_mut(token).unwrap();
@@ -808,6 +1023,7 @@ impl State {
         interaction.filled = response == 4;
         interaction.deferred = deferred;
         interaction.modal = modal;
+        interaction.choices = choices;
         Ok((204, None))
     }
 
@@ -822,14 +1038,17 @@ impl State {
         if !interaction.acked {
             return Err((404, "Unknown Webhook"));
         }
-        let (original, deferred, filled, user) = (
+        let (original, deferred, filled, user, channel) = (
             interaction.original,
             interaction.deferred,
             interaction.filled,
             interaction.user,
+            interaction.channel,
         );
         let target = match rest {
-            ["messages", "@original"] => Some(original.ok_or(UNKNOWN_MESSAGE)?),
+            ["messages", "@original"] => {
+                Some(original.or(interaction.message).ok_or(UNKNOWN_MESSAGE)?)
+            }
             ["messages", id] => Some(id.parse().unwrap_or(0)),
             [] => None,
             _ => return Err((404, "Unhandled route")),
@@ -838,16 +1057,13 @@ impl State {
             ("POST", None) => {
                 let id = match (deferred, filled, original) {
                     (Some(_), false, Some(original)) => {
-                        self.edit(original, &body.json)?;
-                        let message = self.messages.iter_mut().find(|m| m.id == original).unwrap();
-                        message.attachments = body.files;
+                        self.edit(original, body)?;
                         self.interactions.get_mut(token).unwrap().filled = true;
                         original
                     }
                     _ => {
                         let flags = body.json["flags"].as_u64().unwrap_or(0);
                         let visible_to = (flags & EPHEMERAL != 0).then_some(user);
-                        let channel = self.guild.channel_id;
                         self.create(channel, body, visible_to, Some(token))?
                     }
                 };
@@ -855,16 +1071,20 @@ impl State {
                 Ok((200, Some(self.message_json(&message))))
             }
             ("GET", Some(id)) => {
-                let id = self.reachable(id, Some(token))?;
+                let id = self.webhook_message(id, token)?;
                 let message = self.message(id).unwrap().clone();
                 Ok((200, Some(self.message_json(&message))))
             }
             ("PATCH", Some(id)) => {
-                let id = self.reachable(id, Some(token))?;
-                Ok((200, Some(self.edit(id, &body.json)?)))
+                let id = self.webhook_message(id, token)?;
+                let edited = self.edit(id, body)?;
+                if Some(id) == original {
+                    self.interactions.get_mut(token).unwrap().filled = true;
+                }
+                Ok((200, Some(edited)))
             }
             ("DELETE", Some(id)) => {
-                let id = self.reachable(id, Some(token))?;
+                let id = self.webhook_message(id, token)?;
                 self.messages
                     .iter_mut()
                     .find(|m| m.id == id)
@@ -931,23 +1151,42 @@ impl FakeDiscord {
         state.requests.len() + state.activity
     }
 
-    /// Every rule the bot broke so far, including interactions it never acknowledged.
+    /// Every rule the bot broke so far, including interactions it has left unanswered or deferred
+    /// without an answer. Call it once the bot has settled.
     pub fn violations(&self) -> Vec<String> {
         let state = self.state();
         let unanswered = state
             .unanswered()
             .into_iter()
             .map(|id| format!("interaction {id} was never acknowledged"));
-        state.violations.iter().cloned().chain(unanswered).collect()
+        let unfilled = state
+            .unfilled()
+            .into_iter()
+            .map(|id| format!("interaction {id} was deferred but never answered"));
+        let violations = state.violations.iter().cloned();
+        violations.chain(unanswered).chain(unfilled).collect()
     }
 
-    fn dispatch(&self, kind: Kind, user: u64, data: Value, message: Option<u64>) -> String {
+    fn dispatch(
+        &self,
+        kind: Kind,
+        user: u64,
+        channel: u64,
+        mut data: Value,
+        message: Option<u64>,
+    ) -> String {
         let mut state = self.state();
         let id = state.id();
         let token = format!("token-{id}");
-        let (guild, channel) = (state.guild.id, state.guild.channel_id);
+        let guild = state.guild.id;
         let mut member = state.member(user);
-        member["permissions"] = json!(state.member_permissions(user).to_string());
+        let user_permissions = state.member_permissions(user).to_string();
+        member["permissions"] = json!(user_permissions);
+        if matches!(kind, Kind::Command | Kind::Autocomplete) {
+            data["guild_id"] = json!(guild.to_string());
+        }
+        let mut partial_channel = state.channel(channel);
+        partial_channel["permissions"] = json!(user_permissions);
         let mut event = json!({
             "id": id.to_string(),
             "application_id": APPLICATION_ID.to_string(),
@@ -960,11 +1199,13 @@ impl FakeDiscord {
             "data": data,
             "locale": "en-US",
             "guild_locale": "en-US",
+            "channel": partial_channel,
+            "guild": { "id": guild.to_string(), "locale": "en-US", "features": [] },
             "app_permissions": state.guild.bot_permissions.to_string(),
             "entitlements": [],
-            "authorizing_integration_owners": {},
+            "authorizing_integration_owners": { "0": guild.to_string() },
             "context": 0,
-            "attachment_size_limit": MAX_ATTACHMENT_BYTES,
+            "attachment_size_limit": state.guild.uploads.per_file,
         });
         if let Some(message) = message.and_then(|id| state.message(id)) {
             event["message"] = state.message_json(message);
@@ -974,6 +1215,7 @@ impl FakeDiscord {
             Interaction {
                 id,
                 user,
+                channel,
                 kind,
                 created: Instant::now(),
                 acked: false,
@@ -981,6 +1223,7 @@ impl FakeDiscord {
                 original: None,
                 filled: false,
                 modal: None,
+                choices: None,
                 message,
             },
         );
@@ -988,23 +1231,38 @@ impl FakeDiscord {
         token
     }
 
-    /// `user` runs `/gym …`; `options` are the `gym` command's options. Returns its token.
-    pub fn gym(&self, user: u64, mut options: Value) -> String {
-        let mut resolved = json!({ "users": {}, "members": {}, "attachments": {} });
+    /// `user` runs `/gym …` in the bot's channel; `options` are the `gym` command's options.
+    /// Returns its token.
+    pub fn gym(&self, user: u64, options: Value) -> String {
+        let channel = self.state().guild.channel_id;
+        self.gym_in(user, channel, options)
+    }
+
+    /// `user` runs `/gym …` in `channel`.
+    pub fn gym_in(&self, user: u64, channel: u64, mut options: Value) -> String {
+        let mut resolved = json!({ "users": {}, "members": {}, "roles": {}, "attachments": {} });
         self.state().resolve(&mut options, &mut resolved);
         let data = json!({
             "id": "1", "name": "gym", "type": 1, "options": options, "resolved": resolved,
         });
-        self.dispatch(Kind::Command, user, data, None)
+        self.dispatch(Kind::Command, user, channel, data, None)
+    }
+
+    /// `user` types into a `/gym …` option marked `"focused": true`; the bot's choices are in
+    /// `State::choices`.
+    pub fn autocomplete(&self, user: u64, options: Value) -> String {
+        let channel = self.state().guild.channel_id;
+        let data = json!({ "id": "1", "name": "gym", "type": 1, "options": options });
+        self.dispatch(Kind::Autocomplete, user, channel, data, None)
     }
 
     /// `user` submits the modal the bot opened for `token`, with `fields` as (custom_id, value).
     pub fn submit_modal(&self, user: u64, token: &str, fields: &[(&str, &str)]) -> String {
-        let custom_id = self
-            .state()
-            .modal(token)
-            .expect("a modal is open")
-            .to_string();
+        let (custom_id, channel) = {
+            let state = self.state();
+            let opened = state.modal(token).expect("a modal is open").to_string();
+            (opened, state.interactions[token].channel)
+        };
         let rows: Vec<_> = fields
             .iter()
             .map(|(id, value)| {
@@ -1012,12 +1270,12 @@ impl FakeDiscord {
             })
             .collect();
         let data = json!({ "custom_id": custom_id, "components": rows });
-        self.dispatch(Kind::ModalSubmit, user, data, None)
+        self.dispatch(Kind::ModalSubmit, user, channel, data, None)
     }
 
     /// `user` clicks the button `custom_id` on `message`; panics if they couldn't see or click it.
     pub fn click(&self, user: u64, message: u64, custom_id: &str) -> String {
-        {
+        let channel = {
             let state = self.state();
             let shown = state.message(message).expect("the message exists");
             assert!(!shown.deleted, "message {message} was deleted");
@@ -1029,9 +1287,10 @@ impl FakeDiscord {
                 shown.buttons().iter().any(|b| b == custom_id),
                 "message {message} has no button {custom_id}"
             );
-        }
+            shown.channel_id
+        };
         let data = json!({ "custom_id": custom_id, "component_type": 2 });
-        self.dispatch(Kind::Component, user, data, Some(message))
+        self.dispatch(Kind::Component, user, channel, data, Some(message))
     }
 
     /// `user` adds `emoji` to a channel message.

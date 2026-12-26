@@ -7,9 +7,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as Frame;
 
-use super::{
-    APPLICATION_ID, Attachment, BOT_ID, Body, MAX_ATTACHMENT_BYTES, Rejection, Request, State,
-};
+use super::{APPLICATION_ID, Attachment, BOT_ID, Body, Rejection, Request, State, Uploads};
 
 const HEARTBEAT_MS: u64 = 41_250;
 const TOO_LARGE: Rejection = (413, "Request entity too large");
@@ -35,11 +33,24 @@ pub(crate) fn percent_decode(text: &str) -> String {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+    let (&first, rest) = needle.split_first()?;
+    let mut from = 0;
+    while let Some(at) = haystack[from..].iter().position(|&b| b == first) {
+        let start = from + at;
+        if haystack[start + 1..].starts_with(rest) {
+            return Some(start);
+        }
+        from = start + 1;
+    }
+    None
 }
 
-/// Splits a multipart/form-data body into `payload_json` and the uploaded files.
-fn multipart(body: &[u8], boundary: &str) -> Result<Body, Rejection> {
+/// Splits a multipart/form-data body into `payload_json` and the uploaded files, within the
+/// upload limits.
+fn multipart(body: &[u8], boundary: &str, uploads: Uploads) -> Result<Body, Rejection> {
+    if body.len() > uploads.per_request {
+        return Err(TOO_LARGE);
+    }
     let delimiter = format!("--{boundary}");
     let mut json = Value::Null;
     let mut files = Vec::new();
@@ -68,7 +79,7 @@ fn multipart(body: &[u8], boundary: &str) -> Result<Body, Rejection> {
         };
         match field("filename") {
             Some(filename) => {
-                if part.len() > MAX_ATTACHMENT_BYTES {
+                if part.len() > uploads.per_file {
                     return Err(TOO_LARGE);
                 }
                 files.push(Attachment {
@@ -157,7 +168,7 @@ async fn rest_connection(stream: TcpStream, state: Arc<Mutex<State>>) -> std::io
             raw
         };
         let body = match &boundary {
-            Some(boundary) => multipart(&raw, boundary),
+            Some(boundary) => multipart(&raw, boundary, state.lock().unwrap().guild.uploads),
             None => Ok(Body {
                 json: serde_json::from_slice(&raw).unwrap_or(Value::Null),
                 files: Vec::new(),

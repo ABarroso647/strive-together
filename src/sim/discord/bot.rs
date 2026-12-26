@@ -6,7 +6,7 @@ use std::time::Duration;
 use poise::serenity_prelude::{ClientBuilder, GatewayIntents};
 use serde_json::{Value, json};
 
-use super::{FakeDiscord, Guild, Member, permissions};
+use super::{FakeDiscord, Guild, Member};
 use crate::db::Database;
 use crate::sim::seed::Seeded;
 use crate::tasks::gym::{votes, weekly_check};
@@ -78,7 +78,30 @@ pub struct ProofBot {
     pub discord: FakeDiscord,
     /// The seeded cast's user ids, in cast order.
     pub users: Vec<u64>,
+    /// A text channel other than the bot's.
+    pub other_channel: u64,
     db_path: PathBuf,
+}
+
+/// (channel, message) ids of the messages the seeded history refers to.
+fn history(db: &Database) -> Vec<(u64, u64)> {
+    let conn = db.conn();
+    let mut statement = conn
+        .prepare(
+            "SELECT channel_id, message_id FROM gym_logs WHERE message_id IS NOT NULL
+             UNION SELECT vote_channel_id, vote_message_id FROM gym_log_disputes
+                 WHERE vote_message_id IS NOT NULL
+             UNION SELECT vote_channel_id, vote_message_id FROM gym_loa_requests
+                 WHERE vote_message_id IS NOT NULL",
+        )
+        .unwrap();
+    statement
+        .query_map([], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
 }
 
 impl ProofBot {
@@ -115,11 +138,11 @@ impl ProofBot {
                 (p.user_id(), member)
             })
             .collect();
+        let other_channel = seeded.channel_id + 1;
         let guild = Guild {
-            id: seeded.guild_id,
-            channel_id: seeded.channel_id,
-            members,
-            bot_permissions: permissions::BOT,
+            other_channels: vec![other_channel],
+            history: history(&seeded.db),
+            ..Guild::new(seeded.guild_id, seeded.channel_id, members)
         };
         let discord = FakeDiscord::start(guild).await;
         let data = open();
@@ -142,6 +165,7 @@ impl ProofBot {
         let bot = Self {
             discord,
             users: seeded.personas.iter().map(|p| p.user_id()).collect(),
+            other_channel,
             db_path,
         };
         for _ in 0..60 {
@@ -165,6 +189,13 @@ impl ProofBot {
     /// `user` runs `/gym …` and the bot handles it; returns the interaction token.
     pub async fn gym(&self, user: u64, options: Value) -> String {
         let token = self.discord.gym(user, options);
+        self.settle().await;
+        token
+    }
+
+    /// `user` runs `/gym …` in `channel`.
+    pub async fn gym_in(&self, user: u64, channel: u64, options: Value) -> String {
+        let token = self.discord.gym_in(user, channel, options);
         self.settle().await;
         token
     }
@@ -201,9 +232,14 @@ impl ProofBot {
     /// Moves the bot's clock and timers forward by `by`, a second at a time, letting the bot finish
     /// whatever falls due in each second before the next.
     pub async fn pass(&self, by: Duration) {
+        self.pass_every(by, Duration::from_secs(1)).await;
+    }
+
+    /// Like `pass`, in steps of `step`: for long stretches where timers only need step precision.
+    pub async fn pass_every(&self, by: Duration, step: Duration) {
         let mut left = by;
         while !left.is_zero() {
-            let step = left.min(Duration::from_secs(1));
+            let step = left.min(step);
             tokio::time::advance(step).await;
             self.settle().await;
             left -= step;

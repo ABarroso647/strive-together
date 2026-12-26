@@ -347,7 +347,7 @@ async fn dispute_reply_links_to_the_vote_it_posted() {
         panic!("one reply to the dispute");
     };
     assert_eq!(reply.visible_to, Some(disputer));
-    assert_eq!(state.links, [Link::Live(vote.id)]);
+    assert_eq!(state.links.last(), Some(&Link::Live(vote.id)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -457,13 +457,14 @@ async fn only_admins_can_start_or_end_a_season() {
             .gym(member, gym_options(&["season", subcommand], json!([])))
             .await;
         bot.assert_accepted();
-        let state = bot.discord.state();
-        let [refusal] = state.responses(&refused)[..] else {
-            panic!("{subcommand}: one refusal");
-        };
-        assert_eq!(refusal.visible_to, Some(member), "{subcommand}");
-        assert!(state.channel_messages().is_empty(), "{subcommand}");
-        drop(state);
+        {
+            let state = bot.discord.state();
+            let [refusal] = state.responses(&refused)[..] else {
+                panic!("{subcommand}: one refusal");
+            };
+            assert_eq!(refusal.visible_to, Some(member), "{subcommand}");
+            assert!(state.channel_messages().is_empty(), "{subcommand}");
+        }
         assert_eq!(one::<i64>(&bot, current, &[]), season, "{subcommand}");
         let allowed = bot
             .gym(admin, gym_options(&["season", subcommand], json!([])))
