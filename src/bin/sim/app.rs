@@ -15,7 +15,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::feed::{Bot, Feed, Pending, steps};
 use crate::images::Images;
-use crate::layout::{self, Block, Ctx, GUTTER};
+use crate::layout::{self, AvatarPlacement, Block, Ctx, GUTTER};
 use crate::palette;
 use crate::player::Player;
 
@@ -41,6 +41,7 @@ pub struct App {
     status: Option<String>,
     scroll: u16,
     blocks: Vec<Block>,
+    avatars: Vec<AvatarPlacement>,
     layout_width: u16,
     dirty: Dirty,
     tick: usize,
@@ -80,6 +81,7 @@ impl App {
             status: None,
             scroll: 0,
             blocks: Vec::new(),
+            avatars: Vec::new(),
             layout_width: 0,
             dirty: Dirty {
                 layout: true,
@@ -252,7 +254,7 @@ impl App {
         }
         self.dirty.layout = false;
         self.images.load(&self.feed);
-        self.blocks = layout::layout(
+        let rendered = layout::layout(
             &self.feed,
             &Ctx {
                 viewer: &self.viewer,
@@ -263,6 +265,11 @@ impl App {
                 tick: self.tick,
             },
         );
+        self.blocks = rendered.blocks;
+        self.avatars = rendered.avatars;
+        for placement in &self.avatars {
+            self.images.load_avatar(&placement.key);
+        }
         self.layout_width = width;
     }
 
@@ -279,6 +286,7 @@ impl App {
         self.scroll = self.scroll.min(total.saturating_sub(area.height));
         let top = total.saturating_sub(area.height + self.scroll);
         let mut y = area.height.saturating_sub(total) as i32 - i32::from(top);
+        let base_y = y;
         self.last_top = Some(top);
         self.next_frame = None;
         for block in &self.blocks {
@@ -319,6 +327,22 @@ impl App {
                 }
             }
             y += height;
+        }
+        for placement in &self.avatars {
+            let ay = base_y + i32::from(placement.row);
+            if ay + i32::from(placement.rows) <= 0 || ay >= i32::from(area.height) {
+                continue;
+            }
+            if let Some(protocol) = self
+                .images
+                .frame_avatar(&placement.key, Size::new(placement.cols, placement.rows))
+            {
+                SlicedImage::new(
+                    protocol,
+                    SignedPosition::from((placement.col as i16, ay as i16)),
+                )
+                .render(area, frame.buffer_mut());
+            }
         }
     }
 
@@ -441,7 +465,7 @@ mod tests {
             &text,
             &["# gym-tracker", "Test Bot  APP", "Szn 3 has ended"],
         );
-        has(&text, &["@Jess", "🔥 2", "A Adam used ⌗ gym season end"]);
+        has(&text, &["@Jess", "🔥 2", "Adam used ⌗ gym season end"]);
         for _ in 0..2 {
             app.handle(term_key(KeyCode::Tab));
         }
@@ -462,7 +486,7 @@ mod tests {
         app.update(t);
         has(
             &screen(&mut app, t),
-            &["M Marco used ⌗ gym season end", "Test Bot is thinking…"],
+            &["Marco used ⌗ gym season end", "Test Bot is thinking…"],
         );
         let later = t + Duration::from_secs(5);
         app.update(later);
@@ -509,7 +533,7 @@ mod tests {
             app_with_bot(ProtocolType::Halfblocks, true, bot),
         );
         let text = screen(&mut app, t);
-        has(&text, &["Tester Bot  APP", "▀TB▀  Tester Bot"]);
+        has(&text, &["Tester Bot  APP"]);
         assert!(!text.contains("Test Bot"));
         let mut terminal = TestTerminal::new(TestBackend::new(100, 40)).unwrap();
         terminal.draw(|frame| app.draw(frame, t)).unwrap();
@@ -561,13 +585,15 @@ mod tests {
             let mut terminal = TestTerminal::new(TestBackend::new(width, height)).unwrap();
             terminal.draw(|frame| app.draw(frame, t)).unwrap();
             let buffer = terminal.backend().buffer();
+            assert!(
+                app.avatars
+                    .iter()
+                    .any(|a| a.col == 2 && a.cols == 4 && a.rows == 2),
+                "width {width}"
+            );
             let has_bg = |x: u16, color: Color| {
                 (0..height).any(|y| buffer[(x, y)].style().bg == Some(color))
             };
-            let avatar_x = (0..width)
-                .find(|&x| has_bg(x, palette::avatar("Test Bot")))
-                .unwrap();
-            assert_eq!(avatar_x, 2, "width {width}");
             let composer_left = (0..width).find(|&x| has_bg(x, palette::INPUT_BG)).unwrap();
             let composer_right = (0..width)
                 .rev()
@@ -672,35 +698,6 @@ mod tests {
                     }
                 }
 
-                let bot_color = palette::avatar(&Bot::default().name);
-                let mut avatars = 0;
-                for y in feed.clone() {
-                    if (2..=5).all(|x| buffer[(x, y)].style().bg == Some(bot_color)) {
-                        avatars += 1;
-                        for x in 2..=5 {
-                            assert!(
-                                !is_space(x, y),
-                                "{} {width}: avatar top row gap at col {x}: {:?}",
-                                scenario.name,
-                                row_text(y)
-                            );
-                        }
-                        assert!(buffer[(1, y)].style().bg != Some(bot_color));
-                        assert!(buffer[(6, y)].style().bg != Some(bot_color));
-                        let next = y + 1;
-                        for x in 2..=5 {
-                            assert_eq!(
-                                sym(x, next),
-                                "▀",
-                                "{} {width}: avatar bottom row at col {x}: {:?}",
-                                scenario.name,
-                                row_text(next)
-                            );
-                        }
-                        assert!(is_space(1, next) && is_space(6, next));
-                    }
-                }
-
                 let mut expected = Vec::new();
                 let mut previous: Option<&crate::feed::Entry> = None;
                 for entry in app
@@ -777,12 +774,183 @@ mod tests {
                     }
                 }
                 assert_eq!(
-                    avatars, headers,
-                    "{} {width}: one avatar block per header",
+                    headers,
+                    expected.iter().filter(|(_, first)| *first).count(),
+                    "{} {width}",
                     scenario.name
                 );
+                let top_row = 2 + (body_height - total);
+                let msg_avatars: Vec<_> = app
+                    .avatars
+                    .iter()
+                    .filter(|a| a.col == 2 && a.cols == 4 && a.rows == 2)
+                    .collect();
+                assert_eq!(
+                    msg_avatars.len(),
+                    headers,
+                    "{} {width}: one message avatar per header",
+                    scenario.name
+                );
+                for avatar in &msg_avatars {
+                    let y = top_row + avatar.row;
+                    for dy in 0..2 {
+                        for x in 2..=5 {
+                            assert!(
+                                !is_space(x, y + dy),
+                                "{} {width}: avatar cell blank at ({x}, {}): {:?}",
+                                scenario.name,
+                                y + dy,
+                                row_text(y + dy)
+                            );
+                        }
+                    }
+                    for (i, ch) in bot_name.chars().enumerate() {
+                        assert_eq!(
+                            sym(CONTENT + i as u16, y),
+                            ch.to_string(),
+                            "{} {width}: avatar header name at col {}",
+                            scenario.name,
+                            CONTENT + i as u16
+                        );
+                    }
+                }
+                let commands = app
+                    .feed
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.visible_to(&app.viewer))
+                    .filter(|entry| {
+                        matches!(
+                            entry.body,
+                            Body::Command(_)
+                                | Body::Reply {
+                                    invoked: Some(_),
+                                    ..
+                                }
+                        )
+                    })
+                    .count();
+                let mini: Vec<_> = app
+                    .avatars
+                    .iter()
+                    .filter(|a| a.col == CONTENT && a.cols == 2 && a.rows == 1)
+                    .collect();
+                assert_eq!(
+                    mini.len(),
+                    commands,
+                    "{} {width}: mini avatars",
+                    scenario.name
+                );
+                for avatar in &mini {
+                    let y = top_row + avatar.row;
+                    for x in CONTENT..CONTENT + 2 {
+                        assert!(
+                            !is_space(x, y),
+                            "{} {width}: mini avatar blank at col {x}: {:?}",
+                            scenario.name,
+                            row_text(y)
+                        );
+                    }
+                }
             }
         }
+    }
+
+    fn avatar_cells(
+        initials: &str,
+        color: [u8; 3],
+        cols: u16,
+        rows: u16,
+    ) -> Vec<(String, Option<Color>, Option<Color>)> {
+        use ratatui_image::picker::Picker;
+
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Halfblocks);
+        let key = layout::AvatarKey {
+            initials: initials.into(),
+            color,
+        };
+        let mut images = Images::new(picker);
+        images.load_avatar(&key);
+        let protocol = images.frame_avatar(&key, Size::new(cols, rows)).unwrap();
+        let mut terminal = TestTerminal::new(TestBackend::new(cols, rows)).unwrap();
+        terminal
+            .draw(|frame| {
+                Fill::default()
+                    .style(palette::fg(palette::TEXT).bg(palette::BG))
+                    .render(frame.area(), frame.buffer_mut());
+                SlicedImage::new(protocol, SignedPosition::from((0i16, 0i16)))
+                    .render(frame.area(), frame.buffer_mut());
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..rows)
+            .flat_map(|y| {
+                (0..cols).map(move |x| {
+                    let cell = &buffer[(x, y)];
+                    (cell.symbol().to_string(), cell.style().fg, cell.style().bg)
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn avatars_are_round_images_with_expected_initials_and_fallback_circles() {
+        let t = Instant::now();
+        let mut app = new_app(true);
+        let (width, height) = (100u16, 30u16);
+        let mut terminal = TestTerminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| app.draw(frame, t)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let total = app.total_height();
+        let top_row = 2 + ((height - 6) - total);
+        let cells = |buffer: &ratatui::buffer::Buffer, col: u16, y: u16, cols: u16, rows: u16| {
+            (0..rows)
+                .flat_map(|dy| {
+                    (0..cols).map(move |dx| {
+                        let cell = &buffer[(col + dx, y + dy)];
+                        (cell.symbol().to_string(), cell.style().fg, cell.style().bg)
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let msg = app
+            .avatars
+            .iter()
+            .find(|a| a.col == 2 && a.cols == 4 && a.rows == 2)
+            .unwrap()
+            .clone();
+        let color = palette::rgb(palette::avatar(&app.feed.bot.name));
+        let expected = avatar_cells("TB", color, 4, 2);
+        assert_eq!(cells(buffer, msg.col, top_row + msg.row, 4, 2), expected);
+        assert_ne!(expected, avatar_cells("T", color, 4, 2));
+        assert_ne!(expected, avatar_cells("TX", color, 4, 2));
+        let mini = app
+            .avatars
+            .iter()
+            .find(|a| a.col == 8 && a.cols == 2 && a.rows == 1)
+            .unwrap()
+            .clone();
+        let user_color = palette::rgb(palette::avatar("Adam"));
+        assert_eq!(
+            cells(buffer, mini.col, top_row + mini.row, 2, 1),
+            avatar_cells("A", user_color, 2, 1)
+        );
+
+        app.images.clear_avatars();
+        let mut terminal = TestTerminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| app.draw(frame, t)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let glyphs = |x: u16, y: u16, n: u16| {
+            (x..x + n)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        };
+        let y = top_row + msg.row;
+        assert_eq!(glyphs(2, y, 4), "▄TB▄");
+        assert_eq!(glyphs(2, y + 1, 4), "▀██▀");
+        let my = top_row + mini.row;
+        assert_eq!(glyphs(mini.col, my, 2), "◖◗");
     }
 
     #[test]

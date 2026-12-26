@@ -16,6 +16,26 @@ pub const GUTTER: u16 = 8;
 const NO_RESPONSE: &str = "The application did not respond";
 pub type MediaKey = (usize, usize);
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AvatarKey {
+    pub initials: String,
+    pub color: [u8; 3],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AvatarPlacement {
+    pub key: AvatarKey,
+    pub row: u16,
+    pub col: u16,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+pub struct Layout {
+    pub blocks: Vec<Block>,
+    pub avatars: Vec<AvatarPlacement>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
     Text(Line<'static>),
@@ -101,9 +121,11 @@ struct Message<'a> {
     kind: Kind<'a>,
 }
 
-pub fn layout(feed: &Feed, ctx: &Ctx) -> Vec<Block> {
+pub fn layout(feed: &Feed, ctx: &Ctx) -> Layout {
     let mut out = Out {
         blocks: Vec::new(),
+        avatars: Vec::new(),
+        rows: 0,
         ctx,
         now: feed.clock,
         bot: &feed.bot,
@@ -118,7 +140,15 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Vec<Block> {
         match &entry.body {
             Body::Command(invocation) => {
                 out.blank();
+                let row = out.rows;
                 out.text(Line::from(invocation_spans(invocation)));
+                out.avatar(AvatarPlacement {
+                    key: user_mini_key(&invocation.user),
+                    row,
+                    col: GUTTER,
+                    cols: 2,
+                    rows: 1,
+                });
             }
             Body::Reply { invoked, reply } => {
                 let (actor, content, files, kind, first) = match reply {
@@ -189,11 +219,16 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Vec<Block> {
             kind: Kind::Thinking(audience.clone()),
         });
     }
-    out.blocks
+    Layout {
+        blocks: out.blocks,
+        avatars: out.avatars,
+    }
 }
 
 struct Out<'a> {
     blocks: Vec<Block>,
+    avatars: Vec<AvatarPlacement>,
+    rows: u16,
     ctx: &'a Ctx<'a>,
     now: DateTime<Utc>,
     bot: &'a Bot,
@@ -202,6 +237,11 @@ struct Out<'a> {
 impl Out<'_> {
     fn text(&mut self, line: Line<'static>) {
         self.blocks.push(Block::Text(line));
+        self.rows += 1;
+    }
+
+    fn avatar(&mut self, placement: AvatarPlacement) {
+        self.avatars.push(placement);
     }
 
     fn blank(&mut self) {
@@ -230,7 +270,15 @@ impl Out<'_> {
             self.blank();
         }
         if let Some(invoked) = message.invoked {
+            let row = self.rows;
             self.text(Line::from(invocation_spans(invoked)));
+            self.avatar(AvatarPlacement {
+                key: user_mini_key(&invoked.user),
+                row,
+                col: GUTTER,
+                cols: 2,
+                rows: 1,
+            });
         }
         let bot = message.actor.bot();
         let name = match message.actor {
@@ -274,7 +322,7 @@ impl Out<'_> {
             }
         }
         let avatar_letters: String = if bot {
-            self.bot.avatar.chars().take(4).collect()
+            self.bot.avatar.chars().take(2).collect()
         } else {
             name.split_whitespace()
                 .filter_map(|word| word.chars().next())
@@ -282,22 +330,14 @@ impl Out<'_> {
                 .flat_map(char::to_uppercase)
                 .collect()
         };
+        let (top, bottom) = avatar_fallback(&avatar_letters, avatar);
         let gutter = |row: usize| -> Line<'static> {
             if notice {
                 return Line::from(" ".repeat(GUTTER as usize));
             }
             match (message.first, row) {
-                (true, 0) => {
-                    let mut spans = vec![Span::raw("  ")];
-                    spans.extend(avatar_spans(&avatar_letters, avatar));
-                    spans.push(Span::raw("  "));
-                    Line::from(spans)
-                }
-                (true, 1) => Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled("▀▀▀▀", palette::fg(avatar)),
-                    Span::raw("  "),
-                ]),
+                (true, 0) => Line::from(top.clone()),
+                (true, 1) => Line::from(bottom.clone()),
                 (false, 0) if message.kind.id().is_some() => Line::from(Span::styled(
                     format!(
                         "{:>6}  ",
@@ -308,6 +348,19 @@ impl Out<'_> {
                 _ => Line::from(" ".repeat(GUTTER as usize)),
             }
         };
+        if message.first && !notice {
+            let row = self.rows;
+            self.avatar(AvatarPlacement {
+                key: AvatarKey {
+                    initials: avatar_letters.clone(),
+                    color: palette::rgb(avatar),
+                },
+                row,
+                col: 2,
+                cols: 4,
+                rows: 2,
+            });
+        }
         let mut row = 0;
         for line in rows {
             let mut spans = gutter(row).spans;
@@ -331,6 +384,7 @@ impl Out<'_> {
                         cols,
                         rows,
                     });
+                    self.rows += rows;
                     row += rows as usize;
                 }
                 None => {
@@ -373,28 +427,42 @@ impl Out<'_> {
     }
 }
 
-fn avatar_spans(letters: &str, color: ratatui::style::Color) -> Vec<Span<'static>> {
-    let len = letters.chars().count().min(4);
-    let text: String = letters.chars().take(len).collect();
-    let pad = 4usize.saturating_sub(len);
-    let (left, right) = (pad / 2, pad - pad / 2);
-    let mut spans = Vec::new();
-    if left > 0 {
-        spans.push(palette::span(
-            "▀".repeat(left),
-            palette::fg(color).bg(color),
-        ));
+fn avatar_fallback(
+    letters: &str,
+    color: ratatui::style::Color,
+) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
+    let short: String = letters.chars().take(2).collect();
+    let center = format!("{short:^2}");
+    let top = vec![
+        Span::raw("  "),
+        palette::span("▄", palette::fg(color).bg(palette::BG)),
+        palette::span(center, palette::bold(palette::WHITE).bg(color)),
+        palette::span("▄", palette::fg(color).bg(palette::BG)),
+        Span::raw("  "),
+    ];
+    let bottom = vec![
+        Span::raw("  "),
+        palette::span("▀", palette::fg(color).bg(palette::BG)),
+        palette::span("██", palette::fg(color).bg(palette::BG)),
+        palette::span("▀", palette::fg(color).bg(palette::BG)),
+        Span::raw("  "),
+    ];
+    (top, bottom)
+}
+
+fn user_initial(user: &str) -> String {
+    user.chars()
+        .next()
+        .map(|c| c.to_uppercase().next().unwrap_or(c))
+        .unwrap_or('?')
+        .to_string()
+}
+
+fn user_mini_key(user: &str) -> AvatarKey {
+    AvatarKey {
+        initials: user_initial(user),
+        color: palette::rgb(palette::avatar(user)),
     }
-    if !text.is_empty() {
-        spans.push(palette::span(text, palette::bold(palette::WHITE).bg(color)));
-    }
-    if right > 0 {
-        spans.push(palette::span(
-            "▀".repeat(right),
-            palette::fg(color).bg(color),
-        ));
-    }
-    spans
 }
 
 fn timestamp(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
@@ -427,21 +495,11 @@ pub fn fit(kind: FileKind, width: u32, height: u32, max_cols: u16, font: (u16, u
 pub fn invocation_spans(invocation: &Invocation) -> Vec<Span<'static>> {
     let user = invocation.user.as_str();
     let color = palette::avatar(user);
-    let initial = user
-        .chars()
-        .next()
-        .unwrap_or('?')
-        .to_uppercase()
-        .next()
-        .unwrap_or('?');
     vec![
         Span::raw("   "),
         palette::span("╭──", palette::fg(palette::DIVIDER)),
         Span::raw("  "),
-        palette::span(
-            format!("{initial} "),
-            palette::bold(palette::WHITE).bg(color),
-        ),
+        palette::span("◖◗", palette::fg(color).bg(palette::BG)),
         palette::span(user.to_string(), palette::bold(color)),
         palette::span(" used ", palette::muted()),
         palette::span("⌗ ", palette::fg(palette::BLURPLE).bg(palette::CHIP_BG)),
@@ -472,9 +530,9 @@ mod tests {
         let expected = [
             "  ─── December 20, 2026 ────",
             "",
-            "   ╭──  A Adam used ⌗ gym season end",
-            "  ▀TB▀  Test Bot  APP   Today at 12:05 PM  #1",
-            "  ▀▀▀▀  Szn 3 has ended for",
+            "   ╭──  ◖◗Adam used ⌗ gym season end",
+            "  ▄TB▄  Test Bot  APP   Today at 12:05 PM  #1",
+            "  ▀██▀  Szn 3 has ended for",
             "        @Jess",
             "    #2  🏁 Wrapped",
             "[image 21x6]",
@@ -526,7 +584,7 @@ mod tests {
         };
         assert_eq!(
             line("/gym log push note:big day out"),
-            "   ╭──  A Adam used ⌗ gym log"
+            "   ╭──  ◖◗Adam used ⌗ gym log"
         );
         for (text, want) in [
             (
@@ -571,15 +629,14 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(line.to_string().trim_end(), "   ╭──  A Adam used ⌗ gym log");
+        assert_eq!(line.to_string().trim_end(), "   ╭──  ◖◗Adam used ⌗ gym log");
         let span = |text: &str| line.spans.iter().find(|s| s.content == text).unwrap();
         let color = palette::avatar("Adam");
-        let avatar = span("A ");
+        let avatar = span("◖◗");
         assert_eq!(
             (avatar.style.fg, avatar.style.bg),
-            (Some(palette::WHITE), Some(color))
+            (Some(color), Some(palette::BG))
         );
-        assert!(avatar.style.add_modifier.contains(Modifier::BOLD));
         let name = span("Adam");
         assert_eq!(name.style.fg, Some(color));
         assert!(name.style.add_modifier.contains(Modifier::BOLD));
@@ -619,14 +676,17 @@ mod tests {
             .unwrap();
         assert_eq!(
             header.to_string().trim_end(),
-            "  ▀TB▀  Tester Bot  APP   Today at 12:05 PM  #1"
+            "  ▄TB▄  Tester Bot  APP   Today at 12:05 PM  #1"
         );
         let span = |text: &str| header.spans.iter().find(|s| s.content == text).unwrap();
         let name = span("Tester Bot");
         assert_eq!(name.style.fg, Some(fake));
         assert!(name.style.add_modifier.contains(Modifier::BOLD));
-        let pad = span("▀");
-        assert_eq!((pad.style.fg, pad.style.bg), (Some(fake), Some(fake)));
+        let pad = span("▄");
+        assert_eq!(
+            (pad.style.fg, pad.style.bg),
+            (Some(fake), Some(palette::BG))
+        );
         let letters = span("TB");
         assert_eq!(
             (letters.style.fg, letters.style.bg),

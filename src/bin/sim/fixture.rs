@@ -191,7 +191,7 @@ pub fn layout_blocks(
         font: (10, 20),
         tick: 0,
     };
-    layout::layout(feed, &ctx)
+    layout::layout(feed, &ctx).blocks
 }
 
 pub fn layout_texts(

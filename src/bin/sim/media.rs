@@ -59,6 +59,34 @@ impl Media {
     }
 }
 
+pub fn decode_avatar(bytes: &[u8]) -> Result<Media, image::ImageError> {
+    let image = image::load_from_memory(bytes)?.to_rgba8();
+    let size = image.width().min(image.height()).max(1);
+    let square = image::imageops::resize(&image, size, size, FilterType::Triangle);
+    let bg = crate::palette::BG_RGB;
+    let mut out = image::RgbImage::from_pixel(size, size, image::Rgb(bg));
+    let radius = size as f32 / 2.0;
+    let center = (size as f32 - 1.0) / 2.0;
+    for (x, y, px) in square.enumerate_pixels() {
+        let dx = x as f32 - center;
+        let dy = y as f32 - center;
+        let edge = (radius - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+        let alpha = edge * f32::from(px[3]) / 255.0;
+        if alpha <= 0.0 {
+            continue;
+        }
+        let mut rgb = bg;
+        for (i, channel) in rgb.iter_mut().enumerate() {
+            *channel = (f32::from(bg[i]) * (1.0 - alpha) + f32::from(px[i]) * alpha).round() as u8;
+        }
+        out.put_pixel(x, y, image::Rgb(rgb));
+    }
+    Ok(Media {
+        frames: vec![DynamicImage::ImageRgb8(out)],
+        delays: vec![Duration::ZERO],
+    })
+}
+
 pub fn decode(bytes: &[u8]) -> Result<Media, image::ImageError> {
     if image::guess_format(bytes)? != ImageFormat::Gif {
         return Ok(Media {
@@ -126,5 +154,9 @@ mod tests {
         let still = decode(&png(40, 20)).unwrap();
         assert_eq!((still.width(), still.frame_at(ms(3000))), (40, 0));
         assert_eq!(still.until_next_frame(ms(3000)), None);
+        let avatar = decode_avatar(&crate::avatars::png("TB", [200, 40, 80])).unwrap();
+        let rgb = avatar.frames[0].to_rgb8();
+        assert_eq!(rgb.get_pixel(0, 0).0, crate::palette::BG_RGB);
+        assert_ne!(rgb.get_pixel(24, 64).0, crate::palette::BG_RGB);
     }
 }

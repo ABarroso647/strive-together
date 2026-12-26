@@ -6,7 +6,7 @@ use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::sliced::SlicedProtocol;
 
 use crate::feed::{Body, Feed, Reply};
-use crate::layout::MediaKey;
+use crate::layout::{AvatarKey, MediaKey};
 use crate::media::{self, Media};
 
 #[derive(Default)]
@@ -28,6 +28,7 @@ struct Slot {
 pub struct Images {
     picker: Picker,
     slots: HashMap<MediaKey, Slot>,
+    avatars: HashMap<AvatarKey, Slot>,
     min_frame: Duration,
 }
 
@@ -41,6 +42,7 @@ impl Images {
         Self {
             picker,
             slots: HashMap::new(),
+            avatars: HashMap::new(),
             min_frame: Duration::from_millis(1000 / fps),
         }
     }
@@ -74,6 +76,33 @@ impl Images {
     pub fn size(&self, key: MediaKey) -> Option<(u32, u32)> {
         let media = self.slots.get(&key)?.media.as_ref()?;
         Some((media.width(), media.frames[0].height()))
+    }
+
+    pub fn load_avatar(&mut self, key: &AvatarKey) {
+        self.avatars.entry(key.clone()).or_insert_with(|| Slot {
+            media: media::decode_avatar(&crate::avatars::png(&key.initials, key.color)).ok(),
+            ..Slot::default()
+        });
+    }
+
+    #[cfg(test)]
+    pub fn clear_avatars(&mut self) {
+        self.avatars.clear();
+    }
+
+    pub fn frame_avatar(&mut self, key: &AvatarKey, size: Size) -> Option<&SlicedProtocol> {
+        let slot = self.avatars.get_mut(key)?;
+        let media = slot.media.as_ref()?;
+        let encoded = slot.encoded.get_or_insert_default();
+        if encoded.size != size || encoded.frames.len() != media.frames.len() {
+            encoded.size = size;
+            encoded.frames = (0..media.frames.len()).map(|_| None).collect();
+        }
+        let frame = &mut encoded.frames[0];
+        if frame.is_none() {
+            *frame = SlicedProtocol::new(&self.picker, media.frames[0].clone(), Some(size)).ok();
+        }
+        frame.as_ref()
     }
 
     /// The protocol for the frame showing at `now`, plus when the next frame is due.

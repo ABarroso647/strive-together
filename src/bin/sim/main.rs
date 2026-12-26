@@ -1,4 +1,5 @@
 mod app;
+mod avatars;
 mod detect;
 mod feed;
 #[cfg(test)]

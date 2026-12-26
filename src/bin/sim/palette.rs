@@ -2,6 +2,14 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
 pub const BG: Color = Color::Rgb(0x31, 0x33, 0x38);
+pub const BG_RGB: [u8; 3] = [0x31, 0x33, 0x38];
+
+pub fn rgb(color: Color) -> [u8; 3] {
+    match color {
+        Color::Rgb(r, g, b) => [r, g, b],
+        _ => [0x58, 0x65, 0xf2],
+    }
+}
 pub const TEXT: Color = Color::Rgb(0xdb, 0xde, 0xe1);
 pub const MUTED: Color = Color::Rgb(0x94, 0x9b, 0xa4);
 pub const NAME: Color = Color::Rgb(0xf2, 0xf3, 0xf5);
