@@ -16,19 +16,23 @@ use crate::{Data, commands};
 /// How long the fake must see no socket activity before the bot counts as waiting. Loopback
 /// delivery takes microseconds; this only covers the kernel handing over connections and bytes.
 const QUIET: Duration = Duration::from_millis(25);
+/// A round of yields that takes longer than this ran someone's work in between: the bot is busy.
+const BUSY_ROUND: Duration = Duration::from_millis(2);
 
 /// Lets the bot run until it waits on input or on a timer: no connection, request or gateway frame
-/// reaches the fake for `QUIET` of real time while the bot keeps getting the CPU. Never moves the
-/// bot's clock.
+/// reaches the fake for `QUIET` of real time while the bot keeps getting the CPU. A round in which
+/// the bot held the thread for `BUSY_ROUND` or longer (rendering, building a TLS client) counts as
+/// activity. Never moves the bot's clock.
 pub async fn settle(discord: &FakeDiscord) {
     let mut seen = discord.progress();
     let (mut quiet_since, mut quiet_rounds) = (std::time::Instant::now(), 0);
     loop {
+        let round = std::time::Instant::now();
         for _ in 0..64 {
             tokio::task::yield_now().await;
         }
         let now = discord.progress();
-        if now != seen {
+        if now != seen || round.elapsed() >= BUSY_ROUND {
             seen = now;
             (quiet_since, quiet_rounds) = (std::time::Instant::now(), 0);
         } else {
@@ -54,6 +58,11 @@ pub fn gym_options(path: &[&str], options: Value) -> Value {
 /// A string option.
 pub fn string(name: &str, value: &str) -> Value {
     json!({ "name": name, "type": 3, "value": value })
+}
+
+/// A boolean option.
+pub fn boolean(name: &str, value: bool) -> Value {
+    json!({ "name": name, "type": 5, "value": value })
 }
 
 /// A user option; the fake resolves the user and member like Discord.

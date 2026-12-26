@@ -100,6 +100,7 @@ fn multipart(body: &[u8], boundary: &str, uploads: Uploads) -> Result<Body, Reje
 pub(crate) async fn serve_rest(listener: TcpListener, state: Arc<Mutex<State>>) {
     while let Ok((stream, _)) = listener.accept().await {
         state.lock().unwrap().activity += 1;
+        let _ = stream.set_nodelay(true);
         tokio::spawn(rest_connection(stream, state.clone()));
     }
 }
@@ -167,6 +168,22 @@ async fn rest_connection(stream: TcpStream, state: Arc<Mutex<State>>) -> std::io
             reader.read_exact(&mut raw).await?;
             raw
         };
+        if method == "GET" && path.starts_with("/cdn/") {
+            let (status, bytes) = {
+                let mut state = state.lock().unwrap();
+                let served = state.cdn(&path);
+                state.requests.push(Request {
+                    method: method.clone(),
+                    path: path.clone(),
+                    status: served.0,
+                });
+                served
+            };
+            write
+                .write_all(&response(status, "image/png", &bytes))
+                .await?;
+            continue;
+        }
         let body = match &boundary {
             Some(boundary) => multipart(&raw, boundary, state.lock().unwrap().guild.uploads),
             None => Ok(Body {
@@ -193,13 +210,20 @@ async fn rest_connection(stream: TcpStream, state: Arc<Mutex<State>>) -> std::io
             (status, json)
         };
         let text = json.map(|v| v.to_string()).unwrap_or_default();
-        let head = format!(
-            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
-            text.len()
-        );
-        write.write_all(head.as_bytes()).await?;
-        write.write_all(text.as_bytes()).await?;
+        write
+            .write_all(&response(status, "application/json", text.as_bytes()))
+            .await?;
     }
+}
+
+/// A whole HTTP response in one buffer: written in two parts, Nagle's algorithm holds the second
+/// part back until the client's delayed ACK, a 40 ms stall in real time.
+fn response(status: u16, content_type: &str, body: &[u8]) -> Vec<u8> {
+    let head = format!(
+        "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    [head.as_bytes(), body].concat()
 }
 
 fn frame(op: u8, seq: Option<u64>, kind: Option<&str>, data: Value) -> Frame {

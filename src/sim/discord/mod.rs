@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-pub use bot::{Loops, ProofBot, attachment, gym_options, settle, string, user};
+pub use bot::{Loops, ProofBot, attachment, boolean, gym_options, settle, string, user};
 
 pub const APPLICATION_ID: u64 = 900_000_000_000_000_001;
 pub const BOT_ID: u64 = 900_000_000_000_000_002;
@@ -31,6 +31,10 @@ pub const ACK_DEADLINE: Duration = Duration::from_secs(3);
 pub const TOKEN_LIFE: Duration = Duration::from_secs(15 * 60);
 const EPHEMERAL: u64 = 1 << 6;
 const LINK_PREFIX: &str = "https://discord.com/channels/";
+const CDN_PREFIXES: [&str; 2] = [
+    "https://cdn.discordapp.com/",
+    "https://media.discordapp.net/",
+];
 
 /// Discord permission bits used by the fake's roles.
 pub mod permissions {
@@ -201,6 +205,7 @@ const EMPTY: Rejection = (400, "Cannot send an empty message (50006)");
 const EMBED_LIMITS: Rejection = (400, "Invalid Form Body: embed over its limits");
 const COMPONENT_LIMITS: Rejection = (400, "Invalid Form Body: component over its limits");
 const TOO_MANY_CHOICES: Rejection = (400, "Invalid Form Body: more than 25 choices");
+const INVALID_BODY: Rejection = (400, "Invalid Form Body");
 
 fn chars(value: &Value) -> usize {
     value.as_str().map_or(0, |s| s.chars().count())
@@ -284,6 +289,9 @@ pub struct State {
     next_id: u64,
     gateway: Option<mpsc::UnboundedSender<(String, Value)>>,
     ws_url: String,
+    rest_url: String,
+    /// CDN paths (`attachments/{channel}/{message}/{file}`) whose files no longer exist.
+    gone: Vec<String>,
 }
 
 impl State {
@@ -741,6 +749,42 @@ impl State {
         }
     }
 
+    /// The CDN path of a Discord attachment URL, without its query.
+    fn cdn_path(url: &str) -> Option<&str> {
+        let path = CDN_PREFIXES.iter().find_map(|p| url.strip_prefix(p))?;
+        Some(path.split('?').next().unwrap_or(path))
+    }
+
+    /// Refresh Attachment URLs: signs each Discord CDN URL anew; the signed URLs point at the
+    /// fake's CDN.
+    fn refresh_urls(&self, body: &Value) -> Reply {
+        let urls = body["attachment_urls"].as_array().ok_or(INVALID_BODY)?;
+        let refreshed: Vec<Value> = urls
+            .iter()
+            .filter_map(|u| {
+                let url = u.as_str()?;
+                let path = Self::cdn_path(url)?;
+                let fresh = format!("{}/cdn/{path}?ex=1&is=1&hm=proof", self.rest_url);
+                Some(json!({ "original": url, "refreshed": fresh }))
+            })
+            .collect();
+        Ok((200, Some(json!({ "refreshed_urls": refreshed }))))
+    }
+
+    /// A CDN download: a small PNG for any attachment still there, 404 for one that is gone.
+    pub(crate) fn cdn(&self, path: &str) -> (u16, Vec<u8>) {
+        let path = path.trim_start_matches("/cdn/");
+        if self.gone.iter().any(|g| g == path) {
+            return (404, Vec::new());
+        }
+        let photo = image::RgbImage::from_pixel(32, 32, image::Rgb([200, 80, 40]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(photo)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        (200, png.into_inner())
+    }
+
     pub(crate) fn emit(&self, kind: &str, data: Value) {
         if let Some(gateway) = &self.gateway {
             let _ = gateway.send((kind.to_string(), data));
@@ -833,6 +877,7 @@ impl State {
                 Ok((200, Some(self.channel(channel))))
             }
             ("POST", ["interactions", id, token, "callback"]) => self.callback(id, token, body),
+            ("POST", ["attachments", "refresh-urls"]) => self.refresh_urls(&body.json),
             (_, ["webhooks", app, token, rest @ ..]) => {
                 if *app != APPLICATION_ID.to_string() {
                     return Err((404, "Unknown Webhook"));
@@ -1120,6 +1165,8 @@ impl FakeDiscord {
             next_id: 800_000_000_000_000_000,
             gateway: None,
             ws_url: format!("ws://{}", gateway.local_addr().unwrap()),
+            rest_url: rest_url.clone(),
+            gone: Vec::new(),
         }));
         tokio::spawn(server::serve_rest(rest, state.clone()));
         tokio::spawn(server::serve_gateway(gateway, state.clone()));
@@ -1291,6 +1338,13 @@ impl FakeDiscord {
         };
         let data = json!({ "custom_id": custom_id, "component_type": 2 });
         self.dispatch(Kind::Component, user, channel, data, Some(message))
+    }
+
+    /// The file behind a Discord attachment `url` disappears from the CDN, as expired or deleted
+    /// uploads do.
+    pub fn lose_attachment(&self, url: &str) {
+        let path = State::cdn_path(url).expect("a Discord CDN URL").to_string();
+        self.state().gone.push(path);
     }
 
     /// `user` adds `emoji` to a channel message.

@@ -9,7 +9,7 @@ use gym_tracker_bot::core::reactions::FIRE;
 use gym_tracker_bot::core::vote::{VOTE_EMOJIS, VOTE_HOURS};
 use gym_tracker_bot::db::gym::queries;
 use gym_tracker_bot::sim::discord::{
-    BOT_ID, Link, Loops, Message, ProofBot, attachment, gym_options, string, user,
+    BOT_ID, Link, Loops, Message, ProofBot, attachment, boolean, gym_options, string, user,
 };
 use gym_tracker_bot::sim::seed::demo_season;
 use rusqlite::{OptionalExtension, ToSql};
@@ -472,8 +472,12 @@ async fn only_admins_can_start_or_end_a_season() {
         let (admin, member) = (bot.users[0], bot.users[1]);
         let current = "SELECT id FROM gym_seasons WHERE is_current = 1";
         let season: Option<i64> = one(&bot, current, &[]);
+        let options = json!([boolean("include_current_week", false)]);
         let refused = bot
-            .gym(member, gym_options(&["season", subcommand], json!([])))
+            .gym(
+                member,
+                gym_options(&["season", subcommand], options.clone()),
+            )
             .await;
         bot.assert_accepted();
         {
@@ -486,7 +490,7 @@ async fn only_admins_can_start_or_end_a_season() {
         }
         assert_eq!(one::<i64>(&bot, current, &[]), season, "{subcommand}");
         let allowed = bot
-            .gym(admin, gym_options(&["season", subcommand], json!([])))
+            .gym(admin, gym_options(&["season", subcommand], options))
             .await;
         assert_eq!(bot.discord.state().responses(&allowed).len(), 1);
         assert_ne!(one::<i64>(&bot, current, &[]), season, "{subcommand}");
