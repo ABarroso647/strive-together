@@ -545,7 +545,7 @@ impl Sim {
                             None => return Err("Missing include_current_week.".into()),
                         };
                         if !self.admins.contains(&user_id) {
-                            return Ok(None);
+                            return Err(core::MissingPermissions.into());
                         }
                         if *sub == "new" {
                             Command::SeasonNew {
@@ -939,6 +939,26 @@ mod tests {
         assert_eq!(
             *rec.avatars.lock().unwrap(),
             [Avatars::Skip, Avatars::Skip, Avatars::Download]
+        );
+    }
+
+    #[test]
+    fn a_command_the_bot_leaves_unanswered_emits_no_response() {
+        let sim = Sim::demo();
+        let user = sim.users()[1].clone();
+        let io = SimIo::new(&sim, &user, Some("/gym season end"));
+        io.no_response();
+        let out = io.finish();
+        assert_eq!(
+            out.events,
+            [
+                Event::Command {
+                    user: user.clone(),
+                    line: "/gym season end".to_string(),
+                    deferred: None,
+                },
+                Event::NoResponse { user },
+            ]
         );
     }
 }

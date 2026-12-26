@@ -1,10 +1,10 @@
 #![cfg(feature = "sim")]
 
 use chrono::{DateTime, Utc};
-use gym_tracker_bot::core::FileKind;
 use gym_tracker_bot::core::respond::Visibility;
 use gym_tracker_bot::core::season;
 use gym_tracker_bot::core::wrapped::posts as captions;
+use gym_tracker_bot::core::{FileKind, MISSING_PERMISSIONS_MESSAGE};
 use gym_tracker_bot::db::gym::queries as q;
 use gym_tracker_bot::sim::testing::{at, mentioned, post_at};
 use gym_tracker_bot::sim::{Driver, Event, Sim, scenarios};
@@ -84,7 +84,7 @@ fn scenarios_run_their_scripts() {
 
     let (driver, events) = history("season-end");
     let admin = driver.users()[0].clone();
-    let denied = |p: &[Event]| matches!((&p[0], &p[1]), (Event::Command { user, line, deferred: None }, Event::NoResponse { user: seen }) if user != &admin && line == "/gym season end include_current_week:true" && seen == user);
+    let denied = |p: &[Event]| matches!((&p[0], &p[1]), (Event::Command { user, line, deferred: None }, Event::Ephemeral { user: seen, text }) if user != &admin && line == "/gym season end include_current_week:true" && seen == user && text == MISSING_PERMISSIONS_MESSAGE);
     assert!(events.windows(2).any(denied));
     let cmd = events.iter().position(|e| matches!(e, Event::Command { user, line, deferred: Some(Visibility::Public) } if user == &admin && line == "/gym season end include_current_week:true")).unwrap();
     let pos = |needle| post_at(&events, cmd + 1, needle).0;
@@ -338,5 +338,17 @@ fn scenarios_are_deterministic() {
         let first = (scenario.build)().history().to_vec();
         let second = (scenario.build)().history().to_vec();
         assert_eq!(first, second, "{} is not deterministic", scenario.name);
+    }
+}
+
+#[test]
+fn no_scenario_leaves_a_command_unanswered() {
+    for scenario in scenarios() {
+        let (_, events) = history(scenario.name);
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::NoResponse { .. })),
+            "{} leaves a command unanswered",
+            scenario.name
+        );
     }
 }

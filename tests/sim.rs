@@ -1,6 +1,7 @@
 #![cfg(feature = "sim")]
 
 use chrono::{Duration, TimeZone, Utc};
+use gym_tracker_bot::core::MISSING_PERMISSIONS_MESSAGE;
 use gym_tracker_bot::core::dispute::vote_posted;
 use gym_tracker_bot::core::loa::{CANCEL, CONFIRM, CONFIRM_EXTRA, TIMED_OUT};
 use gym_tracker_bot::core::respond::{Visibility, message_link};
@@ -25,7 +26,7 @@ fn invalid_inputs_emit_expected_events_and_keep_the_clock() {
         user: jess.clone(),
         text: text.to_string(),
     };
-    let unanswered = Event::NoResponse { user: jess.clone() };
+    let refused = reply(MISSING_PERMISSIONS_MESSAGE);
     let weeks_ago = reply("weeks_ago must be a number from 1 to 12.");
     let cases = [
         ("/time +3ä", reply(&usage), false),
@@ -33,14 +34,10 @@ fn invalid_inputs_emit_expected_events_and_keep_the_clock() {
         ("/time +100000000d", reply(&usage), false),
         (
             "/gym season end include_current_week:true",
-            unanswered.clone(),
+            refused.clone(),
             true,
         ),
-        (
-            "/gym season new include_current_week:false",
-            unanswered,
-            true,
-        ),
+        ("/gym season new include_current_week:false", refused, true),
         ("/gym log", reply("Missing activity_type."), true),
         (
             "/gym log push user2:Nobody",

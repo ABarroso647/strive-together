@@ -157,6 +157,11 @@ async fn only_admins_can_start_or_end_a_season() {
                 panic!("{subcommand}: one refusal");
             };
             assert_eq!(refusal.visible_to, Some(member), "{subcommand}");
+            assert_eq!(
+                refusal.content,
+                gym_tracker_bot::core::MISSING_PERMISSIONS_MESSAGE,
+                "{subcommand}"
+            );
             assert!(state.channel_messages().is_empty(), "{subcommand}");
         }
         assert_eq!(bot.one::<i64>(current, &[]), season, "{subcommand}");
