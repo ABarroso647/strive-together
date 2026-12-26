@@ -8,7 +8,7 @@ use gym_tracker_bot::util::time::format_datetime;
 use libfuzzer_sys::fuzz_target;
 use rusqlite::params;
 
-const LINES: [&str; 29] = [
+const LINES: [&str; 33] = [
     "/gym log push",
     "/gym log push image:bench",
     "/gym log legs user2:{USER}",
@@ -19,6 +19,10 @@ const LINES: [&str; 29] = [
     "/gym loa request 2",
     "/gym loa request 1 2026-12-27",
     "/gym loa request 1 bad-date",
+    "/click Post Vote",
+    "/click Cancel",
+    "/click 2 weeks",
+    "/click Just 1 week",
     "/gym season end",
     "/gym season new",
     "/gym season list",
@@ -185,6 +189,8 @@ fn check(sim: &Sim, events: &[Event], baseline_final: i64) {
             }
             Event::Ephemeral { user, text } => assert!(!user.is_empty() && !text.is_empty()),
             Event::Command { user, line } => assert!(!user.is_empty() && !line.is_empty()),
+            Event::Prompt { user, text, .. } => assert!(!user.is_empty() && !text.is_empty()),
+            Event::Click { user, label, .. } => assert!(!user.is_empty() && !label.is_empty()),
             Event::Reaction {
                 user, emoji, added, ..
             } => {

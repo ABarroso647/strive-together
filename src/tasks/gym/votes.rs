@@ -11,6 +11,7 @@ use crate::core::vote::VOTE_EMOJIS;
 use crate::db::Database;
 use crate::db::gym::models::{DisputeStatus, LoaStatus, MessageRef, VoteKind, VoteRecord};
 use crate::db::gym::queries;
+use crate::util::discord::HttpIo;
 use crate::util::mention::{join_comma, mention};
 use crate::util::time::{format_datetime, format_utc_short_str, parse_datetime};
 use crate::{Data, Error};
@@ -67,15 +68,7 @@ pub(crate) trait VoteIo {
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
 }
 
-pub(crate) struct HttpVoteIo<'a>(&'a Http);
-
-impl<'a> HttpVoteIo<'a> {
-    pub(crate) fn new(http: &'a Http) -> Self {
-        Self(http)
-    }
-}
-
-impl VoteIo for HttpVoteIo<'_> {
+impl VoteIo for HttpIo<'_> {
     fn tally<'a>(
         &'a self,
         vote: &'a VoteRecord,
@@ -299,28 +292,6 @@ pub(crate) fn resolve_vote(
     Ok(Some(reply))
 }
 
-pub async fn send_vote_message(
-    ctx: &serenity::Context,
-    channel_id: u64,
-    content: String,
-) -> Result<serenity::Message, serenity::Error> {
-    ChannelId::new(channel_id)
-        .send_message(ctx, serenity::CreateMessage::new().content(content))
-        .await
-}
-
-pub async fn add_vote_reactions(
-    ctx: &serenity::Context,
-    message: &serenity::Message,
-) -> Result<(), serenity::Error> {
-    for emoji in VOTE_EMOJIS {
-        message
-            .react(ctx, ReactionType::Unicode(emoji.to_string()))
-            .await?;
-    }
-    Ok(())
-}
-
 async fn fetch_reactors(http: &Http, message: MessageRef, emoji: &str) -> HashSet<u64> {
     const PAGE: u8 = 100;
     let reaction = ReactionType::Unicode(emoji.to_string());
@@ -376,7 +347,7 @@ pub async fn handle_vote_reaction(
         return Ok(());
     };
     let bot_id = ctx.cache.current_user().id.get();
-    let io = HttpVoteIo::new(&ctx.http);
+    let io = HttpIo(&ctx.http);
     handle_vote_reaction_with(
         &data.db,
         bot_id,
@@ -428,7 +399,7 @@ pub(crate) async fn handle_vote_reaction_with(
 }
 
 pub async fn close_vote(http: &Http, db: &Database, vote: &VoteRecord) -> Result<(), Error> {
-    close_vote_with(db, vote, &HttpVoteIo::new(http)).await
+    close_vote_with(db, vote, &HttpIo(http)).await
 }
 
 pub(crate) async fn close_vote_with(
@@ -499,7 +470,7 @@ pub fn start_vote_check_task(http: Arc<Http>, data: Arc<Data>) {
 async fn close_expired_votes(http: &Http, db: &Database) -> Result<(), Error> {
     let now = format_datetime(&Utc::now());
     let votes = queries::get_expired_pending_votes(&db.conn(), &now)?;
-    close_all(db, votes.into_iter(), &HttpVoteIo::new(http)).await;
+    close_all(db, votes.into_iter(), &HttpIo(http)).await;
     Ok(())
 }
 

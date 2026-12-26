@@ -1,9 +1,10 @@
-use crate::core::loa::{self as core_loa, Confirmation};
+use crate::core::command::{self, Command, Ran};
+use crate::core::loa;
+use crate::core::respond::{Respond, Visibility};
 use crate::db::gym::queries;
-use crate::tasks::gym::votes::{add_vote_reactions, close_vote, send_vote_message};
-use crate::util::time::format_datetime;
+use crate::tasks::gym::votes::close_vote;
+use crate::util::discord::{HttpIo, Interaction};
 use crate::{Data, Error};
-use chrono::Utc;
 use poise::serenity_prelude::{self as serenity};
 
 type Context<'a> = poise::Context<'a, Data, Error>;
@@ -28,113 +29,28 @@ struct LoaModal {
     start_date: Option<String>,
 }
 
-async fn followup_ephemeral(
-    ctx: poise::ApplicationContext<'_, Data, Error>,
-    content: &str,
-) -> Result<(), Error> {
-    ctx.interaction
-        .create_followup(
-            ctx.serenity_context,
-            serenity::CreateInteractionResponseFollowup::new()
-                .content(content)
-                .ephemeral(true),
-        )
-        .await?;
-    Ok(())
-}
-
 /// Request a leave of absence — server votes to approve or deny within 24 hours
 #[poise::command(slash_command, guild_only, rename = "request")]
 pub async fn loa_request(ctx: poise::ApplicationContext<'_, Data, Error>) -> Result<(), Error> {
-    let modal_data = match poise::execute_modal(ctx, None::<LoaModal>, None).await? {
-        Some(data) => data,
-        None => {
-            followup_ephemeral(ctx, "LOA request cancelled.").await?;
-            return Ok(());
-        }
+    let io = Interaction::new(poise::Context::Application(ctx));
+    let Some(modal_data) = poise::execute_modal(ctx, None::<LoaModal>, None).await? else {
+        let cancelled = "LOA request cancelled.".to_string();
+        return io.reply(cancelled, Visibility::Ephemeral).await;
     };
-
-    let weeks = match core_loa::parse_weeks(&modal_data.weeks) {
-        Ok(weeks) => weeks,
-        Err(e) => {
-            followup_ephemeral(ctx, &e.to_string()).await?;
-            return Ok(());
-        }
+    let command = Command::LoaRequest {
+        weeks: modal_data.weeks,
+        start_date: modal_data.start_date,
     };
-    let guild_id = ctx
-        .interaction
-        .guild_id
-        .ok_or("Must be used in a guild")?
-        .get();
-    let user_id = ctx.interaction.user.id.get();
-    let result = {
-        let conn = ctx.data.db.conn();
-        core_loa::request(
-            &conn,
-            guild_id,
-            user_id,
-            weeks,
-            modal_data.start_date.as_deref(),
-        )
+    let Ran::Asked(asked) = io.run(command).await? else {
+        return Ok(());
     };
-    let request = match result {
-        Ok(request) => request,
-        Err(e) if crate::core::is_internal(&e) => return Err(e),
-        Err(e) => {
-            followup_ephemeral(ctx, &e.to_string()).await?;
-            return Ok(());
-        }
-    };
-
-    // --- Snap LOA window to period boundaries ---
-    // Periods are exactly 7 days. LOA always starts at a period boundary and
-    // covers exactly N complete periods (so rollover exemption is clean).
-
-    // --- Confirmation step ---
-    let (confirm_content, buttons) = match request.confirmation(weeks) {
-        Confirmation::Post { content } => (
-            content,
-            vec![
-                serenity::CreateButton::new("loa_confirm")
-                    .label("Post Vote")
-                    .style(serenity::ButtonStyle::Success),
-                serenity::CreateButton::new("loa_cancel")
-                    .label("Cancel")
-                    .style(serenity::ButtonStyle::Secondary),
-            ],
-        ),
-        Confirmation::Rollover { content } => (
-            content,
-            vec![
-                serenity::CreateButton::new("loa_confirm_extra")
-                    .label(core_loa::weeks_label(weeks + 1))
-                    .style(serenity::ButtonStyle::Success),
-                serenity::CreateButton::new("loa_confirm")
-                    .label(format!("Just {}", core_loa::weeks_label(weeks)))
-                    .style(serenity::ButtonStyle::Primary),
-                serenity::CreateButton::new("loa_cancel")
-                    .label("Cancel")
-                    .style(serenity::ButtonStyle::Secondary),
-            ],
-        ),
-    };
-
-    let mut confirm_msg = ctx
-        .interaction
-        .create_followup(
-            ctx.serenity_context,
-            serenity::CreateInteractionResponseFollowup::new()
-                .content(confirm_content)
-                .ephemeral(true)
-                .components(vec![serenity::CreateActionRow::Buttons(buttons)]),
-        )
-        .await?;
+    let mut confirm_msg = io.message().await.ok_or("LOA prompt was not sent")?;
 
     let requester_discord_id = ctx.interaction.user.id;
     let confirm_msg_id = confirm_msg.id;
     let clicked = serenity::ComponentInteractionCollector::new(ctx.serenity_context)
         .filter(move |i| i.message.id == confirm_msg_id && i.user.id == requester_discord_id)
-        .timeout(std::time::Duration::from_secs(60))
+        .timeout(std::time::Duration::from_secs(loa::PROMPT_TIMEOUT_SECS))
         .await;
 
     let mci = match clicked {
@@ -144,7 +60,7 @@ pub async fn loa_request(ctx: poise::ApplicationContext<'_, Data, Error>) -> Res
                 .edit(
                     ctx.serenity_context,
                     serenity::EditMessage::new()
-                        .content("LOA request timed out.")
+                        .content(loa::TIMED_OUT)
                         .components(vec![]),
                 )
                 .await
@@ -165,45 +81,13 @@ pub async fn loa_request(ctx: poise::ApplicationContext<'_, Data, Error>) -> Res
         .await
         .ok();
 
-    if mci.data.custom_id == "loa_cancel" {
-        return Ok(());
-    }
-
-    let weeks = if mci.data.custom_id == "loa_confirm_extra" {
-        weeks + 1
-    } else {
-        weeks
-    };
-    let draft = request.vote(weeks, Utc::now())?;
-
-    // --- Post vote message ---
-    let vote_msg = send_vote_message(
-        ctx.serenity_context(),
-        request.channel_id,
-        draft.post.content.clone(),
+    command::answer(
+        &HttpIo(&ctx.serenity_context.http),
+        &ctx.data.db,
+        &asked,
+        &mci.data.custom_id,
     )
-    .await?;
-
-    // --- Persist ---
-    let loa_id = {
-        let conn = ctx.data.db.conn();
-        core_loa::open(&conn, &request, &draft, vote_msg.id.get())?
-    };
-    add_vote_reactions(ctx.serenity_context(), &vote_msg).await?;
-
-    let loa_start_str = format_datetime(&draft.loa_start);
-    let loa_end_str = format_datetime(&draft.loa_end);
-    tracing::info!(
-        "guild={} user={} cmd=loa_request weeks={} start={} end={} loa_id={}",
-        guild_id,
-        user_id,
-        weeks,
-        &loa_start_str[..10],
-        &loa_end_str[..10],
-        loa_id
-    );
-
-    Ok(())
+    .await
 }
 
 /// Force-resolve a pending LOA vote immediately based on current reactions (admin only)

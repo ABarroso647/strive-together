@@ -105,17 +105,15 @@ fn loa_vote() -> Sim {
     let _ = sim
         .log(&p[1], "push", Some("bench.png"))
         .expect("push should post");
-    let p1_vote = sim
-        .loa_request(&p[1], 1, None)
-        .expect("LOA vote should post");
+    sim.loa_request(&p[1], 1, None).expect("LOA prompt");
+    let p1_vote = sim.click(&p[1], "Post Vote").expect("LOA vote should post");
     for voter in [&p[0], &p[2], &p[3], &p[4]] {
         sim.vote(voter, p1_vote, Vote::Yes);
     }
 
     // P2: denied by a full-turnout tie.
-    let p2_vote = sim
-        .loa_request(&p[2], 1, None)
-        .expect("LOA vote should post");
+    sim.loa_request(&p[2], 1, None).expect("LOA prompt");
+    let p2_vote = sim.click(&p[2], "Post Vote").expect("LOA vote should post");
     for voter in [&p[0], &p[1], &p[3]] {
         sim.vote(voter, p2_vote, Vote::Yes);
     }
@@ -124,9 +122,8 @@ fn loa_vote() -> Sim {
     }
 
     // P3: nobody votes; auto-approved when the deadline passes.
-    let _ = sim
-        .loa_request(&p[3], 1, None)
-        .expect("LOA vote should post");
+    sim.loa_request(&p[3], 1, None).expect("LOA prompt");
+    sim.click(&p[3], "Post Vote").expect("LOA vote should post");
     sim.time(&p[0], "+1d");
     sim.time(&p[0], "+6d");
     sim

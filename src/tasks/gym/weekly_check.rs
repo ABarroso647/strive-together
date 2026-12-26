@@ -1,16 +1,18 @@
 // Gym tracker weekly check background task
 use chrono::Utc;
-use poise::serenity_prelude::{ChannelId, Http};
+use poise::serenity_prelude::Http;
 use rusqlite::Connection;
 use std::sync::Arc;
 use tokio::time::Duration;
 
+use crate::core::respond::Channel;
 use crate::core::rollover::{self, NextPeriod};
 use crate::core::{People, Post};
+use crate::db::Database;
 use crate::db::gym::models::GuildConfig;
 use crate::db::gym::queries;
 use crate::tasks::gym::votes::VoteIo;
-use crate::util::discord::{fetch_people, send_post};
+use crate::util::discord::HttpIo;
 use crate::util::time::parse_datetime;
 use crate::{Data, Error};
 
@@ -139,7 +141,8 @@ pub async fn post_period_rollover(
     config: &GuildConfig,
     period: &crate::db::gym::models::Period,
 ) -> Result<(), Error> {
-    post_rollover(http, data, config, |people, now| {
+    let io = HttpIo(http);
+    post_rollover(&io, &io, &data.db, config, |people, now| {
         rollover::rollover_period(&data.db, config, period, people, now, NextPeriod::default())
     })
     .await
@@ -147,38 +150,31 @@ pub async fn post_period_rollover(
 
 /// Closes open disputes, runs a core rollover with the guild's display names, and posts its results
 /// to the guild's channel.
-pub async fn post_rollover(
-    http: &Http,
-    data: &Data,
+pub(crate) async fn post_rollover(
+    channel: &impl Channel,
+    votes: &impl VoteIo,
+    db: &Database,
     guild_config: &GuildConfig,
     rollover: impl FnOnce(&People, chrono::DateTime<Utc>) -> Result<Vec<Post>, Error>,
-) -> Result<(), Error> {
-    let io = super::votes::HttpVoteIo::new(http);
-    post_rollover_with(http, data, guild_config, rollover, &io).await
-}
-
-async fn post_rollover_with(
-    http: &Http,
-    data: &Data,
-    guild_config: &GuildConfig,
-    rollover: impl FnOnce(&People, chrono::DateTime<Utc>) -> Result<Vec<Post>, Error>,
-    io: &impl VoteIo,
 ) -> Result<(), Error> {
     let guild_id = guild_config.guild_id;
 
-    super::votes::close_open_disputes(&data.db, guild_id, io).await?;
+    super::votes::close_open_disputes(db, guild_id, votes).await?;
 
     let user_ids = {
-        let conn = data.db.conn();
+        let conn = db.conn();
         queries::get_known_users(&conn, guild_id)?
     };
-    let people = fetch_people(http, guild_id, &user_ids).await;
+    let people = channel.people(guild_id, &user_ids).await;
 
-    let posts = rollover(&people, chrono::Utc::now())?;
+    let posts = rollover(&people, channel.now())?;
 
-    let channel = ChannelId::new(guild_config.channel_id);
-    for post in posts {
-        send_post(http, channel, post).await?;
+    for mut post in posts {
+        let reactions = std::mem::take(&mut post.react_with);
+        let sent = channel.send(guild_config.channel_id, post).await?;
+        for emoji in &reactions {
+            let _ = channel.react(sent.message, emoji).await;
+        }
     }
 
     tracing::info!(
@@ -204,13 +200,10 @@ mod tests {
                 q::get_guild_config(&conn, GUILD).unwrap().unwrap()
             };
             let io = FixedVoteIo::new(yes, no);
-            post_rollover_with(
-                &Http::new("t"),
-                &fx.data,
-                &config,
-                |_, _| Ok(Vec::new()),
-                &io,
-            )
+            let http = Http::new("t");
+            post_rollover(&HttpIo(&http), &io, &fx.data.db, &config, |_, _| {
+                Ok(Vec::new())
+            })
             .await
             .unwrap();
             let conn = fx.data.db.conn();

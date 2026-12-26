@@ -3,7 +3,7 @@
 use chrono::{Duration, TimeZone, Utc};
 use gym_tracker_bot::db::gym::queries;
 use gym_tracker_bot::images::gym::summary::{UserSummary, generate_summary_image};
-use gym_tracker_bot::sim::testing::{at, mentioned, posts};
+use gym_tracker_bot::sim::testing::{at, mentioned, only_post, posts};
 use gym_tracker_bot::sim::{Driver, Event, Sim};
 use gym_tracker_bot::util::time::format_datetime;
 
@@ -142,6 +142,133 @@ fn tagged_log_and_rollover_reach_the_database() {
     .unwrap();
     assert_eq!(weekly.files[0].name, "weekly_summary.png");
     assert_eq!(weekly.files[0].bytes, expected_png);
+}
+
+#[test]
+fn dispute_reply_is_ephemeral_and_the_vote_is_a_plain_channel_post() {
+    let mut sim = Sim::demo();
+    let names = sim.users();
+    let (logged, _) = only_post(&sim.run_line(&names[1], "/gym log push"));
+    let line = format!("/gym dispute {logged}");
+    let events = sim.run_line(&names[2], &line);
+    let (vote_id, vote) = only_post(&events);
+    assert!(vote.content.contains("🚩 **Workout Disputed**"));
+    assert_eq!(vote.react_with, ["✅", "❌"]);
+    let vote_message: u64 = sim
+        .seeded()
+        .db
+        .conn()
+        .query_row("SELECT vote_message_id FROM gym_log_disputes", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let [
+        Event::Command { user, line: shown },
+        Event::Ephemeral { user: to, text },
+        Event::Post { id, .. },
+    ] = events.as_slice()
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(
+        (user, shown, to, *id),
+        (&names[2], &line, &names[2], vote_id)
+    );
+    assert!(text.starts_with("Vote posted: https://discord.com/channels/"));
+    assert!(text.ends_with(&format!("/{vote_message}")), "{text}");
+}
+
+#[test]
+fn loa_votes_post_only_after_the_requester_clicks() {
+    let mut sim = Sim::demo();
+    let names = sim.users();
+    let (guild, cast) = (sim.seeded().guild_id, sim.cast().to_vec());
+    let rollover = &["2 weeks", "Just 1 week", "Cancel"][..];
+    let rows = [
+        (1, "", &["Post Vote", "Cancel"][..], "Post Vote", Some(1)),
+        (2, "", &["Post Vote", "Cancel"], "Cancel", None),
+        (3, " 2026-12-27", rollover, "2 weeks", Some(2)),
+        (4, " 2026-12-27", rollover, "Just 1 week", Some(1)),
+    ];
+    for (who, start, labels, click, weeks) in rows {
+        let (user, other) = (&names[who], &names[who + 1]);
+        let line = format!("/gym loa request 1{start}");
+        let asked = sim.run_line(user, &line);
+        let [
+            Event::Command {
+                user: by,
+                line: shown,
+            },
+            Event::Prompt {
+                id,
+                user: to,
+                buttons,
+                ..
+            },
+        ] = asked.as_slice()
+        else {
+            panic!("{line}: {asked:?}");
+        };
+        assert_eq!((by, shown, to), (user, &line, user));
+        let shown: Vec<_> = buttons.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(shown, labels);
+        let press = format!("/click {click}");
+        let refused = Event::Ephemeral {
+            user: other.clone(),
+            text: format!("No button labelled {click}."),
+        };
+        assert_eq!(sim.run_line(other, &press), [refused]);
+        let clicked = sim.run_line(user, &press);
+        let click_event = Event::Click {
+            user: user.clone(),
+            prompt: *id,
+            label: click.to_string(),
+        };
+        assert_eq!(clicked[0], click_event);
+        let votes = posts(&clicked[1..]);
+        assert_eq!(clicked.len(), 1 + votes.len(), "{clicked:?}");
+        let pending = {
+            let conn = sim.seeded().db.conn();
+            queries::get_pending_loa_for_user(&conn, guild, cast[who].user_id()).unwrap()
+        };
+        match weeks {
+            Some(weeks) => {
+                let [(_, vote)] = votes.as_slice() else {
+                    panic!("{clicked:?}");
+                };
+                assert!(vote.content.contains("🏖️ **Leave of Absence Request**"));
+                assert!(
+                    vote.content
+                        .contains(&format!("This covers {weeks} periods"))
+                );
+                assert_eq!(vote.react_with, ["✅", "❌"]);
+                assert!(pending.is_some());
+            }
+            None => assert!(votes.is_empty() && pending.is_none()),
+        }
+    }
+}
+
+#[test]
+fn unanswered_loa_prompt_times_out() {
+    let mut sim = Sim::demo();
+    let user = sim.users()[1].clone();
+    let asked = sim.run_line(&user, "/gym loa request 1");
+    let Event::Prompt { id, .. } = asked[1] else {
+        panic!("{asked:?}");
+    };
+    let timed_out = Event::Prompt {
+        id,
+        user: user.clone(),
+        text: "LOA request timed out.".into(),
+        buttons: Vec::new(),
+    };
+    assert!(sim.run_line(&user, "/time +1m").contains(&timed_out));
+    let refused = Event::Ephemeral {
+        user: user.clone(),
+        text: "No button labelled Post Vote.".into(),
+    };
+    assert_eq!(sim.run_line(&user, "/click Post Vote"), [refused]);
 }
 
 #[test]

@@ -63,6 +63,7 @@ impl Sim {
         first_post(&self.run_action(by, &format!("/gym dispute {post_id}")))
     }
 
+    /// Opens the confirmation prompt and returns its id; the vote posts after a `click`.
     pub fn loa_request(
         &mut self,
         by: &Persona,
@@ -73,7 +74,17 @@ impl Sim {
         if let Some(date) = start_date {
             line.push_str(&format!(" {date}"));
         }
-        first_post(&self.run_action(by, &line))
+        self.run_action(by, &line)
+            .iter()
+            .find_map(|event| match event {
+                Event::Prompt { id, .. } => Some(*id),
+                _ => None,
+            })
+    }
+
+    /// Clicks the button labelled `label` on `by`'s latest open prompt; returns the first new post.
+    pub fn click(&mut self, by: &Persona, label: &str) -> Option<usize> {
+        first_post(&self.run_action(by, &format!("/click {label}")))
     }
 
     pub fn unreact(&mut self, by: &Persona, post_id: usize, emoji: &str) {

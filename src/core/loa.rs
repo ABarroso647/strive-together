@@ -3,6 +3,7 @@ use rusqlite::Connection;
 
 use crate::Error;
 use crate::core::Post;
+use crate::core::respond::{Button, ButtonStyle, Prompt};
 use crate::core::vote::{VOTE_EMOJIS, VOTE_HOURS};
 use crate::db::gym::models::VoteTable;
 use crate::db::gym::queries;
@@ -19,9 +20,25 @@ pub struct Request {
     pub voters: Vec<u64>,
 }
 
-pub enum Confirmation {
-    Post { content: String },
-    Rollover { content: String },
+pub const CONFIRM: &str = "loa_confirm";
+pub const CONFIRM_EXTRA: &str = "loa_confirm_extra";
+pub const CANCEL: &str = "loa_cancel";
+pub const PROMPT_TIMEOUT_SECS: u64 = 60;
+/// What an unanswered prompt turns into once it times out.
+pub const TIMED_OUT: &str = "LOA request timed out.";
+
+/// A request waiting on the requester's click on its prompt.
+pub struct Asked {
+    pub request: Request,
+    pub weeks: i32,
+}
+
+fn button(id: &'static str, label: impl Into<String>, style: ButtonStyle) -> Button {
+    Button {
+        id,
+        label: label.into(),
+        style,
+    }
 }
 
 pub struct VoteDraft {
@@ -122,28 +139,39 @@ pub fn request(
 }
 
 impl Request {
-    pub fn confirmation(&self, weeks: i32) -> Confirmation {
+    pub fn prompt(&self, weeks: i32) -> Prompt {
+        let cancel = button(CANCEL, "Cancel", ButtonStyle::Secondary);
         match self.rollover_day {
-            None => Confirmation::Post {
+            None => Prompt {
                 content: format!(
                     "**{} LOA** — this will pause your goal tracking for:\n{}\nPost vote to <#{}>?",
                     weeks_label(weeks),
                     preview(self.loa_start, weeks).join("\n"),
                     self.channel_id,
                 ),
+                buttons: vec![button(CONFIRM, "Post Vote", ButtonStyle::Success), cancel],
             },
             Some(_) => {
                 let mut lines = preview(self.loa_start, weeks + 1);
                 if let Some(last) = lines.last_mut() {
                     last.push_str(&format!(" _(only with {})_", weeks_label(weeks + 1)));
                 }
-                Confirmation::Rollover {
+                Prompt {
                     content: format!(
                         "📅 **{} is the weekly rollover**, so your start date falls in two weeks.\n{}\nPost vote to <#{}>?",
                         format_utc_short(&loa::week_end(self.loa_start)),
                         lines.join("\n"),
                         self.channel_id,
                     ),
+                    buttons: vec![
+                        button(CONFIRM_EXTRA, weeks_label(weeks + 1), ButtonStyle::Success),
+                        button(
+                            CONFIRM,
+                            format!("Just {}", weeks_label(weeks)),
+                            ButtonStyle::Primary,
+                        ),
+                        cancel,
+                    ],
                 }
             }
         }

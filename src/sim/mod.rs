@@ -1,10 +1,10 @@
 mod actions;
+mod io;
 mod people;
 mod photos;
 mod scenarios;
 pub mod seed;
 pub mod testing;
-mod votes;
 
 pub use actions::Vote;
 pub use people::Persona;
@@ -20,14 +20,18 @@ use std::sync::Mutex;
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 
 use crate::Error;
+use crate::core::command::{self, Command, Image, Ran};
+use crate::core::loa::{self, Asked};
 use crate::core::log::WeeksAgo;
+use crate::core::respond::{Button, Respond, Visibility};
 use crate::core::rollover::{self, NextPeriod};
 use crate::core::vote::VOTE_EMOJIS;
-use crate::core::{self, File, Post, reactions, season};
-use crate::db::gym::models::VoteTable;
+use crate::core::{self, File, Post, reactions};
 use crate::db::gym::queries as q;
-use crate::tasks::gym::votes::ReactionChange;
-use crate::util::time::parse_datetime;
+use crate::tasks::gym::votes::{self, ReactionChange};
+use crate::tasks::gym::weekly_check::post_rollover;
+use crate::util::time::{format_datetime, parse_datetime};
+use io::{SimIo, block_on, message_id};
 use seed::Seeded;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +61,19 @@ pub enum Event {
         user: String,
         text: String,
     },
+    /// An ephemeral reply with buttons for `user`. A later `Prompt` with the same id replaces it
+    /// (Discord edits it), and a `Click` on it removes it (Discord deletes it).
+    Prompt {
+        id: usize,
+        user: String,
+        text: String,
+        buttons: Vec<Button>,
+    },
+    Click {
+        user: String,
+        prompt: usize,
+        label: String,
+    },
     Clock(DateTime<Utc>),
 }
 
@@ -66,7 +83,8 @@ pub trait Driver {
     fn history(&self) -> &[Event];
     /// Display name for a registered user id, "gym-tracker" for the sim's channel id.
     fn mention(&self, id: u64) -> Option<String>;
-    /// Runs one slash command, `/react`, `/unreact` or `/time` as `user` and returns the new events.
+    /// Runs one slash command, `/react`, `/unreact`, `/time` or `/click <label>` as `user` and
+    /// returns the new events.
     fn run_line(&mut self, user: &str, line: &str) -> Vec<Event>;
 }
 
@@ -83,6 +101,7 @@ pub fn scenarios() -> Vec<Scenario> {
 const CHANNEL_NAME: &str = "gym-tracker";
 const MESSAGE_ID_BASE: u64 = 500_000_000_000_000_000;
 const NO_RESPONSE: &str = "The application did not respond";
+const BOT_USER_ID: u64 = 0;
 
 fn parse_args<'a>(tokens: &[&'a str]) -> (Vec<&'a str>, Vec<(&'a str, &'a str)>) {
     let (mut pos, mut opts) = (Vec::new(), Vec::new());
@@ -120,11 +139,20 @@ struct Reaction {
     emoji: String,
 }
 
+struct Pending {
+    prompt: usize,
+    user_id: u64,
+    at: DateTime<Utc>,
+    asked: Asked,
+}
+
 pub struct Sim {
     seeded: Seeded,
     admins: Vec<u64>,
     history: Vec<Event>,
     post_count: usize,
+    prompt_count: usize,
+    pending: Vec<Pending>,
     reactions: Mutex<HashSet<Reaction>>,
 }
 
@@ -141,6 +169,8 @@ impl Sim {
             admins,
             history: vec![Event::Clock(now)],
             post_count: 0,
+            prompt_count: 0,
+            pending: Vec::new(),
             reactions: Mutex::new(HashSet::new()),
         }
     }
@@ -166,10 +196,6 @@ impl Sim {
             .map(Persona::user_id)
     }
 
-    fn message_id(post_id: usize) -> u64 {
-        MESSAGE_ID_BASE + post_id as u64
-    }
-
     fn ephemeral(&mut self, user: &str, text: impl Into<String>) {
         self.history.push(Event::Ephemeral {
             user: user.to_string(),
@@ -177,28 +203,42 @@ impl Sim {
         });
     }
 
-    fn command(&mut self, user: &str, line: &str) {
-        self.history.push(Event::Command {
-            user: user.to_string(),
-            line: line.to_string(),
-        });
+    fn finish(&mut self, out: io::Out) {
+        self.post_count = out.posts;
+        self.prompt_count = out.prompts;
+        self.history.extend(out.events);
     }
 
-    fn post(&mut self, post: Post) -> usize {
-        self.post_count += 1;
-        self.history.push(Event::Post {
-            id: self.post_count,
-            author: Author::Bot,
-            post,
-        });
-        self.post_count
+    fn step(io: &SimIo, result: Result<(), Error>) {
+        if let Err(e) = result {
+            let _ = block_on(io.reply(core::error_message(&e), Visibility::Ephemeral));
+        }
     }
 
     fn clock(&mut self, at: DateTime<Utc>) {
-        if at != self.seeded.now {
-            self.seeded.now = at;
-            self.history.push(Event::Clock(at));
+        if at == self.seeded.now {
+            return;
         }
+        self.seeded.now = at;
+        self.history.push(Event::Clock(at));
+        let timeout = TimeDelta::seconds(loa::PROMPT_TIMEOUT_SECS as i64);
+        let (expired, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|p| p.at + timeout <= at);
+        self.pending = waiting;
+        for p in expired {
+            let user = self.user_name(p.user_id);
+            self.history.push(Event::Prompt {
+                id: p.prompt,
+                user,
+                text: loa::TIMED_OUT.to_string(),
+                buttons: Vec::new(),
+            });
+        }
+    }
+
+    fn user_name(&self, user_id: u64) -> String {
+        self.seeded.people.name(user_id)
     }
 
     fn time_command(&mut self, user: &str, arg: Option<&str>) {
@@ -240,23 +280,22 @@ impl Sim {
                 let guild_id = config.guild_id;
                 let at = at.max(self.seeded.now);
                 self.clock(at);
-                if let Err(e) = votes::close_disputes(self, guild_id) {
-                    return self.ephemeral(user, format!("Vote close failed: {e}"));
-                }
-                match rollover::rollover_period(
-                    &self.seeded.db,
-                    &config,
-                    &period,
-                    &self.seeded.people,
-                    at,
-                    NextPeriod::default(),
-                ) {
-                    Ok(posts) => {
-                        for post in posts {
-                            self.post(post);
-                        }
-                    }
-                    Err(e) => return self.ephemeral(user, format!("Rollover failed: {e}")),
+                let io = SimIo::new(self, user, None);
+                let db = &self.seeded.db;
+                let result = block_on(post_rollover(&io, &io, db, &config, |people, now| {
+                    rollover::rollover_period(
+                        db,
+                        &config,
+                        &period,
+                        people,
+                        now,
+                        NextPeriod::default(),
+                    )
+                }));
+                let out = io.finish();
+                self.finish(out);
+                if let Err(e) = result {
+                    return self.ephemeral(user, format!("Rollover failed: {e}"));
                 }
                 let next_end = q::get_current_period(&self.seeded.db.conn(), guild_id)
                     .ok()
@@ -268,7 +307,7 @@ impl Sim {
             } else if let Some(at) = next_vote {
                 let at = at.max(self.seeded.now);
                 self.clock(at);
-                if let Err(e) = votes::close_expired(self, at) {
+                if let Err(e) = self.close_expired(user, at) {
                     return self.ephemeral(user, format!("Vote close failed: {e}"));
                 }
             } else {
@@ -276,6 +315,20 @@ impl Sim {
             }
         }
         self.clock(target);
+    }
+
+    fn close_expired(&mut self, user: &str, at: DateTime<Utc>) -> Result<(), Error> {
+        let expired = {
+            let conn = self.seeded.db.conn();
+            q::get_expired_pending_votes(&conn, &format_datetime(&at))?
+        };
+        let io = SimIo::new(self, user, None);
+        let result = expired
+            .iter()
+            .try_for_each(|vote| block_on(votes::close_vote_with(&self.seeded.db, vote, &io)));
+        let out = io.finish();
+        self.finish(out);
+        result
     }
 
     fn react_command(&mut self, user: &str, user_id: u64, args: &[&str], added: bool) {
@@ -298,7 +351,7 @@ impl Sim {
         if present == added {
             return;
         }
-        let message_id = Self::message_id(post_id);
+        let message_id = message_id(post_id);
         let recorded = {
             let conn = self.seeded.db.conn();
             if added {
@@ -331,10 +384,55 @@ impl Sim {
             } else {
                 ReactionChange::Removed
             };
-            if let Err(e) = votes::handle_reaction(self, user_id, message_id, &emoji, change) {
-                self.ephemeral(user, core::error_message(&e));
-            }
+            let io = SimIo::new(self, user, None);
+            Self::step(
+                &io,
+                block_on(votes::handle_vote_reaction_with(
+                    &self.seeded.db,
+                    BOT_USER_ID,
+                    message_id,
+                    user_id,
+                    &emoji,
+                    change,
+                    &io,
+                )),
+            );
+            let out = io.finish();
+            self.finish(out);
         }
+    }
+
+    fn click_command(&mut self, user: &str, user_id: u64, label: &str) {
+        let found = self
+            .pending
+            .iter()
+            .rposition(|p| p.user_id == user_id && self.button(p.prompt, label).is_some());
+        let Some(index) = found else {
+            return self.ephemeral(user, format!("No button labelled {label}."));
+        };
+        let pending = self.pending.remove(index);
+        let Some(button) = self.button(pending.prompt, label).cloned() else {
+            return;
+        };
+        self.history.push(Event::Click {
+            user: user.to_string(),
+            prompt: pending.prompt,
+            label: button.label,
+        });
+        let io = SimIo::new(self, user, None);
+        let answered = command::answer(&io, &self.seeded.db, &pending.asked, button.id);
+        Self::step(&io, block_on(answered));
+        let out = io.finish();
+        self.finish(out);
+    }
+
+    fn button(&self, prompt: usize, label: &str) -> Option<&Button> {
+        self.history.iter().rev().find_map(|event| match event {
+            Event::Prompt { id, buttons, .. } if *id == prompt => buttons
+                .iter()
+                .find(|b| b.label.eq_ignore_ascii_case(label.trim())),
+            _ => None,
+        })
     }
 
     fn parse_users(&self, opts: &[(&str, &str)]) -> Result<Vec<u64>, String> {
@@ -348,52 +446,37 @@ impl Sim {
             .collect()
     }
 
-    fn run_gym(&mut self, user: &str, user_id: u64, args: &[&str]) -> Result<(), Error> {
-        let (g, ch, now) = (
-            self.seeded.guild_id,
-            self.seeded.channel_id,
-            self.seeded.now,
-        );
-        match args {
+    fn parse(&self, user_id: u64, args: &[&str]) -> Result<Option<Command>, Error> {
+        let command = match args {
             ["log", rest @ ..] => {
                 let (pos, opts) = parse_args(rest);
                 only(
                     &opts,
                     &["group", "activity_type", "user2", "user3", "image"],
                 )?;
-                let activity = opt(&opts, "activity_type")
+                let activity_type = opt(&opts, "activity_type")
                     .or_else(|| pos.last().copied())
                     .ok_or("Missing activity_type.")?
                     .to_string();
-                let others = self.parse_users(&opts)?;
-                let mid = Self::message_id(self.post_count + 1);
                 let image = opt(&opts, "image").map(|name| {
                     let filename = if name.ends_with(".png") {
                         name.to_string()
                     } else {
                         format!("{name}.png")
                     };
-                    (
-                        format!("https://cdn.discordapp.com/attachments/{ch}/{mid}/{filename}"),
+                    let (ch, mid) = (self.seeded.channel_id, message_id(self.post_count + 1));
+                    Image {
+                        url: format!(
+                            "https://cdn.discordapp.com/attachments/{ch}/{mid}/{filename}"
+                        ),
                         filename,
-                    )
+                    }
                 });
-                let logged = {
-                    let conn = self.seeded.db.conn();
-                    let url = image.as_ref().map(|(url, _)| url.as_str());
-                    let logged = core::log::log(&conn, g, user_id, &others, &activity, url, now)?;
-                    let photo = image
-                        .as_ref()
-                        .map(|(url, name)| (url.as_str(), name.as_str()));
-                    core::log::record_message(&conn, g, user_id, &logged, ch, mid, photo, now);
-                    logged
-                };
-                let mut post = logged.post;
-                if let (Some((_, filename)), Some(&log_id)) = (image, logged.log_ids.first()) {
-                    let bytes = self.seeded.photo_for(logged.users[0], log_id);
-                    post.files.push(File::link_preview(filename, bytes));
+                Command::Log {
+                    activity_type,
+                    others: self.parse_users(&opts)?,
+                    image,
                 }
-                self.post(post);
             }
             ["log_past", rest @ ..] => {
                 let (mut pos, opts) = parse_args(rest);
@@ -407,16 +490,15 @@ impl Sim {
                 let invalid = "weeks_ago must be a number from 1 to 12.";
                 let weeks = raw.parse::<i32>().map_err(|_| invalid.to_string())?;
                 let weeks_ago = WeeksAgo::new(weeks).map_err(|e| e.to_string())?;
-                let activity = opt(&opts, "activity_type")
+                let activity_type = opt(&opts, "activity_type")
                     .or_else(|| pos.last().copied())
                     .ok_or("Missing activity_type.")?
                     .to_string();
-                let others = self.parse_users(&opts)?;
-                let reply = {
-                    let conn = self.seeded.db.conn();
-                    core::log::log_past(&conn, g, user_id, &others, &activity, weeks_ago, now)?
-                };
-                self.post(Post::text(reply));
+                Command::LogPast {
+                    activity_type,
+                    weeks_ago,
+                    others: self.parse_users(&opts)?,
+                }
             }
             ["dispute", rest @ ..] => {
                 let (pos, opts) = parse_args(rest);
@@ -426,90 +508,87 @@ impl Sim {
                     return Err("Too many arguments for dispute.".into());
                 }
                 let post: usize = raw.parse().map_err(|_| "Pick a workout from the list.")?;
-                let log_id = {
-                    let conn = self.seeded.db.conn();
-                    q::get_disputable_postings(&conn, g)?
+                let log_id =
+                    q::get_disputable_postings(&self.seeded.db.conn(), self.seeded.guild_id)?
                         .into_iter()
-                        .find(|p| {
-                            p.message
-                                .is_some_and(|m| m.message_id == Self::message_id(post))
-                        })
-                        .map_or(-1, |p| p.log_id)
-                };
-                let opened = {
-                    let conn = self.seeded.db.conn();
-                    core::dispute::open(&conn, g, user_id, log_id, now)?
-                };
-                let post_id = self.post(opened.post);
-                {
-                    let conn = self.seeded.db.conn();
-                    core::vote::record_message(
-                        &conn,
-                        VoteTable::Dispute,
-                        opened.id,
-                        Self::message_id(post_id),
-                    )?;
-                }
-                let link = format!(
-                    "https://discord.com/channels/{g}/{ch}/{}",
-                    Self::message_id(post_id)
-                );
-                self.post(Post::text(format!("Vote posted: {link}")));
+                        .find(|p| p.message.is_some_and(|m| m.message_id == message_id(post)))
+                        .map_or(-1, |p| p.log_id);
+                Command::Dispute { log_id }
             }
             ["loa", "request", rest @ ..] => {
                 let (pos, opts) = parse_args(rest);
                 only(&opts, &[])?;
-                let raw_weeks = pos.first().copied().ok_or("Missing weeks.")?;
-                let weeks = core::loa::parse_weeks(raw_weeks)?;
-                let start_date = match pos.len() {
-                    1 => None,
-                    2 => pos.get(1).copied(),
-                    _ => return Err("Too many arguments for loa request.".into()),
-                };
-                let (request, draft) = {
-                    let conn = self.seeded.db.conn();
-                    let request = core::loa::request(&conn, g, user_id, weeks, start_date)?;
-                    let draft = request.vote(weeks, now)?;
-                    (request, draft)
-                };
-                let post_id = self.post(draft.post.clone());
-                let vote_message_id = Self::message_id(post_id);
-                let conn = self.seeded.db.conn();
-                core::loa::open(&conn, &request, &draft, vote_message_id)?;
+                let weeks = pos.first().copied().ok_or("Missing weeks.")?.to_string();
+                if pos.len() > 2 {
+                    return Err("Too many arguments for loa request.".into());
+                }
+                Command::LoaRequest {
+                    weeks,
+                    start_date: pos.get(1).map(|s| s.to_string()),
+                }
             }
             ["season", sub, rest @ ..] => {
                 only(&parse_args(rest).1, &[])?;
                 match *sub {
-                    "new" | "end" if !self.admins.contains(&user_id) => {
-                        self.ephemeral(user, NO_RESPONSE);
-                    }
-                    "new" => {
-                        let reply = season::new(&self.seeded.db.conn(), g, user_id, now)?;
-                        self.post(Post::text(reply));
-                    }
-                    "end" => {
-                        let ending = season::prepare_end(&self.seeded.db.conn(), g)?;
-                        if matches!(ending.week, core::season::FinalWeek::Active(_)) {
-                            votes::close_disputes(self, g)?;
-                        }
-                        let posts =
-                            season::final_week(&self.seeded.db, &ending, &self.seeded.people, now)?;
-                        let reply = season::close(&self.seeded.db.conn(), user_id, &ending, now)?;
-                        self.post(Post::text(reply));
-                        for post in posts {
-                            self.post(post);
-                        }
-                    }
-                    "list" => {
-                        let reply = season::list(&self.seeded.db.conn(), g)?;
-                        self.post(Post::text(reply));
-                    }
+                    "new" | "end" if !self.admins.contains(&user_id) => return Ok(None),
+                    "new" => Command::SeasonNew,
+                    "end" => Command::SeasonEnd,
+                    "list" => Command::SeasonList,
                     _ => return Err(format!("Unknown command /gym season {sub}.").into()),
                 }
             }
             _ => return Err(format!("Unknown command /gym {}.", args.join(" ")).into()),
+        };
+        Ok(Some(command))
+    }
+
+    fn gym_command(&mut self, user: &str, user_id: u64, line: &str, args: &[&str]) {
+        let parsed = self.parse(user_id, args);
+        let preview = match &parsed {
+            Ok(Some(Command::Log {
+                image: Some(image), ..
+            })) => Some(image.filename.clone()),
+            _ => None,
+        };
+        let io = SimIo::new(self, user, Some(line));
+        let ran = match parsed {
+            Ok(Some(command)) => {
+                let (db, guild_id) = (&self.seeded.db, self.seeded.guild_id);
+                let run = command::run(&io, &io, &io, db, guild_id, user_id, command);
+                block_on(run).map(Some)
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        let ran = match ran {
+            Ok(ran) => ran,
+            Err(e) => {
+                Self::step(&io, Err(e));
+                None
+            }
+        };
+        if io.unanswered() {
+            let _ = block_on(io.reply(NO_RESPONSE.to_string(), Visibility::Ephemeral));
         }
-        Ok(())
+        let mut out = io.finish();
+        match ran {
+            Some(Ran::Logged(message, logged)) => {
+                if let (Some(name), Some(&log_id)) = (preview, logged.log_ids.first()) {
+                    let bytes = self.seeded.photo_for(logged.users[0], log_id);
+                    if let Some(post) = out.post_mut(message) {
+                        post.files.push(File::link_preview(name, bytes));
+                    }
+                }
+            }
+            Some(Ran::Asked(asked)) => self.pending.push(Pending {
+                prompt: out.prompts,
+                user_id,
+                at: self.seeded.now,
+                asked,
+            }),
+            Some(Ran::Done) | None => {}
+        }
+        self.finish(out);
     }
 }
 
@@ -565,17 +644,241 @@ impl Driver for Sim {
             (Some(_), Some((&"/time", args))) => self.time_command(user, args.first().copied()),
             (Some(id), Some((&"/react", args))) => self.react_command(user, id, args, true),
             (Some(id), Some((&"/unreact", args))) => self.react_command(user, id, args, false),
-            (Some(id), Some((&"/gym", args))) => {
-                self.command(user, line);
-                if let Err(e) = self.run_gym(user, id, args) {
-                    self.ephemeral(user, core::error_message(&e));
-                }
-            }
+            (Some(id), Some((&"/click", args))) => self.click_command(user, id, &args.join(" ")),
+            (Some(id), Some((&"/gym", args))) => self.gym_command(user, id, line, args),
             (Some(_), _) => {
-                self.command(user, line);
+                self.history.push(Event::Command {
+                    user: user.to_string(),
+                    line: line.to_string(),
+                });
                 self.ephemeral(user, format!("Unknown command: {line}"));
             }
         }
         self.history[start..].to_vec()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::pin::Pin;
+
+    use super::*;
+    use crate::core::People;
+    use crate::core::respond::{Channel, Prompt, Sent};
+    use crate::db::gym::models::{MessageRef, VoteRecord};
+    use crate::tasks::gym::votes::{Tally, VoteIo};
+
+    struct Recorder {
+        now: DateTime<Utc>,
+        messages: Mutex<usize>,
+        steps: Mutex<Vec<String>>,
+    }
+
+    impl Recorder {
+        fn record(&self, step: String) {
+            self.steps.lock().unwrap().push(step);
+        }
+
+        fn message(&self) -> MessageRef {
+            let mut sent = self.messages.lock().unwrap();
+            *sent += 1;
+            MessageRef {
+                channel_id: 1,
+                message_id: message_id(*sent),
+            }
+        }
+    }
+
+    impl Respond for Recorder {
+        async fn defer(&self, visibility: Visibility) -> Result<(), Error> {
+            self.record(format!("defer {visibility:?}"));
+            Ok(())
+        }
+
+        async fn reply(&self, content: String, visibility: Visibility) -> Result<(), Error> {
+            self.record(format!("reply {visibility:?} {content}"));
+            Ok(())
+        }
+
+        async fn prompt(&self, prompt: &Prompt) -> Result<(), Error> {
+            let labels: Vec<_> = prompt.buttons.iter().map(|b| b.label.as_str()).collect();
+            self.record(format!("prompt {}", labels.join(" | ")));
+            Ok(())
+        }
+
+        async fn replied(&self) -> Option<MessageRef> {
+            Some(self.message())
+        }
+    }
+
+    impl Channel for Recorder {
+        fn now(&self) -> DateTime<Utc> {
+            self.now
+        }
+
+        async fn people(&self, _guild_id: u64, _user_ids: &[u64]) -> People {
+            People::default()
+        }
+
+        async fn send(&self, _channel_id: u64, post: Post) -> Result<Sent, Error> {
+            self.record(format!("send {}", post.content));
+            Ok(Sent {
+                message: self.message(),
+                link: String::new(),
+            })
+        }
+
+        async fn react(&self, _message: MessageRef, emoji: &str) -> Result<(), Error> {
+            self.record(format!("react {emoji}"));
+            Ok(())
+        }
+    }
+
+    impl VoteIo for Recorder {
+        fn tally<'a>(
+            &'a self,
+            _vote: &'a VoteRecord,
+            _voters: &'a [u64],
+        ) -> Pin<Box<dyn Future<Output = Tally> + Send + 'a>> {
+            Box::pin(async { Tally::default() })
+        }
+
+        fn announce<'a>(
+            &'a self,
+            _vote: &'a VoteRecord,
+            reply: String,
+        ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
+            self.record(format!("send {reply}"));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn remove_user_reaction<'a>(
+            &'a self,
+            _message: MessageRef,
+            _user_id: u64,
+            _emoji: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn variant(command: &Command) -> &'static str {
+        match command {
+            Command::Log { .. } => "log",
+            Command::LogPast { .. } => "log_past",
+            Command::Dispute { .. } => "dispute",
+            Command::LoaRequest { .. } => "loa request",
+            Command::SeasonNew => "season new",
+            Command::SeasonEnd => "season end",
+            Command::SeasonList => "season list",
+        }
+    }
+
+    type Row<'a> = (usize, &'a str, &'a [(&'a str, &'a str)]);
+
+    #[test]
+    fn every_sim_command_runs_the_shared_discord_plan() {
+        let sim = Sim::demo();
+        let (db, guild) = (&sim.seeded.db, sim.seeded.guild_id);
+        let cast = sim.cast();
+        let vote = [("react", "✅"), ("react", "❌")];
+        let loa_vote = [
+            ("send", "🏖️ **Leave of Absence Request**"),
+            vote[0],
+            vote[1],
+        ];
+        let rows: [Row; 10] = [
+            (
+                1,
+                "log push",
+                &[("reply Public", "💪 **push**"), ("react", "🔥")],
+            ),
+            (
+                1,
+                "log_past pull 1",
+                &[("reply Public", "Retroactively logged **pull**")],
+            ),
+            (
+                2,
+                "dispute 1",
+                &[
+                    ("defer Ephemeral", ""),
+                    ("send", "🚩 **Workout Disputed**"),
+                    vote[0],
+                    vote[1],
+                    ("reply Ephemeral", "Vote posted: "),
+                ],
+            ),
+            (3, "loa request 1", &[("prompt", "Post Vote | Cancel")]),
+            (3, loa::CONFIRM, &loa_vote),
+            (
+                4,
+                "loa request 1 2026-12-27",
+                &[("prompt", "2 weeks | Just 1 week | Cancel")],
+            ),
+            (4, loa::CANCEL, &[]),
+            (
+                0,
+                "season list",
+                &[("reply Public", "• **Szn 3** — 2026-08-23 to now")],
+            ),
+            (
+                0,
+                "season new",
+                &[("reply Public", "**Szn 4** is now active")],
+            ),
+            (
+                0,
+                "season end",
+                &[
+                    ("defer Public", ""),
+                    ("send", "💪 **Workout Kept**"),
+                    ("send", "**Weekly Summary — Dec 20 to Dec 27**"),
+                    ("send", "**Szn 4 Stats"),
+                    ("reply Public", "**Szn 4** has ended"),
+                ],
+            ),
+        ];
+        let rec = Recorder {
+            now: sim.seeded.now,
+            messages: Mutex::default(),
+            steps: Mutex::default(),
+        };
+        let (mut asked, mut covered) = (None, BTreeSet::new());
+        for (who, line, expected) in rows {
+            let user_id = cast[who].user_id();
+            rec.steps.lock().unwrap().clear();
+            if let Some(button) = [loa::CONFIRM, loa::CANCEL].into_iter().find(|b| *b == line) {
+                let asked = asked.take().expect("a prompt is up");
+                block_on(command::answer(&rec, db, &asked, button)).unwrap();
+            } else {
+                let args: Vec<_> = line.split_whitespace().collect();
+                let parsed = sim.parse(user_id, &args).unwrap().unwrap();
+                covered.insert(variant(&parsed));
+                let ran = command::run(&rec, &rec, &rec, db, guild, user_id, parsed);
+                if let Ran::Asked(a) = block_on(ran).unwrap() {
+                    asked = Some(a);
+                }
+            }
+            let steps = rec.steps.lock().unwrap().clone();
+            assert_eq!(steps.len(), expected.len(), "{line}: {steps:#?}");
+            for (step, (kind, text)) in steps.iter().zip(expected) {
+                assert!(
+                    step.starts_with(kind) && step.contains(text),
+                    "{line}: {step}"
+                );
+            }
+        }
+        let all = [
+            "dispute",
+            "loa request",
+            "log",
+            "log_past",
+            "season end",
+            "season list",
+            "season new",
+        ];
+        assert_eq!(covered, BTreeSet::from(all));
     }
 }

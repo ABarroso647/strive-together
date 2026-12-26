@@ -1,8 +1,9 @@
 use super::Context;
 use crate::Error;
-use crate::core::log::{self as core_log, WeeksAgo};
+use crate::core::command::{Command, Image};
+use crate::core::log::WeeksAgo;
 use crate::db::gym::queries;
-use chrono::Utc;
+use crate::util::discord::Interaction;
 use poise::serenity_prelude as serenity;
 
 fn tagged_users(user2: &Option<serenity::User>, user3: &Option<serenity::User>) -> Vec<u64> {
@@ -28,48 +29,15 @@ pub async fn log(
     #[description = "Optional image"] image: Option<serenity::Attachment>,
 ) -> Result<(), Error> {
     let _ = group; // used only for autocomplete filtering
-    let guild_id = ctx.guild_id().ok_or("Must be used in a guild")?.get();
-    let author = ctx.author().id.get();
-
-    let logged = {
-        let conn = ctx.data().db.conn();
-        core_log::log(
-            &conn,
-            guild_id,
-            author,
-            &tagged_users(&user2, &user3),
-            &activity_type,
-            image.as_ref().map(|att| att.url.as_str()),
-            Utc::now(),
-        )?
+    let command = Command::Log {
+        activity_type,
+        others: tagged_users(&user2, &user3),
+        image: image.map(|att| Image {
+            url: att.url,
+            filename: att.filename,
+        }),
     };
-
-    let reply = ctx
-        .send(poise::CreateReply::default().content(logged.post.content.clone()))
-        .await?;
-
-    if let Ok(msg) = reply.message().await {
-        for emoji in &logged.post.react_with {
-            let _ = msg
-                .react(ctx.http(), serenity::ReactionType::Unicode(emoji.clone()))
-                .await;
-        }
-
-        let conn = ctx.data().db.conn();
-        core_log::record_message(
-            &conn,
-            guild_id,
-            author,
-            &logged,
-            msg.channel_id.get(),
-            msg.id.get(),
-            image
-                .as_ref()
-                .map(|att| (att.url.as_str(), att.filename.as_str())),
-            Utc::now(),
-        );
-    }
-
+    Interaction::new(ctx).run(command).await?;
     Ok(())
 }
 
@@ -91,23 +59,12 @@ pub async fn log_past(
     #[description = "Additional user 2"] user3: Option<serenity::User>,
 ) -> Result<(), Error> {
     let _ = group; // used only for autocomplete filtering
-    let guild_id = ctx.guild_id().ok_or("Must be used in a guild")?.get();
-
-    let weeks_ago = WeeksAgo::new(weeks_ago)?;
-    let response = {
-        let conn = ctx.data().db.conn();
-        core_log::log_past(
-            &conn,
-            guild_id,
-            ctx.author().id.get(),
-            &tagged_users(&user2, &user3),
-            &activity_type,
-            weeks_ago,
-            Utc::now(),
-        )?
+    let command = Command::LogPast {
+        activity_type,
+        weeks_ago: WeeksAgo::new(weeks_ago)?,
+        others: tagged_users(&user2, &user3),
     };
-
-    ctx.say(response).await?;
+    Interaction::new(ctx).run(command).await?;
     Ok(())
 }
 

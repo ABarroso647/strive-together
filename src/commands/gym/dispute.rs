@@ -1,11 +1,10 @@
 use super::Context;
 use crate::Error;
-use crate::core::vote;
-use crate::db::gym::models::{Posting, VoteTable};
+use crate::core::command::Command;
+use crate::db::gym::models::Posting;
 use crate::db::gym::queries::{self, DbResult};
-use crate::tasks::gym::votes::{add_vote_reactions, send_vote_message};
+use crate::util::discord::Interaction;
 use crate::util::time::{parse_datetime, short_datetime};
-use chrono::Utc;
 use poise::serenity_prelude::{self as serenity, UserId};
 use rusqlite::Connection;
 use std::collections::HashMap;
@@ -18,42 +17,12 @@ pub async fn dispute(
     #[autocomplete = "autocomplete_posting"]
     workout: String,
 ) -> Result<(), Error> {
-    let guild_id = ctx.guild_id().ok_or("Must be used in a guild")?.get();
-    let author_id = ctx.author().id.get();
     let log_id: i64 = workout
         .parse()
         .map_err(|_| "Pick a workout from the list.")?;
-    ctx.defer_ephemeral().await?;
-    let now = Utc::now();
-    let opened = {
-        let conn = ctx.data().db.conn();
-        crate::core::dispute::open(&conn, guild_id, author_id, log_id, now)?
-    };
-    let message = match send_vote_message(
-        ctx.serenity_context(),
-        opened.channel_id,
-        opened.post.content.clone(),
-    )
-    .await
-    {
-        Ok(message) => message,
-        Err(e) => {
-            queries::delete_dispute(&ctx.data().db.conn(), opened.id)?;
-            return Err(e.into());
-        }
-    };
-    {
-        let conn = ctx.data().db.conn();
-        vote::record_message(&conn, VoteTable::Dispute, opened.id, message.id.get())?;
-    }
-    add_vote_reactions(ctx.serenity_context(), &message).await?;
-    tracing::info!(
-        "guild={guild_id} user={author_id} cmd=dispute dispute_id={} log_id={log_id} type={} users={:?}",
-        opened.id,
-        opened.activity_type,
-        opened.users
-    );
-    ctx.say(format!("Vote posted: {}", message.link())).await?;
+    Interaction::new(ctx)
+        .run(Command::Dispute { log_id })
+        .await?;
     Ok(())
 }
 
