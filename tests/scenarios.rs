@@ -3,6 +3,8 @@
 use chrono::{DateTime, Utc};
 use gym_tracker_bot::core::FileKind;
 use gym_tracker_bot::core::respond::Visibility;
+use gym_tracker_bot::core::season;
+use gym_tracker_bot::core::wrapped::posts as captions;
 use gym_tracker_bot::db::gym::queries as q;
 use gym_tracker_bot::sim::testing::{at, mentioned, post_at};
 use gym_tracker_bot::sim::{Driver, Event, Sim, scenarios};
@@ -87,10 +89,10 @@ fn scenarios_run_their_scripts() {
     let cmd = events.iter().position(|e| matches!(e, Event::Command { user, line, deferred: Some(Visibility::Public) } if user == &admin && line == "/gym season end include_current_week:true")).unwrap();
     let pos = |needle| post_at(&events, cmd + 1, needle).0;
     let (reply, summary, stats, wrapped) = (
-        pos("closed early; its summary is posted below."),
+        pos(season::text::SUMMARY_BELOW),
         pos("**Weekly Summary — Dec 20 to Dec 20**"),
         pos("**Szn 3 Stats — totals through Dec 20**"),
-        pos("🏁 **Szn 3 Wrapped**"),
+        pos(&captions::headline("Szn 3")),
     );
     assert!(reply < summary && summary < stats && stats < wrapped);
     let (list, post) = post_at(&events, cmd, "• **Szn 3** — 2026-08-23 to 2026-12-20");
@@ -103,10 +105,12 @@ fn scenarios_run_their_scripts() {
     );
 
     let (driver, events) = history("season-new");
-    assert!(has(
-        &events,
-        "**Szn 3** has ended. Its last week was Dec 13 – Dec 20; the week that started Dec 20 counts toward **Szn 4**, which is now active."
-    ));
+    let (_, ended) = post_at(&events, 0, &season::text::ended("Szn 3"));
+    assert!(
+        ended
+            .content
+            .contains(&season::text::counts_toward("Szn 4"))
+    );
     assert!(has(&events, "• **Szn 4** — 2026-12-20 to now *(current)*"));
     assert!(
         post_at(&events, 0, "• **Szn 4** — 2026-12-20 to now *(current)*")

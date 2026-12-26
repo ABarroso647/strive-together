@@ -97,10 +97,21 @@ impl Closing {
     }
 }
 
-/// A closed season: the reply to the command, and the season whose wrapped follows it.
-pub struct Closed {
-    pub reply: String,
-    pub season_id: Option<i64>,
+/// What a season command did; a closed season's reply waits for its wrapped.
+pub enum Closed {
+    /// No season closed: Szn 1 was labeled or a season opened from off-season.
+    Opened(String),
+    Ended(Ended),
+}
+
+impl Closed {
+    /// The closed season, whose wrapped may follow the reply.
+    pub fn season_id(&self) -> Option<i64> {
+        match self {
+            Self::Opened(_) => None,
+            Self::Ended(ended) => Some(ended.season_id),
+        }
+    }
 }
 
 /// `/gym season end` and `/gym season new`, step 1: checks there is something to close.
@@ -113,7 +124,7 @@ pub fn prepare(
     let config = queries::get_guild_config(conn, guild_id)?.ok_or("Gym tracker not set up.")?;
     let season = queries::get_current_season(conn, guild_id)?;
     let target = match (after, season) {
-        (After::OffSeason, None) => return Err("No active season to end.".into()),
+        (After::OffSeason, None) => return Err(text::NO_ACTIVE_SEASON.into()),
         (After::OffSeason, Some(season)) | (After::NextSeason, Some(season)) => {
             Target::Close { season, after }
         }
@@ -195,66 +206,117 @@ pub fn final_week(
     )
 }
 
+/// The wording of season command replies.
+pub mod text {
+    pub const LABELED_HISTORY: &str = "All past history labeled **Szn 1**. **Szn 2** is now active — new weeks will count toward it.";
+    pub const NO_ACTIVE_SEASON: &str = "No active season to end.";
+    pub const NO_WEEKS: &str = " It had no completed weeks.";
+    pub const SUMMARY_BELOW: &str = "its summary is posted below.";
+    pub const NOT_PART_OF_IT: &str = "isn't part of it.";
+    pub const WRAPPED_BELOW: &str = "\nHere's the wrapped 👇";
+
+    pub fn active(season: &str) -> String {
+        format!("**{season}** is now active.")
+    }
+    pub fn active_with_current_week(season: &str) -> String {
+        format!("**{season}** is now active — the current week counts toward it.")
+    }
+    pub fn ended(season: &str) -> String {
+        format!("**{season}** has ended.")
+    }
+    pub fn last_week(span: &str) -> String {
+        format!(" Its last week was {span}.")
+    }
+    pub fn last_week_closed_early(span: &str) -> String {
+        format!(" Its last week was {span}, closed early; ")
+    }
+    pub fn last_week_then(span: &str, current_start: &str) -> String {
+        format!(" Its last week was {span}; the week that started {current_start} ")
+    }
+    pub fn counts_toward(season: &str) -> String {
+        format!("counts toward **{season}**, which is now active.")
+    }
+    pub fn summary_in(channel_id: u64) -> String {
+        format!("its summary is posted in <#{channel_id}>.")
+    }
+    pub fn summary_and_wrapped_in(channel_id: u64) -> String {
+        format!("its summary and the wrapped are posted in <#{channel_id}>.")
+    }
+    pub fn wrapped_in(channel_id: u64) -> String {
+        format!("\nThe wrapped is posted in <#{channel_id}>.")
+    }
+}
+
 fn span(week: &Week) -> String {
     format!("{} – {}", short_date(&week.start), short_date(&week.end))
 }
 
+/// Where the season's posts go, seen from the channel the command ran in.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReplyPlace {
     Here,
     Channel(u64),
 }
 
-#[allow(clippy::too_many_arguments)]
-fn close_reply(
-    season_name: &str,
-    weeks: &[Week],
-    early: bool,
-    next: Option<&str>,
+/// How the closing season's last week ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LastWeek {
+    OnSchedule,
+    /// Rolled over early by the close and counted in the season.
+    ClosedEarly,
+}
+
+/// A closed season, for the reply once its wrapped is loaded.
+pub struct Ended {
+    season_id: i64,
+    season_name: String,
+    last: Option<Week>,
+    last_week: LastWeek,
+    next: Option<String>,
     current_start: Option<DateTime<Utc>>,
-    wrapped_follows: bool,
     place: ReplyPlace,
-) -> String {
-    let active = next.map_or_else(String::new, |name| format!(" **{name}** is now active."));
-    let suffix = match (weeks.last(), current_start) {
-        (None, _) => format!(" It had no completed weeks.{active}"),
-        (Some(last), _) if early => {
-            let posted = match place {
-                ReplyPlace::Here => "its summary is posted below.".to_string(),
-                ReplyPlace::Channel(id) if wrapped_follows => {
-                    format!("its summary and the wrapped are posted in <#{id}>.")
-                }
-                ReplyPlace::Channel(id) => format!("its summary is posted in <#{id}>."),
-            };
-            format!(
-                " Its last week was {}, closed early; {posted}{active}",
-                span(last)
-            )
-        }
-        (Some(last), Some(start)) => {
-            let detail = match next {
-                Some(name) => format!("counts toward **{name}**, which is now active."),
-                None => "isn't part of it.".to_string(),
-            };
-            format!(
-                " Its last week was {}; the week that started {} {detail}",
-                span(last),
-                short_date(&start)
-            )
-        }
-        (Some(last), None) => format!(" Its last week was {}.{active}", span(last)),
-    };
-    let mut reply = format!("**{season_name}** has ended.{suffix}");
-    if wrapped_follows {
-        match place {
-            ReplyPlace::Here => reply.push_str("\nHere's the wrapped 👇"),
-            ReplyPlace::Channel(_) if early => {}
-            ReplyPlace::Channel(id) => {
-                reply.push_str(&format!("\nThe wrapped is posted in <#{id}>."));
+}
+
+impl Ended {
+    fn reply(&self, wrapped: Option<&Wrapped>) -> String {
+        let active = self
+            .next
+            .as_deref()
+            .map_or_else(String::new, |name| format!(" {}", text::active(name)));
+        let early = self.last_week == LastWeek::ClosedEarly;
+        let suffix = match (&self.last, self.current_start) {
+            (None, _) => format!("{}{active}", text::NO_WEEKS),
+            (Some(last), _) if early => {
+                let posted = match (self.place, wrapped) {
+                    (ReplyPlace::Here, _) => text::SUMMARY_BELOW.to_string(),
+                    (ReplyPlace::Channel(id), Some(_)) => text::summary_and_wrapped_in(id),
+                    (ReplyPlace::Channel(id), None) => text::summary_in(id),
+                };
+                format!(
+                    "{}{posted}{active}",
+                    text::last_week_closed_early(&span(last))
+                )
+            }
+            (Some(last), Some(start)) => {
+                let detail = match &self.next {
+                    Some(name) => text::counts_toward(name),
+                    None => text::NOT_PART_OF_IT.to_string(),
+                };
+                let then = text::last_week_then(&span(last), &short_date(&start));
+                format!("{then}{detail}")
+            }
+            (Some(last), None) => format!("{}{active}", text::last_week(&span(last))),
+        };
+        let mut reply = format!("{}{suffix}", text::ended(&self.season_name));
+        if wrapped.is_some() {
+            match self.place {
+                ReplyPlace::Here => reply.push_str(text::WRAPPED_BELOW),
+                ReplyPlace::Channel(_) if early => {}
+                ReplyPlace::Channel(id) => reply.push_str(&text::wrapped_in(id)),
             }
         }
+        reply
     }
-    reply
 }
 
 /// Step 3: closes the season at the start of the current week (or now, if it was rolled over
@@ -292,10 +354,7 @@ pub fn close(
             tracing::info!(
                 "guild={guild_id} user={user_id} cmd=season_new szn1_id={szn1_id} szn2_id={szn2_id}"
             );
-            Ok(Closed {
-                reply: "All past history labeled **Szn 1**. **Szn 2** is now active — new weeks will count toward it.".to_string(),
-                season_id: None,
-            })
+            Ok(Closed::Opened(text::LABELED_HISTORY.to_string()))
         }
         Target::OpenFromOffSeason => {
             let name = format!("Szn {}", queries::count_seasons(conn, guild_id)? + 1);
@@ -304,15 +363,10 @@ pub fn close(
                 queries::set_period_season(conn, period.id, id)?;
             }
             tracing::info!("guild={guild_id} user={user_id} cmd=season_new new_season={name}");
-            let reply = if current_start.is_some() {
-                format!("**{name}** is now active — the current week counts toward it.")
-            } else {
-                format!("**{name}** is now active.")
-            };
-            Ok(Closed {
-                reply,
-                season_id: None,
-            })
+            Ok(Closed::Opened(match current_start {
+                Some(_) => text::active_with_current_week(&name),
+                None => text::active(&name),
+            }))
         }
         Target::Close { season, after } => {
             queries::close_current_season(conn, guild_id, &boundary)?;
@@ -332,32 +386,28 @@ pub fn close(
                     Some(name)
                 }
             };
-            let weeks = season_weeks(conn, guild_id, season.id)?;
-            let wrapped_follows = !weeks.is_empty()
-                && !queries::get_season_user_stats(conn, guild_id, Some(season.id))?.is_empty();
-            let place = if command_channel_id == closing.config.channel_id {
-                ReplyPlace::Here
-            } else {
-                ReplyPlace::Channel(closing.config.channel_id)
-            };
-            let reply = close_reply(
-                &season.name,
-                &weeks,
-                closing.closes_early(now),
-                next.as_deref(),
-                current_start,
-                wrapped_follows,
-                place,
-            );
             tracing::info!(
                 "guild={guild_id} user={user_id} cmd=season_close season={} include_current_week={} next={next:?}",
                 season.name,
                 closing.current_week.includes()
             );
-            Ok(Closed {
-                reply,
-                season_id: Some(season.id),
-            })
+            Ok(Closed::Ended(Ended {
+                season_id: season.id,
+                season_name: season.name.clone(),
+                last: season_weeks(conn, guild_id, season.id)?.pop(),
+                last_week: if closing.closes_early(now) {
+                    LastWeek::ClosedEarly
+                } else {
+                    LastWeek::OnSchedule
+                },
+                next,
+                current_start,
+                place: if command_channel_id == closing.config.channel_id {
+                    ReplyPlace::Here
+                } else {
+                    ReplyPlace::Channel(closing.config.channel_id)
+                },
+            }))
         }
     }
 }
@@ -368,15 +418,20 @@ pub struct Recap {
     wrapped: Option<Wrapped>,
 }
 
-/// Step 4: loads the closed season's wrapped when it has completed weeks.
+/// Step 4: loads the closed season's wrapped when it has completed weeks, and words the reply.
 pub fn recap(conn: &Connection, closed: Closed, people: &People) -> Result<Recap, Error> {
-    let wrapped = match closed.season_id {
-        Some(season_id) => Wrapped::load(conn, season_id, people)?,
-        None => None,
-    };
-    Ok(Recap {
-        reply: closed.reply,
-        wrapped,
+    Ok(match closed {
+        Closed::Opened(reply) => Recap {
+            reply,
+            wrapped: None,
+        },
+        Closed::Ended(ended) => {
+            let wrapped = Wrapped::load(conn, ended.season_id, people)?;
+            Recap {
+                reply: ended.reply(wrapped.as_ref()),
+                wrapped,
+            }
+        }
     })
 }
 
@@ -427,6 +482,7 @@ mod tests {
     const WEEK_START: &str = "2026-12-20T12:00:00+00:00";
     const NEXT_WEEK_START: &str = "2026-12-27T12:00:00+00:00";
     const OVERDUE: &str = "2026-12-27T12:00:30+00:00";
+    const JUST_BEFORE_END: &str = "2026-12-27T11:59:00+00:00";
 
     fn at(text: &str) -> DateTime<Utc> {
         parse_datetime(text).unwrap()
@@ -457,7 +513,7 @@ mod tests {
     }
 
     struct Run {
-        closed: Closed,
+        reply: String,
         rollover: Vec<Post>,
         old_period: i64,
         needs: bool,
@@ -481,9 +537,13 @@ mod tests {
         } else {
             seeded.channel_id
         };
-        let closed = close(&seeded.db.conn(), 1, &closing, command_channel, now).unwrap();
+        let reply = {
+            let conn = seeded.db.conn();
+            let closed = close(&conn, 1, &closing, command_channel, now).unwrap();
+            recap(&conn, closed, &seeded.people).unwrap().into_parts().0
+        };
         let run = Run {
-            closed,
+            reply,
             rollover,
             old_period,
             needs,
@@ -492,55 +552,107 @@ mod tests {
         (seeded, run, now)
     }
 
+    /// One close: the command and when it runs, and what it is expected to do.
+    struct Case {
+        after: After,
+        current_week: CurrentWeek,
+        when: Option<&'static str>,
+        /// Closes the current week before its end.
+        early: bool,
+        /// Rolls the current week over into the closing season.
+        needs: bool,
+        /// Run from a channel other than the gym channel.
+        elsewhere: bool,
+    }
+
     #[test]
     fn season_close_cases() {
-        use After::{NextSeason, OffSeason};
-        use CurrentWeek::{Exclude, Include};
-        type Case = (After, CurrentWeek, Option<&'static str>, bool, bool, bool);
-        let cases: &[Case] = &[
-            (OffSeason, Exclude, None, false, false, false),
-            (NextSeason, Exclude, None, false, false, false),
-            (OffSeason, Include, None, true, true, false),
-            (NextSeason, Include, None, true, true, false),
-            (OffSeason, Exclude, Some(OVERDUE), false, true, false),
-            (NextSeason, Exclude, Some(OVERDUE), false, true, false),
-            (NextSeason, Include, Some(OVERDUE), false, true, false),
-            (
-                OffSeason,
-                Include,
-                Some("2026-12-27T11:59:00+00:00"),
-                false,
-                true,
-                false,
-            ),
-            (OffSeason, Include, None, true, true, true),
-            (NextSeason, Exclude, None, false, false, true),
+        use After::NextSeason;
+        use CurrentWeek::Include;
+        const END: Case = Case {
+            after: After::OffSeason,
+            current_week: CurrentWeek::Exclude,
+            when: None,
+            early: false,
+            needs: false,
+            elsewhere: false,
+        };
+        const INCLUDE: Case = Case {
+            current_week: Include,
+            early: true,
+            needs: true,
+            ..END
+        };
+        const OVERDUE_END: Case = Case {
+            when: Some(OVERDUE),
+            needs: true,
+            ..END
+        };
+        let cases = [
+            END,
+            Case {
+                after: NextSeason,
+                ..END
+            },
+            INCLUDE,
+            Case {
+                after: NextSeason,
+                ..INCLUDE
+            },
+            OVERDUE_END,
+            Case {
+                after: NextSeason,
+                ..OVERDUE_END
+            },
+            Case {
+                after: NextSeason,
+                current_week: Include,
+                ..OVERDUE_END
+            },
+            Case {
+                current_week: Include,
+                when: Some(JUST_BEFORE_END),
+                ..OVERDUE_END
+            },
+            Case {
+                elsewhere: true,
+                ..INCLUDE
+            },
+            Case {
+                after: NextSeason,
+                elsewhere: true,
+                ..END
+            },
         ];
-        for &(after, current_week, when, early, needs, elsewhere) in cases {
+        for Case {
+            after,
+            current_week,
+            when,
+            early,
+            needs,
+            elsewhere,
+        } in cases
+        {
             let next = (after == After::NextSeason).then_some("Szn 4");
             let (s, run, now) = close_demo(after, current_week, when, elsewhere);
             assert_eq!(
                 (run.early, run.needs, run.rollover.len()),
                 (early, needs, if needs { 2 } else { 0 })
             );
-            assert_eq!(run.closed.reply.contains("closed early"), early);
+            let reply = &run.reply;
             if elsewhere {
-                let expected = if early {
-                    format!(
-                        "its summary and the wrapped are posted in <#{}>.",
-                        s.channel_id
-                    )
-                } else {
-                    format!("The wrapped is posted in <#{}>.", s.channel_id)
-                };
-                assert!(run.closed.reply.contains(&expected));
-                assert!(!run.closed.reply.contains("below") && !run.closed.reply.contains('👇'));
-            } else {
-                assert!(run.closed.reply.ends_with("Here's the wrapped 👇"));
+                let channel = s.channel_id;
                 assert_eq!(
-                    run.closed.reply.contains("its summary is posted below."),
+                    reply.contains(&text::summary_and_wrapped_in(channel)),
                     early
                 );
+                assert_eq!(reply.contains(&text::wrapped_in(channel)), !early);
+                assert!(
+                    !reply.contains(text::SUMMARY_BELOW) && !reply.contains(text::WRAPPED_BELOW)
+                );
+            } else {
+                assert!(reply.ends_with(text::WRAPPED_BELOW));
+                assert_eq!(reply.contains(text::SUMMARY_BELOW), early);
             }
             let conn = s.db.conn();
             let szn3 = season(&conn, s.guild_id, "Szn 3");
@@ -575,10 +687,11 @@ mod tests {
         let conn = db.conn();
         let closing = prepare(&conn, GUILD, After::NextSeason, CurrentWeek::Exclude).unwrap();
         let closed = close(&conn, 10, &closing, CHANNEL, at(WEEK.0)).unwrap();
-        assert_eq!(
-            closed.reply,
-            "All past history labeled **Szn 1**. **Szn 2** is now active — new weeks will count toward it."
-        );
+        let (reply, wrapped) = recap(&conn, closed, &People::default())
+            .unwrap()
+            .into_parts();
+        assert_eq!(reply, text::LABELED_HISTORY);
+        assert!(wrapped.is_none());
         let seasons = queries::get_all_seasons(&conn, GUILD).unwrap();
         assert_eq!(seasons.len(), 2);
         assert_eq!(seasons[0].name, "Szn 1");
@@ -600,7 +713,7 @@ mod tests {
         ));
         let closed = close(&conn, 1, &closing, s.channel_id, s.now).unwrap();
         let (reply, wrapped) = recap(&conn, closed, &s.people).unwrap().into_parts();
-        assert_eq!(reply, "**Szn 4** has ended. It had no completed weeks.");
+        assert_eq!(reply, text::ended("Szn 4") + text::NO_WEEKS);
         assert!(wrapped.is_none());
 
         let db = Database::open_in_memory().unwrap();
@@ -621,10 +734,10 @@ mod tests {
         let (reply, wrapped) = recap(&conn, closed, &People::default())
             .unwrap()
             .into_parts();
-        assert!(wrapped.is_none() && !reply.contains("Here's the wrapped"));
+        assert!(wrapped.is_none() && !reply.contains(text::WRAPPED_BELOW));
         let err = prepare(&conn, 1, After::OffSeason, CurrentWeek::Exclude)
             .err()
             .unwrap();
-        assert_eq!(err.to_string(), "No active season to end.");
+        assert_eq!(err.to_string(), text::NO_ACTIVE_SEASON);
     }
 }

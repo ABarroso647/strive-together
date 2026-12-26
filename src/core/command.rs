@@ -244,7 +244,7 @@ async fn close_season(
     let (closed, members) = {
         let conn = db.conn();
         let closed = season::close(&conn, user_id, &closing, command_channel_id, now)?;
-        let members = match closed.season_id {
+        let members = match closed.season_id() {
             Some(season_id) => {
                 crate::core::wrapped::stats::participants(&conn, guild_id, season_id)?
             }

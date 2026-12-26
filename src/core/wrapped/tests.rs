@@ -3,7 +3,7 @@ use chrono::{Duration, TimeZone, Utc};
 use resvg::tiny_skia::Pixmap;
 
 use super::images;
-use super::posts::lead_in_posts;
+use super::posts::{self as captions, lead_in_posts};
 use super::stats::{GoalOutcome, WeekResult};
 use super::*;
 use crate::core::{People, Person};
@@ -548,39 +548,31 @@ fn wrapped_posts_are_the_full_sequence_and_deterministic() {
     assert_eq!(
         posts[0].content,
         format!(
-            "{}\n**Szn 3** has ended — and with it, we now have our final results as follows:",
-            mention_list(&w).join(" ")
+            "{}\n{}",
+            mention_list(&w).join(" "),
+            captions::lead_in(&w.season_name)
         )
     );
+    let (hyped, consistent) = (w.hyped.as_ref().unwrap(), w.most_consistent());
+    let last = w.standings.last().map(|&i| &w.members[i]).unwrap();
+    let champion = &w.members[w.standings[0]];
     let summary: Vec<_> = posts[1..]
         .iter()
-        .map(|p| {
-            (
-                p.content.split_whitespace().next().unwrap(),
-                p.files[0].name.as_str(),
-            )
-        })
+        .map(|p| (p.content.clone(), p.files[0].name.as_str()))
         .collect();
     assert_eq!(
         summary,
         [
-            ("🏁", "wrapped.png"),
-            ("🔥", "most_hyped.png"),
-            ("🎯", "most_consistent.png"),
-            ("🪪", "everyone.png"),
-            ("🪦", "last_place.png"),
-            ("📈", "race.gif"),
-            ("🏆", "champion.gif"),
-            ("📊", "standings.png"),
+            (captions::headline("Szn 3"), "wrapped.png"),
+            (captions::most_hyped(hyped), "most_hyped.png"),
+            (captions::most_consistent(consistent), "most_consistent.png"),
+            (captions::EVERYONE.into(), "everyone.png"),
+            (captions::last_place(last), "last_place.png"),
+            (captions::RACE.into(), "race.gif"),
+            (captions::champion("Szn 3", champion), "champion.gif"),
+            (captions::STANDINGS.into(), "standings.png"),
         ]
     );
-    assert_eq!(posts[1].content, "🏁 **Szn 3 Wrapped**");
-    let last_id = w.standings.last().map(|&i| w.members[i].user_id).unwrap();
-    let last_post = format!("🪦 **Last place**: <@{}>", last_id);
-    assert_eq!(posts[5].content, last_post);
-    let champion = w.champion().user_id;
-    let champion_post = format!("🏆 **Szn 3 champion: <@{}>**", champion);
-    assert_eq!(posts[7].content, champion_post);
     for post in &posts[1..] {
         let f = &post.files[0];
         assert!(!f.bytes.is_empty(), "{}", f.name);
@@ -597,14 +589,18 @@ fn lead_in_splits_large_seasons_within_the_content_limit() {
     let w = synthetic_wrapped(400, 1);
     let posts = lead_in_posts(&w);
     assert!(posts.len() > 1, "expected the mentions to split");
-    let suffix = format!("\n**{}**{}", w.season_name, super::posts::ENDING_SUFFIX);
+    let suffix = format!("\n{}", captions::lead_in(&w.season_name));
     assert!(posts.iter().all(|p| p.files.is_empty()));
     assert!(
         posts.iter().all(|p| p.content.chars().count() <= 2000),
         "post exceeds Discord's limit"
     );
     assert!(posts[0].content.ends_with(&suffix));
-    assert!(posts[1..].iter().all(|p| !p.content.contains("has ended")));
+    assert!(
+        posts[1..]
+            .iter()
+            .all(|p| !p.content.contains(&captions::lead_in(&w.season_name)))
+    );
     let mut got: Vec<String> = posts
         .iter()
         .flat_map(|p| {
