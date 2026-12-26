@@ -113,7 +113,7 @@ pub(crate) mod testing {
         };
         drop(conn);
         VoteFixture {
-            data: Data { db },
+            data: Data::new(db),
             period,
             posting,
             vote,

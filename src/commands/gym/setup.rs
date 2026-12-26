@@ -2,7 +2,6 @@ use super::Context;
 use crate::Error;
 use crate::db::gym::queries;
 use crate::util::time::{format_datetime, get_weekly_period_bounds_with_hour, parse_datetime};
-use chrono::Utc;
 use poise::serenity_prelude as serenity;
 
 /// Set up the gym tracker in this channel
@@ -67,7 +66,8 @@ pub async fn start(ctx: Context<'_>) -> Result<(), Error> {
             "Tracking is already active.".to_string()
         } else {
             // Create first period using this guild's rollover hour
-            let (start, end) = get_weekly_period_bounds_with_hour(config.rollover_hour);
+            let now = ctx.data().clock.now();
+            let (start, end) = get_weekly_period_bounds_with_hour(now, config.rollover_hour);
             let start_str = format_datetime(&start);
             let end_str = format_datetime(&end);
 
@@ -286,7 +286,7 @@ pub async fn period_info(ctx: Context<'_>) -> Result<(), Error> {
     };
 
     let end_time = parse_datetime(&period.end_time)?;
-    let now = Utc::now();
+    let now = ctx.data().clock.now();
     let diff = end_time - now;
 
     let time_str = if diff.num_seconds() <= 0 {
@@ -320,7 +320,7 @@ pub async fn set_period_end(
     let guild_id = ctx.guild_id().ok_or("Must be used in a guild")?.get();
 
     let resolved_time = if end_time.trim().eq_ignore_ascii_case("now") {
-        Utc::now().to_rfc3339()
+        ctx.data().clock.now().to_rfc3339()
     } else {
         parse_datetime(&end_time)
             .map_err(|_| "Invalid format. Use RFC3339 (e.g. 2024-01-08T00:00:00+00:00) or 'now'")?;

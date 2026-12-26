@@ -81,7 +81,7 @@ pub fn start_weekly_check_task(http: Arc<Http>, data: Arc<Data>) {
                     tokio::time::sleep(Duration::from_secs(3600)).await;
                 }
                 Some(end_time) => {
-                    let now = Utc::now();
+                    let now = data.clock.now();
                     if end_time > now {
                         let secs = (end_time - now).num_seconds().max(0) as u64;
                         tracing::info!(
@@ -103,7 +103,7 @@ pub fn start_weekly_check_task(http: Arc<Http>, data: Arc<Data>) {
 async fn check_and_rollover_periods(http: &Http, data: &Data) -> Result<(), Error> {
     tracing::debug!("Gym weekly check task running...");
 
-    let now = Utc::now();
+    let now = data.clock.now();
 
     let guilds_to_process = {
         let conn = data.db.conn();
@@ -141,7 +141,7 @@ pub async fn post_period_rollover(
     config: &GuildConfig,
     period: &crate::db::gym::models::Period,
 ) -> Result<(), Error> {
-    let io = HttpIo(http);
+    let io = HttpIo::new(http, data.clock);
     post_rollover(&io, &io, &data.db, config, |people, now| {
         rollover::rollover_period(&data.db, config, period, people, now, NextPeriod::default())
     })
@@ -201,9 +201,13 @@ mod tests {
             };
             let io = FixedVoteIo::new(yes, no);
             let http = Http::new("t");
-            post_rollover(&HttpIo(&http), &io, &fx.data.db, &config, |_, _| {
-                Ok(Vec::new())
-            })
+            post_rollover(
+                &HttpIo::new(&http, fx.data.clock),
+                &io,
+                &fx.data.db,
+                &config,
+                |_, _| Ok(Vec::new()),
+            )
             .await
             .unwrap();
             let conn = fx.data.db.conn();

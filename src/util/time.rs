@@ -1,12 +1,5 @@
 use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
 
-/// Returns the next Sunday at `rollover_hour` UTC.
-/// If today is Sunday and we haven't passed rollover_hour yet, returns today at that hour.
-/// Otherwise returns the following Sunday.
-pub fn get_period_end_time(rollover_hour: u32) -> DateTime<Utc> {
-    period_end_after(Utc::now(), rollover_hour)
-}
-
 /// The first Sunday at `rollover_hour` UTC strictly after `now`.
 pub fn period_end_after(now: DateTime<Utc>, rollover_hour: u32) -> DateTime<Utc> {
     let days_from_sunday = now.weekday().num_days_from_sunday() as i64;
@@ -36,8 +29,11 @@ pub fn get_period_start_time(end_time: &DateTime<Utc>) -> DateTime<Utc> {
 }
 
 /// Get the start and end times for the current weekly period using a configurable rollover hour.
-pub fn get_weekly_period_bounds_with_hour(rollover_hour: u32) -> (DateTime<Utc>, DateTime<Utc>) {
-    let end = get_period_end_time(rollover_hour);
+pub fn get_weekly_period_bounds_with_hour(
+    now: DateTime<Utc>,
+    rollover_hour: u32,
+) -> (DateTime<Utc>, DateTime<Utc>) {
+    let end = period_end_after(now, rollover_hour);
     let start = get_period_start_time(&end);
     (start, end)
 }

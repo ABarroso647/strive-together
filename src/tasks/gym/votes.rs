@@ -1,4 +1,3 @@
-use chrono::Utc;
 use poise::serenity_prelude::{self as serenity, ChannelId, Http, MessageId, ReactionType};
 use rusqlite::Connection;
 use std::collections::HashSet;
@@ -74,7 +73,7 @@ impl VoteIo for HttpIo<'_> {
         vote: &'a VoteRecord,
         voters: &'a [u64],
     ) -> Pin<Box<dyn Future<Output = Tally> + Send + 'a>> {
-        Box::pin(tally(self.0, vote, voters))
+        Box::pin(tally(self.http, vote, voters))
     }
 
     fn announce<'a>(
@@ -82,7 +81,7 @@ impl VoteIo for HttpIo<'_> {
         vote: &'a VoteRecord,
         reply: String,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
-        Box::pin(send_reply(self.0, vote, reply))
+        Box::pin(send_reply(self.http, vote, reply))
     }
 
     fn remove_user_reaction<'a>(
@@ -91,7 +90,7 @@ impl VoteIo for HttpIo<'_> {
         user_id: u64,
         emoji: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
-        let http = self.0;
+        let http = self.http;
         let emoji = emoji.to_string();
         Box::pin(async move {
             http.delete_reaction(
@@ -347,7 +346,7 @@ pub async fn handle_vote_reaction(
         return Ok(());
     };
     let bot_id = ctx.cache.current_user().id.get();
-    let io = HttpIo(&ctx.http);
+    let io = HttpIo::new(&ctx.http, data.clock);
     handle_vote_reaction_with(
         &data.db,
         bot_id,
@@ -398,8 +397,8 @@ pub(crate) async fn handle_vote_reaction_with(
     Ok(())
 }
 
-pub async fn close_vote(http: &Http, db: &Database, vote: &VoteRecord) -> Result<(), Error> {
-    close_vote_with(db, vote, &HttpIo(http)).await
+pub async fn close_vote(http: &Http, data: &Data, vote: &VoteRecord) -> Result<(), Error> {
+    close_vote_with(&data.db, vote, &HttpIo::new(http, data.clock)).await
 }
 
 pub(crate) async fn close_vote_with(
@@ -453,13 +452,13 @@ pub fn start_vote_check_task(http: Arc<Http>, data: Arc<Data>) {
     tokio::spawn(async move {
         time::sleep(Duration::from_secs(90)).await;
         loop {
-            if let Err(e) = close_expired_votes(&http, &data.db).await {
+            if let Err(e) = close_expired_votes(&http, &data).await {
                 tracing::error!("Vote check error: {}", e);
             }
             let next_end = queries::get_earliest_pending_vote_end(&data.db.conn())
                 .and_then(|s| parse_datetime(&s).ok());
             let secs = next_end.map_or(3600, |end| {
-                (end - Utc::now()).num_seconds().max(0) as u64 + 30
+                (end - data.clock.now()).num_seconds().max(0) as u64 + 30
             });
             tracing::debug!("Next vote check in {}s", secs);
             time::sleep(Duration::from_secs(secs)).await;
@@ -467,10 +466,10 @@ pub fn start_vote_check_task(http: Arc<Http>, data: Arc<Data>) {
     });
 }
 
-async fn close_expired_votes(http: &Http, db: &Database) -> Result<(), Error> {
-    let now = format_datetime(&Utc::now());
-    let votes = queries::get_expired_pending_votes(&db.conn(), &now)?;
-    close_all(db, votes.into_iter(), &HttpIo(http)).await;
+async fn close_expired_votes(http: &Http, data: &Data) -> Result<(), Error> {
+    let now = format_datetime(&data.clock.now());
+    let votes = queries::get_expired_pending_votes(&data.db.conn(), &now)?;
+    close_all(&data.db, votes.into_iter(), &HttpIo::new(http, data.clock)).await;
     Ok(())
 }
 

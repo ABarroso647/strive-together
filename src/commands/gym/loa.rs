@@ -46,7 +46,7 @@ pub async fn loa_request(ctx: poise::ApplicationContext<'_, Data, Error>) -> Res
     let Some(button) = io.await_click(&asked.prompt).await? else {
         return Ok(());
     };
-    let http = HttpIo(&ctx.serenity_context.http);
+    let http = HttpIo::new(&ctx.serenity_context.http, ctx.data.clock);
     command::answer(&http, &ctx.data.db, &asked, &button).await
 }
 
@@ -77,7 +77,7 @@ pub async fn loa_resolve(
         }
     };
 
-    close_vote(&ctx.serenity_context().http, &ctx.data().db, &loa).await?;
+    close_vote(&ctx.serenity_context().http, ctx.data(), &loa).await?;
 
     ctx.say("LOA vote resolved.").await?;
     Ok(())

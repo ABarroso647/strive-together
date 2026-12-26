@@ -39,7 +39,7 @@ async fn main() {
     tracing::info!("Database initialized at {}", db_path);
 
     // Create shared data for background tasks
-    let shared_data = Arc::new(Data { db: database });
+    let shared_data = Arc::new(Data::new(database));
     let framework_data = shared_data.clone();
 
     // Create framework
@@ -88,7 +88,7 @@ async fn main() {
                     .unwrap_or_else(|_| "data/gym_tracker.db".to_string());
                 let database = db::Database::new(&db_path).expect("Failed to open database");
 
-                Ok(Data { db: database })
+                Ok(Data::new(database))
             })
         })
         .build();

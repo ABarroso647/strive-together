@@ -55,7 +55,7 @@ impl Proof {
             .collect();
         let users = seeded.personas.iter().map(|p| p.user_id()).collect();
         let discord = FakeDiscord::start(seeded.guild_id, seeded.channel_id, members);
-        let data = Data { db: seeded.db };
+        let data = Data::new(seeded.db);
         let framework = poise::Framework::builder()
             .options(commands::options())
             .setup(move |_, _, _| Box::pin(async move { Ok(data) }))

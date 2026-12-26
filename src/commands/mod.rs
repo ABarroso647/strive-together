@@ -56,7 +56,7 @@ async fn handle_reaction(
                 reaction.message_id.get(),
                 user_id.get(),
                 emoji,
-                chrono::Utc::now(),
+                data.clock.now(),
             )?;
         } else if !added {
             reactions::remove(&conn, reaction.message_id.get(), user_id.get(), emoji)?;

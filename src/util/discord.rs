@@ -14,6 +14,7 @@ use crate::core::command::{self, Command, Ran};
 use crate::core::respond::{Avatars, ButtonStyle, Channel, Prompt, Respond, Visibility};
 use crate::core::{People, Person, Post};
 use crate::db::gym::models::MessageRef;
+use crate::util::clock::Clock;
 use crate::{Data, Error};
 
 const REFRESH_URLS: &str = "https://discord.com/api/v10/attachments/refresh-urls";
@@ -80,22 +81,31 @@ async fn refreshed_download(
 }
 
 /// Channel effects through the Discord HTTP API.
-pub struct HttpIo<'a>(pub &'a Http);
+pub struct HttpIo<'a> {
+    pub(crate) http: &'a Http,
+    clock: Clock,
+}
+
+impl<'a> HttpIo<'a> {
+    pub fn new(http: &'a Http, clock: Clock) -> Self {
+        Self { http, clock }
+    }
+}
 
 impl Channel for HttpIo<'_> {
     fn now(&self) -> DateTime<Utc> {
-        Utc::now()
+        self.clock.now()
     }
 
     async fn people(&self, guild_id: u64, user_ids: &[u64], avatars: Avatars) -> People {
         match avatars {
-            Avatars::Skip => fetch_people(self.0, guild_id, user_ids).await,
+            Avatars::Skip => fetch_people(self.http, guild_id, user_ids).await,
             Avatars::Download => {
                 let client = reqwest::Client::builder()
                     .timeout(Duration::from_secs(20))
                     .build()
                     .unwrap_or_else(|_| reqwest::Client::new());
-                fetch_people_with(self.0, guild_id, user_ids, Some(&client)).await
+                fetch_people_with(self.http, guild_id, user_ids, Some(&client)).await
             }
         }
     }
@@ -106,7 +116,7 @@ impl Channel for HttpIo<'_> {
             .timeout(Duration::from_secs(20))
             .build()
             .ok()?;
-        refreshed_download(self.0, &client, url)
+        refreshed_download(self.http, &client, url)
             .await
             .map_err(|e| tracing::warn!("hyped photo unavailable: {e}"))
             .ok()
@@ -118,7 +128,7 @@ impl Channel for HttpIo<'_> {
             message = message.add_file(CreateAttachment::bytes(file.bytes, file.name));
         }
         let sent = ChannelId::new(channel_id)
-            .send_message(self.0, message)
+            .send_message(self.http, message)
             .await?;
         Ok(MessageRef {
             channel_id,
@@ -127,7 +137,7 @@ impl Channel for HttpIo<'_> {
     }
 
     async fn react(&self, message: MessageRef, emoji: &str) -> Result<(), Error> {
-        self.0
+        self.http
             .create_reaction(
                 ChannelId::new(message.channel_id),
                 MessageId::new(message.message_id),
@@ -155,7 +165,7 @@ impl<'a> Interaction<'a> {
     pub async fn run(&self, command: Command) -> Result<Ran, Error> {
         let guild_id = self.ctx.guild_id().ok_or("Must be used in a guild")?.get();
         let channel_id = self.ctx.channel_id().get();
-        let http = HttpIo(self.ctx.http());
+        let http = HttpIo::new(self.ctx.http(), self.ctx.data().clock);
         let user_id = self.ctx.author().id.get();
         command::run(
             self,
