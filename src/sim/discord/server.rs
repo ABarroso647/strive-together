@@ -177,6 +177,7 @@ async fn rest_connection(stream: TcpStream, state: Arc<Mutex<State>>) -> std::io
                     path: path.clone(),
                     status: served.0,
                 });
+                state.charge(served.1.len());
                 served
             };
             write
@@ -191,7 +192,7 @@ async fn rest_connection(stream: TcpStream, state: Arc<Mutex<State>>) -> std::io
                 files: Vec::new(),
             }),
         };
-        let (status, json) = {
+        let (status, text) = {
             let mut state = state.lock().unwrap();
             let reply = body.and_then(|body| state.handle(&method, &path, &query, body));
             let (status, json) = match reply {
@@ -207,9 +208,10 @@ async fn rest_connection(stream: TcpStream, state: Arc<Mutex<State>>) -> std::io
                 path: path.clone(),
                 status,
             });
-            (status, json)
+            let text = json.map(|v| v.to_string()).unwrap_or_default();
+            state.charge(raw.len() + text.len());
+            (status, text)
         };
-        let text = json.map(|v| v.to_string()).unwrap_or_default();
         write
             .write_all(&response(status, "application/json", text.as_bytes()))
             .await?;

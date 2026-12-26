@@ -503,6 +503,50 @@ async fn interactions_must_be_answered_and_deferrals_filled() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn network_work_before_the_answer_counts_against_the_3_seconds() {
+    let slow = Latency {
+        per_call: Duration::from_millis(500),
+        per_mib: Duration::from_secs(1),
+    };
+    // (latency, REST calls before answering, MiB uploaded before answering, accepted)
+    let cases = [
+        (DEFAULT_LATENCY, 29, 0, true),
+        (DEFAULT_LATENCY, 31, 0, false),
+        (DEFAULT_LATENCY, 9, 19, true),
+        (DEFAULT_LATENCY, 11, 19, false),
+        (slow, 5, 0, true),
+        (slow, 7, 0, false),
+        (slow, 0, 3, false),
+    ];
+    for (latency, calls, mib, accepted) in cases {
+        let (fake, http) = hosted(Guild { latency, ..guild() }).await;
+        let token = fake.gym(MEMBER, json!([]));
+        if mib > 0 {
+            let file = CreateAttachment::bytes(vec![7u8; mib * MIB - 4096], "photo.png");
+            channel()
+                .send_message(&http, CreateMessage::new().add_file(file))
+                .await
+                .unwrap();
+        }
+        for _ in 0..calls {
+            http.get_channel(channel()).await.unwrap();
+        }
+        let answer = respond(
+            &http,
+            &token,
+            json!({ "type": 4, "data": { "content": "hi" } }),
+        );
+        let case = format!("{calls} calls, {mib} MiB");
+        if accepted {
+            answer.await.unwrap();
+            assert!(fake.violations().is_empty(), "{case}");
+        } else {
+            rejected(&fake, answer.await, "404 Unknown interaction");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn interactions_must_be_acknowledged_within_3_seconds() {
     let (fake, http) = fake(permissions::BOT).await;
     let ignored = fake.gym(MEMBER, json!([]));

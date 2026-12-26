@@ -57,6 +57,28 @@ pub mod permissions {
     pub const BOT: u64 = MEMBER | MANAGE_MESSAGES;
 }
 
+/// Virtual time each call to Discord costs the bot. Every REST call and CDN download made while an
+/// interaction waits for its answer counts against that interaction's 3 s window, as real network
+/// round trips do.
+#[derive(Debug, Clone, Copy)]
+pub struct Latency {
+    pub per_call: Duration,
+    /// Transfer time per MiB sent or received.
+    pub per_mib: Duration,
+}
+
+/// Around 100 ms a round trip and 10 MiB/s.
+pub const DEFAULT_LATENCY: Latency = Latency {
+    per_call: Duration::from_millis(100),
+    per_mib: Duration::from_millis(100),
+};
+
+impl Latency {
+    pub fn cost(&self, bytes: usize) -> Duration {
+        self.per_call + self.per_mib.mul_f64(bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
 /// Upload limits in bytes; boosted servers raise them.
 #[derive(Debug, Clone, Copy)]
 pub struct Uploads {
@@ -74,6 +96,7 @@ pub struct Guild {
     pub members: BTreeMap<u64, Member>,
     pub bot_permissions: u64,
     pub uploads: Uploads,
+    pub latency: Latency,
     /// (channel, message) ids of messages that already exist.
     pub history: Vec<(u64, u64)>,
 }
@@ -88,6 +111,7 @@ impl Guild {
             members,
             bot_permissions: permissions::BOT,
             uploads: DEFAULT_UPLOADS,
+            latency: DEFAULT_LATENCY,
             history: Vec::new(),
         }
     }
@@ -171,6 +195,8 @@ struct Interaction {
     channel: u64,
     kind: Kind,
     created: Instant,
+    /// Network time the bot spent while this interaction waited for its answer.
+    spent: Duration,
     acked: bool,
     deferred: Option<bool>,
     original: Option<u64>,
@@ -336,6 +362,14 @@ impl State {
             .any(|c| c == id)
             .then_some(id)
             .ok_or(UNKNOWN_CHANNEL)
+    }
+
+    /// Charges a call that moved `bytes` to every interaction still waiting for its answer.
+    pub(crate) fn charge(&mut self, bytes: usize) {
+        let cost = self.guild.latency.cost(bytes);
+        for waiting in self.interactions.values_mut().filter(|i| !i.acked) {
+            waiting.spent += cost;
+        }
     }
 
     fn reject(&mut self, method: &str, path: &str, (status, reason): Rejection) {
@@ -986,7 +1020,7 @@ impl State {
         if interaction.acked {
             return Err((400, "Interaction has already been acknowledged"));
         }
-        if interaction.created.elapsed() > ACK_DEADLINE {
+        if interaction.created.elapsed() + interaction.spent > ACK_DEADLINE {
             return Err((404, "Unknown interaction"));
         }
         let (kind, user, message, channel) = (
@@ -1265,6 +1299,7 @@ impl FakeDiscord {
                 channel,
                 kind,
                 created: Instant::now(),
+                spent: Duration::ZERO,
                 acked: false,
                 deferred: None,
                 original: None,
