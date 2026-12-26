@@ -55,19 +55,30 @@ const PODIUM_FINAL_HOLD: u16 = 30;
 pub const MAX_GIF_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
-struct Style(f64, bool, &'static str, &'static str);
+enum Weight {
+    Normal,
+    Bold,
+}
+
+#[derive(Clone, Copy)]
+struct Style {
+    size: f64,
+    weight: Weight,
+    fill: &'static str,
+    anchor: &'static str,
+}
 
 /// Text styles: `t` normal, `b` bold, `m` middle, `bm` bold middle, `e` end, `be` bold end.
 macro_rules! styles {
-    ($($name:ident($bold:expr, $anchor:expr)),* $(,)?) => {
+    ($($name:ident($weight:ident, $anchor:expr)),* $(,)?) => {
         $(const fn $name(size: f64, fill: &'static str) -> Style {
-            Style(size, $bold, fill, $anchor)
+            Style { size, weight: Weight::$weight, fill, anchor: $anchor }
         })*
     };
 }
 styles! {
-    t(false, "start"), b(true, "start"), mid(false, "middle"),
-    bm(true, "middle"), e(false, "end"), be(true, "end"),
+    t(Normal, "start"), b(Bold, "start"), mid(Normal, "middle"),
+    bm(Bold, "middle"), e(Normal, "end"), be(Bold, "end"),
 }
 
 /// Small SVG builder shared by every wrapped image.
@@ -90,8 +101,17 @@ impl Svg {
     }
     fn text(&mut self, x: f64, y: f64, text: impl AsRef<str>, st: Style) {
         let body = escape_svg(text.as_ref());
-        let weight = if st.1 { "bold" } else { "normal" };
-        write!(self.0, r#"<text x="{x}" y="{y}" font-family="{FONT}" font-size="{}" font-weight="{weight}" fill="{}" text-anchor="{}">{body}</text>"#, st.0, st.2, st.3).unwrap();
+        let Style {
+            size,
+            weight,
+            fill,
+            anchor,
+        } = st;
+        let weight = match weight {
+            Weight::Normal => "normal",
+            Weight::Bold => "bold",
+        };
+        write!(self.0, r#"<text x="{x}" y="{y}" font-family="{FONT}" font-size="{size}" font-weight="{weight}" fill="{fill}" text-anchor="{anchor}">{body}</text>"#).unwrap();
     }
     fn rect(&mut self, x: f64, y: f64, w: f64, h: f64, rx: f64, fill: &str) {
         write!(self.0, r#"<rect x="{x:.1}" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="{rx:.1}" fill="{fill}"/>"#).unwrap();

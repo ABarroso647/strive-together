@@ -376,36 +376,59 @@ fn member(
     }
 }
 
+/// Totals that rank members, for the whole season or up to a week of the race.
+#[derive(Clone, Copy, Default)]
+struct Totals {
+    goals: u32,
+    loa_weeks: u32,
+    workouts: u32,
+}
+
+/// One member's place in the standings order.
+struct Rank<'a> {
+    totals: Totals,
+    name: &'a str,
+    user_id: u64,
+}
+
+impl<'a> Rank<'a> {
+    fn of(member: &'a Member, totals: Totals) -> Self {
+        Self {
+            totals,
+            name: &member.name,
+            user_id: member.user_id,
+        }
+    }
+}
+
 fn race(members: &[Member], week_count: usize) -> Vec<RaceWeek> {
-    let mut cumulative = vec![(0u32, 0u32, 0u32); members.len()];
+    let mut cumulative = vec![Totals::default(); members.len()];
     (0..week_count)
         .map(|wi| {
             for (m, acc) in members.iter().zip(cumulative.iter_mut()) {
                 if let Some(week) = m.weeks[wi] {
                     match week.outcome {
-                        GoalOutcome::Met => acc.0 += 1,
-                        GoalOutcome::Loa => acc.1 += 1,
+                        GoalOutcome::Met => acc.goals += 1,
+                        GoalOutcome::Loa => acc.loa_weeks += 1,
                         GoalOutcome::Missed => {}
                     }
-                    acc.2 += week.count;
+                    acc.workouts += week.count;
                 }
             }
-            let mut rows: Vec<RaceRow> = (0..members.len())
-                .map(|member| {
-                    let (goals, loa_weeks, total) = cumulative[member];
-                    RaceRow {
-                        member,
-                        goals,
-                        loa_weeks,
-                        total,
-                    }
+            let mut rows: Vec<RaceRow> = cumulative
+                .iter()
+                .enumerate()
+                .map(|(member, totals)| RaceRow {
+                    member,
+                    goals: totals.goals,
+                    loa_weeks: totals.loa_weeks,
+                    total: totals.workouts,
                 })
                 .collect();
             rows.sort_by(|a, b| {
-                let (am, bm) = (&members[a.member], &members[b.member]);
                 compare_rank(
-                    (a.goals, a.loa_weeks, a.total, &am.name, am.user_id),
-                    (b.goals, b.loa_weeks, b.total, &bm.name, bm.user_id),
+                    Rank::of(&members[a.member], cumulative[a.member]),
+                    Rank::of(&members[b.member], cumulative[b.member]),
                 )
             });
             RaceWeek { rows }
@@ -415,18 +438,22 @@ fn race(members: &[Member], week_count: usize) -> Vec<RaceWeek> {
 
 /// Standings order: goals met, then fewer LOA weeks, then more workouts, then name.
 fn compare_members(a: &Member, b: &Member) -> Ordering {
-    compare_rank(
-        (a.met, a.loa_weeks, a.total, &a.name, a.user_id),
-        (b.met, b.loa_weeks, b.total, &b.name, b.user_id),
-    )
+    let totals = |m: &Member| Totals {
+        goals: m.met,
+        loa_weeks: m.loa_weeks,
+        workouts: m.total,
+    };
+    compare_rank(Rank::of(a, totals(a)), Rank::of(b, totals(b)))
 }
 
-fn compare_rank(a: (u32, u32, u32, &str, u64), b: (u32, u32, u32, &str, u64)) -> Ordering {
-    b.0.cmp(&a.0)
-        .then(a.1.cmp(&b.1))
-        .then(b.2.cmp(&a.2))
-        .then_with(|| a.3.cmp(b.3))
-        .then(a.4.cmp(&b.4))
+fn compare_rank(a: Rank, b: Rank) -> Ordering {
+    b.totals
+        .goals
+        .cmp(&a.totals.goals)
+        .then(a.totals.loa_weeks.cmp(&b.totals.loa_weeks))
+        .then(b.totals.workouts.cmp(&a.totals.workouts))
+        .then_with(|| a.name.cmp(b.name))
+        .then(a.user_id.cmp(&b.user_id))
 }
 
 fn headline(
