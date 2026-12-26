@@ -290,6 +290,53 @@ fn wrapped_stats_cases() {
 }
 
 #[test]
+fn race_champion_label_clears_the_week_watermark_on_the_final_frame() {
+    fn texts(group: &usvg::Group, out: &mut Vec<(String, usvg::Rect)>) {
+        for node in group.children() {
+            match node {
+                usvg::Node::Group(group) => texts(group, out),
+                usvg::Node::Text(text) => {
+                    let body: String = text.chunks().iter().map(|c| c.text()).collect();
+                    out.push((body, text.abs_bounding_box()));
+                }
+                _ => {}
+            }
+        }
+    }
+    for weeks in [1, 9, 18, 52] {
+        let schedule = vec!["M4"; weeks].join(" ");
+        let w = season(&["Alpha", "Bravo"], &[&schedule, &schedule]);
+        let (rw, rh) = images::race_size(&w);
+        let last = images::RaceFrame::Confetti { progress: 1.0 };
+        let svg = images::race_frame_svg(&w, &last, rw, rh);
+        let tree = usvg::Tree::from_str(&svg, &crate::images::svg_options()).unwrap();
+        let mut boxes = Vec::new();
+        texts(tree.root(), &mut boxes);
+        let find = |body: &str| {
+            boxes
+                .iter()
+                .find(|(text, _)| text == body)
+                .unwrap_or_else(|| panic!("{body} missing on the final race frame"))
+                .1
+        };
+        let (label, mark) = (find("Champion!"), find(&format!("W{weeks}")));
+        let apart = label.bottom() <= mark.top()
+            || mark.bottom() <= label.top()
+            || label.right() <= mark.left()
+            || mark.right() <= label.left();
+        assert!(
+            apart,
+            "W{weeks}: label {label:?} overlaps watermark {mark:?}"
+        );
+        // Still inside the card and above the first standings row (its highlight starts at y=94).
+        assert!(
+            label.right() <= rw as f32 && label.bottom() <= 94.0,
+            "{label:?}"
+        );
+    }
+}
+
+#[test]
 fn most_hyped_is_the_season_post_with_most_fires() {
     let s = small_season(2, &["A", "B", "C"]);
     s.weeks(1, &wks("M4 M4"));

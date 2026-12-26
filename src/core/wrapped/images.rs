@@ -658,7 +658,8 @@ pub(super) fn race_frame_svg(w: &Wrapped, frame: &RaceFrame, out_w: u32, out_h: 
     s.text(190.0, 74.0, RANK_NOTE, t(10.5, MUTED));
     s.text(wf - 18.0, 56.0, format!("W{}", wi + 1), be(38.0, LINE));
     if confetti.is_some() {
-        s.text(wf - 18.0, 32.0, "Champion!", be(14.0, GOLD));
+        // Caption under the week watermark, clear of it and above the first row.
+        s.text(wf - 18.0, 80.0, "Champion!", be(14.0, GOLD));
         let (w, h, y) = (wf - 16.0, row_h - 4.0, top + 2.0);
         s.raw(format!(r##"<rect x="8" y="{y:.1}" width="{w:.1}" height="{h:.1}" rx="8" fill="{GOLD}" fill-opacity="0.13" stroke="{GOLD}" stroke-width="1.5"/>"##));
     }
