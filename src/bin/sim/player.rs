@@ -88,7 +88,7 @@ fn lead(step: &Step, viewer: &str, bot_name: &str) -> (u64, Option<Pending>) {
         Step::Clock(_) | Step::Command(_) | Step::Prompt { .. } | Step::Click { .. } => (0, None),
         Step::Reaction { .. } => (500, None),
         Step::Reply { invoked, reply } => match (invoked, reply) {
-            (Some(inv), reply) if inv.defers() => {
+            (Some(inv), reply) if inv.deferred.is_some() => {
                 let delay = if matches!(reply, Reply::Post { .. }) {
                     2500
                 } else {
@@ -98,12 +98,14 @@ fn lead(step: &Step, viewer: &str, bot_name: &str) -> (u64, Option<Pending>) {
                     delay,
                     Some(Pending::Thinking {
                         invoked: inv.clone(),
-                        audience: reply.audience(),
+                        audience: inv.deferred.clone().unwrap_or_else(|| reply.audience()),
                     }),
                 )
             }
             (Some(_), _) => (400, None),
-            (None, Reply::Ephemeral { .. } | Reply::Prompt { .. }) => (400, None),
+            (None, Reply::Ephemeral { .. } | Reply::Prompt { .. } | Reply::NoResponse { .. }) => {
+                (400, None)
+            }
             (None, Reply::Post { author, post, .. }) => match author {
                 Author::Bot => (
                     if post.files.is_empty() { 1200 } else { 2000 },
@@ -131,7 +133,10 @@ fn gap(step: &Step, viewer: &str) -> u64 {
 mod tests {
     use super::*;
     use crate::feed::Audience;
-    use crate::fixture::{bot_post, command, ephemeral, feed, files, player, reaction};
+    use crate::fixture::{
+        bot_post, command, deferred_command, ephemeral, feed, files, player, reaction,
+    };
+    use gym_tracker_bot::core::respond::Visibility;
 
     fn tag(pending: &Option<Pending>) -> String {
         match pending {
@@ -156,7 +161,7 @@ mod tests {
         let t0 = Instant::now();
         let mut f = feed();
         let events = [
-            command("Adam", "/gym season end"),
+            deferred_command("Adam", "/gym season end", Visibility::Public),
             bot_post(1, "ended", Vec::new()),
             bot_post(2, "w", files(1)),
         ];
@@ -180,15 +185,27 @@ mod tests {
         let mut nf = feed();
         let mut np = player(
             &[
-                command("Adam", "/gym log push"),
+                deferred_command("Adam", "/gym log push", Visibility::Ephemeral),
                 bot_post(1, "logged", Vec::new()),
             ],
             1.0,
         );
         np.tick(t0, &mut nf, "Adam");
-        assert_eq!(snap(&nf), (0, "none".into()));
-        np.tick(t0 + Duration::from_millis(400), &mut nf, "Adam");
+        assert_eq!(snap(&nf), (0, "thinking:Adam".into()));
+        np.tick(t0 + Duration::from_millis(2500), &mut nf, "Adam");
         assert_eq!(snap(&nf), (1, "none".into()));
+        let mut plain = feed();
+        let mut pp = player(
+            &[
+                command("Adam", "/gym season end"),
+                bot_post(1, "logged", Vec::new()),
+            ],
+            1.0,
+        );
+        pp.tick(t0, &mut plain, "Adam");
+        assert_eq!(snap(&plain), (0, "none".into()));
+        pp.tick(t0 + Duration::from_millis(400), &mut plain, "Adam");
+        assert_eq!(snap(&plain), (1, "none".into()));
         let hidden = [
             command("Jess", "/gym goal view"),
             ephemeral("Jess", "goal"),
@@ -198,7 +215,7 @@ mod tests {
         player(&hidden, 1.0).tick(t0, &mut hf, "Adam");
         assert_eq!(tag(&hf.pending), "typing:Test Bot");
         let denied = [
-            command("Jess", "/gym season end"),
+            deferred_command("Jess", "/gym season end", Visibility::Ephemeral),
             ephemeral("Jess", "denied"),
         ];
         let mut d = feed();

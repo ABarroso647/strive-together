@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use chrono::{DateTime, Duration, Utc};
 use gym_tracker_bot::core::Post;
-use gym_tracker_bot::core::respond::Button;
+use gym_tracker_bot::core::respond::{Button, Visibility};
 use gym_tracker_bot::sim::{Author, Event};
 use petname::{Generator, Petnames};
 use rand::SeedableRng;
@@ -60,15 +61,45 @@ fn initials(name: &str) -> String {
         .collect()
 }
 
-const SUBCOMMAND_GROUPS: [&str; 7] = ["season", "loa", "goal", "group", "types", "user", "config"];
+struct CommandNode {
+    name: String,
+    subcommands: Vec<CommandNode>,
+}
+
+static COMMANDS: LazyLock<Vec<CommandNode>> = LazyLock::new(|| {
+    fn walk(
+        command: &poise::Command<gym_tracker_bot::Data, gym_tracker_bot::Error>,
+    ) -> CommandNode {
+        CommandNode {
+            name: command.name.clone(),
+            subcommands: command.subcommands.iter().map(walk).collect(),
+        }
+    }
+    gym_tracker_bot::commands::commands()
+        .iter()
+        .map(walk)
+        .collect()
+});
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Invocation {
     pub user: String,
     pub line: String,
+    pub deferred: Option<Audience>,
 }
 
 impl Invocation {
+    fn from_event(user: &str, line: &str, deferred: Option<Visibility>) -> Self {
+        Self {
+            user: user.to_string(),
+            line: line.to_string(),
+            deferred: deferred.map(|visibility| match visibility {
+                Visibility::Public => Audience::Everyone,
+                Visibility::Ephemeral => Audience::Only(user.to_string()),
+            }),
+        }
+    }
+
     pub fn command(&self) -> String {
         let tokens: Vec<&str> = self
             .line
@@ -76,21 +107,28 @@ impl Invocation {
             .trim_start_matches('/')
             .split_whitespace()
             .collect();
-        let take = match tokens.as_slice() {
-            ["gym", group, _, ..] if SUBCOMMAND_GROUPS.contains(group) => 3,
-            ["gym", _, ..] => 2,
-            [] => 0,
-            _ => 1,
+        let Some(first) = tokens.first() else {
+            return String::new();
         };
-        tokens[..take.min(tokens.len())].join(" ")
-    }
-
-    pub fn defers(&self) -> bool {
-        let mut parts = self.line.split_whitespace();
-        matches!(
-            (parts.next(), parts.next(), parts.next()),
-            (Some("/gym"), Some("season"), Some("new" | "end"))
-        )
+        let Some(mut node) = COMMANDS.iter().find(|node| node.name == *first) else {
+            return (*first).to_string();
+        };
+        let mut take = 1;
+        if let Some(token) = tokens.get(1) {
+            let Some(sub) = node.subcommands.iter().find(|sub| sub.name == *token) else {
+                return tokens[..2].join(" ");
+            };
+            node = sub;
+            take = 2;
+            while let Some(next) = tokens.get(take) {
+                let Some(sub) = node.subcommands.iter().find(|sub| sub.name == *next) else {
+                    break;
+                };
+                node = sub;
+                take += 1;
+            }
+        }
+        tokens[..take].join(" ")
     }
 }
 
@@ -105,6 +143,9 @@ pub enum Reply {
         user: String,
         text: String,
     },
+    NoResponse {
+        user: String,
+    },
     Prompt {
         id: usize,
         user: String,
@@ -117,9 +158,9 @@ impl Reply {
     pub fn audience(&self) -> Audience {
         match self {
             Reply::Post { .. } => Audience::Everyone,
-            Reply::Ephemeral { user, .. } | Reply::Prompt { user, .. } => {
-                Audience::Only(user.clone())
-            }
+            Reply::Ephemeral { user, .. }
+            | Reply::Prompt { user, .. }
+            | Reply::NoResponse { user } => Audience::Only(user.clone()),
         }
     }
 }
@@ -171,6 +212,7 @@ fn reply(event: &Event) -> Option<Reply> {
             user: user.clone(),
             text: text.clone(),
         }),
+        Event::NoResponse { user } => Some(Reply::NoResponse { user: user.clone() }),
         Event::Prompt {
             id,
             user,
@@ -192,11 +234,12 @@ pub fn steps(events: &[Event]) -> Vec<Step> {
     while i < events.len() {
         let mut advance = 1;
         let step = match &events[i] {
-            Event::Command { user, line } => {
-                let invocation = Invocation {
-                    user: user.clone(),
-                    line: line.clone(),
-                };
+            Event::Command {
+                user,
+                line,
+                deferred,
+            } => {
+                let invocation = Invocation::from_event(user, line, *deferred);
                 let paired = events
                     .get(i + 1)
                     .and_then(|next| match next {
@@ -205,13 +248,16 @@ pub fn steps(events: &[Event]) -> Vec<Step> {
                             ..
                         }
                         | Event::Ephemeral { .. }
+                        | Event::NoResponse { .. }
                         | Event::Prompt { .. } => reply(next),
                         _ => None,
                     })
                     .filter(|r| {
                         !matches!(
                             r,
-                            Reply::Ephemeral { user, .. } | Reply::Prompt { user, .. }
+                            Reply::Ephemeral { user, .. }
+                                | Reply::Prompt { user, .. }
+                                | Reply::NoResponse { user }
                                 if *user != invocation.user
                         )
                     });
@@ -226,10 +272,12 @@ pub fn steps(events: &[Event]) -> Vec<Step> {
                     None => Step::Command(invocation),
                 }
             }
-            Event::Post { .. } | Event::Ephemeral { .. } => Step::Reply {
-                invoked: None,
-                reply: reply(&events[i]).unwrap(),
-            },
+            Event::Post { .. } | Event::Ephemeral { .. } | Event::NoResponse { .. } => {
+                Step::Reply {
+                    invoked: None,
+                    reply: reply(&events[i]).unwrap(),
+                }
+            }
             Event::Prompt {
                 id,
                 user,
@@ -299,7 +347,7 @@ impl Entry {
         matches!(
             self.body,
             Body::Reply {
-                reply: Reply::Ephemeral { .. } | Reply::Prompt { .. },
+                reply: Reply::Ephemeral { .. } | Reply::Prompt { .. } | Reply::NoResponse { .. },
                 ..
             }
         )
@@ -486,30 +534,60 @@ pub fn starts_group(previous: Option<&Entry>, entry: &Entry) -> bool {
         || previous.author().is_none()
         || previous.author() != entry.author()
         || entry.at - previous.at > Duration::minutes(7)
-        || entry.at.date_naive() != previous.at.date_naive()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fixture::{
-        apply, at, bot_post, clock, command, command_entry, ephemeral, ephemeral_entry,
-        ephemeral_reply, feed_with, post, post_event, post_reply, reaction, reply_entry,
+        apply, at, bot_post, clock, command, command_entry, deferred_command, ephemeral,
+        ephemeral_entry, ephemeral_reply, feed_with, no_response, post, post_event, post_reply,
+        reaction, reply_entry,
     };
 
     #[test]
     fn pairing_reactions_and_grouping() {
-        for (line, defers) in [
-            ("/gym season end", true),
-            ("/gym season list", false),
-            ("/gym log push image:x.png", false),
+        for (line, deferred, audience) in [
+            (
+                "/gym season end",
+                Some(Visibility::Public),
+                Some(Audience::Everyone),
+            ),
+            (
+                "/gym log push image:x.png",
+                Some(Visibility::Ephemeral),
+                Some(Audience::Only("Adam".into())),
+            ),
+            ("/gym season list", None, None),
         ] {
-            let got = steps(&[command("Adam", line), bot_post(1, "reply", Vec::new())]);
+            let invoke = match deferred {
+                Some(visibility) => deferred_command("Adam", line, visibility),
+                None => command("Adam", line),
+            };
+            let got = steps(&[invoke, bot_post(1, "reply", Vec::new())]);
             assert!(
-                matches!(&got[..], [Step::Reply { invoked: Some(i), .. }] if i.defers() == defers),
+                matches!(&got[..], [Step::Reply { invoked: Some(i), .. }] if i.deferred == audience),
                 "{line}"
             );
         }
+        let got = steps(&[command("Adam", "/gym season end"), no_response("Adam")]);
+        assert!(
+            matches!(
+                &got[..],
+                [Step::Reply {
+                    invoked: Some(invoked),
+                    reply: Reply::NoResponse { user },
+                }] if invoked.user == "Adam" && user == "Adam"
+            ),
+            "{got:?}"
+        );
+        assert_eq!(
+            Reply::NoResponse {
+                user: "Adam".into()
+            }
+            .audience(),
+            Audience::Only("Adam".into())
+        );
         let got = steps(&[command("A", "/gym season new"), ephemeral("Jess", "wrong")]);
         assert!(matches!(
             &got[..],
@@ -531,6 +609,7 @@ mod tests {
             let invocation = Invocation {
                 user: "Adam".into(),
                 line: line.into(),
+                deferred: None,
             };
             assert_eq!(invocation.command(), command, "{line}");
         }

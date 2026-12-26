@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use chrono::{DateTime, TimeZone, Utc};
-use gym_tracker_bot::core::respond::Button;
+use gym_tracker_bot::core::respond::{Button, Visibility};
 use gym_tracker_bot::core::{File, Post};
 use gym_tracker_bot::sim::{Author, Driver, Event};
 use image::codecs::gif::{GifEncoder, Repeat};
@@ -37,7 +37,20 @@ pub fn command(user: &str, line: &str) -> Event {
     Event::Command {
         user: user.into(),
         line: line.into(),
+        deferred: None,
     }
+}
+
+pub fn deferred_command(user: &str, line: &str, visibility: Visibility) -> Event {
+    Event::Command {
+        user: user.into(),
+        line: line.into(),
+        deferred: Some(visibility),
+    }
+}
+
+pub fn no_response(user: &str) -> Event {
+    Event::NoResponse { user: user.into() }
 }
 
 pub fn ephemeral(user: &str, text: &str) -> Event {
@@ -110,6 +123,7 @@ pub fn invocation(line: &str) -> Invocation {
     Invocation {
         user: "Adam".into(),
         line: line.into(),
+        deferred: None,
     }
 }
 
@@ -314,7 +328,11 @@ impl Fixture {
         let now = now();
         let history = vec![
             Event::Clock(now),
-            command("Adam", "/gym season end include_current_week:false"),
+            deferred_command(
+                "Adam",
+                "/gym season end include_current_week:false",
+                Visibility::Public,
+            ),
             bot_post(
                 1,
                 "**Szn 3** has ended. Congrats <@3>, here's the wrapped 👇",
@@ -365,7 +383,12 @@ impl Driver for Fixture {
         } else {
             ephemeral(user, &format!("Unknown command `{line}`"))
         };
-        let events = vec![command(user, line), reply];
+        let ran = if line == "/gym season end" {
+            deferred_command(user, line, Visibility::Public)
+        } else {
+            command(user, line)
+        };
+        let events = vec![ran, reply];
         self.history.extend(events.iter().cloned());
         events
     }

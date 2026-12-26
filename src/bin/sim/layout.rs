@@ -208,78 +208,81 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Layout {
                 });
             }
             Body::Reply { invoked, reply } => {
-                let (actor, content, files, kind, first, highlight) = match reply {
-                    Reply::Post { id, author, post } => (
-                        match author {
+                let at = Some(entry.at);
+                let invoked = invoked.as_ref();
+                match reply {
+                    Reply::Post { id, author, post } => out.message(Message {
+                        first: new_day || starts_group(previous, entry),
+                        invoked,
+                        actor: match author {
                             Author::Bot => Actor::Bot,
                             Author::User(name) => Actor::User(name),
                         },
-                        markdown::render(
+                        at,
+                        content: markdown::render(
                             &post.content,
                             palette::fg(palette::TEXT),
                             ctx.resolve,
                             feed.clock,
                             ctx.tz,
                         ),
-                        post.files
+                        files: post
+                            .files
                             .iter()
                             .enumerate()
                             .map(|(i, file)| ((*id, i), file))
                             .collect(),
-                        Kind::Post {
+                        kind: Kind::Post {
                             id: *id,
                             reactions: feed.reactions_on(*id),
                         },
-                        new_day || starts_group(previous, entry),
-                        mentions_viewer(&post.content, ctx),
-                    ),
-                    Reply::Prompt { text, buttons, .. } => (
-                        Actor::Bot,
-                        markdown::render(
+                        highlight: mentions_viewer(&post.content, ctx),
+                    }),
+                    Reply::Prompt { text, buttons, .. } => out.message(Message {
+                        first: true,
+                        invoked,
+                        actor: Actor::Bot,
+                        at,
+                        content: markdown::render(
                             text,
                             palette::fg(palette::TEXT),
                             ctx.resolve,
                             feed.clock,
                             ctx.tz,
                         ),
-                        Vec::new(),
-                        Kind::Prompt { buttons },
-                        true,
-                        false,
-                    ),
-                    Reply::Ephemeral { text, .. } if text == NO_RESPONSE => (
-                        Actor::Bot,
-                        vec![Line::from(palette::span(text.clone(), palette::muted())).into()],
-                        Vec::new(),
-                        Kind::Notice,
-                        true,
-                        false,
-                    ),
-                    Reply::Ephemeral { text, .. } => (
-                        Actor::Bot,
-                        markdown::render(
+                        files: Vec::new(),
+                        kind: Kind::Prompt { buttons },
+                        highlight: false,
+                    }),
+                    Reply::Ephemeral { text, .. } => out.message(Message {
+                        first: true,
+                        invoked,
+                        actor: Actor::Bot,
+                        at,
+                        content: markdown::render(
                             text,
                             palette::fg(palette::TEXT),
                             ctx.resolve,
                             feed.clock,
                             ctx.tz,
                         ),
-                        Vec::new(),
-                        Kind::Ephemeral,
-                        true,
-                        false,
-                    ),
-                };
-                out.message(Message {
-                    first,
-                    invoked: invoked.as_ref(),
-                    actor,
-                    at: Some(entry.at),
-                    content,
-                    files,
-                    kind,
-                    highlight,
-                });
+                        files: Vec::new(),
+                        kind: Kind::Ephemeral,
+                        highlight: false,
+                    }),
+                    Reply::NoResponse { .. } => out.message(Message {
+                        first: true,
+                        invoked,
+                        actor: Actor::Bot,
+                        at,
+                        content: vec![
+                            Line::from(palette::span(NO_RESPONSE, palette::muted())).into(),
+                        ],
+                        files: Vec::new(),
+                        kind: Kind::Notice,
+                        highlight: false,
+                    }),
+                }
             }
         }
         previous = Some(entry);
@@ -799,6 +802,10 @@ mod tests {
             ("/gym log push image:bench.png", "gym log"),
             ("/gym log_past pull 2", "gym log_past"),
             ("/gym dispute #3", "gym dispute"),
+            ("/gym type add cardio gym", "gym type add"),
+            ("/gym config rollover 2", "gym config rollover"),
+            ("/gym unregistered arg", "gym unregistered"),
+            ("/gym", "gym"),
             ("/dance now", "dance"),
         ] {
             assert_eq!(invocation(text).command(), want, "{text}");
@@ -877,7 +884,7 @@ mod tests {
             .find_map(|block| match block {
                 Block::Text(line)
                     if line.to_string().contains("Tester Bot")
-                        && line.to_string().contains("APP") =>
+                        && line.to_string().contains(APP_LABEL) =>
                 {
                     Some(line)
                 }
@@ -902,7 +909,8 @@ mod tests {
             (letters.style.fg, letters.style.bg),
             (Some(palette::WHITE), Some(fake))
         );
-        let badge = span(" APP ");
+        let badge_text = format!(" {APP_LABEL} ");
+        let badge = span(&badge_text);
         assert_eq!(
             badge.style,
             palette::bold(palette::WHITE).bg(palette::APP_BG)
@@ -1119,6 +1127,59 @@ mod tests {
         assert!(desktop_lines.iter().any(|&w| w > MOBILE_CONTENT as usize));
         assert!(mobile_lines.iter().all(|&w| w <= MOBILE_CONTENT as usize));
         assert!(mobile_lines.len() > desktop_lines.len());
+    }
+
+    #[test]
+    fn timezone_day_grouping_ignores_utc_midnight() {
+        let at = |day, hour, minute| {
+            Utc.with_ymd_and_hms(2026, 12, day, hour, minute, 0)
+                .unwrap()
+        };
+        let feed = feed_with(&[
+            clock(at(20, 23, 59)),
+            post_event(1, Author::Bot, post("before midnight", Vec::new())),
+            clock(at(21, 0, 1)),
+            post_event(2, Author::Bot, post("after midnight", Vec::new())),
+        ]);
+        let resolve = |_: u64| None;
+        let sizes = |_: (usize, usize)| None;
+        let ctx = Ctx {
+            viewer: "Adam",
+            width: 100,
+            resolve: &resolve,
+            image_size: &sizes,
+            font: (10, 20),
+            tick: 0,
+            tz: Zone::parse("-05:00").unwrap(),
+            max_content: DESKTOP_CONTENT,
+            debug_ids: false,
+        };
+        let lines: Vec<String> = crate::layout::layout(&feed, &ctx)
+            .blocks
+            .into_iter()
+            .filter_map(|block| match block {
+                Block::Text(line) => Some(line.to_string()),
+                _ => None,
+            })
+            .collect();
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("before midnight") && joined.contains("after midnight"),
+            "{joined}"
+        );
+        assert_eq!(
+            lines.iter().filter(|line| line.contains(APP_LABEL)).count(),
+            1,
+            "{joined}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("December 20, 2026"))
+                .count(),
+            1,
+            "{joined}"
+        );
     }
 
     #[test]

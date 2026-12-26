@@ -785,7 +785,8 @@ mod tests {
             app_with_bot(ProtocolType::Halfblocks, true, bot),
         );
         let text = screen(&mut app, t);
-        has(&text, &["Tester Bot  APP"]);
+        let header = format!("Tester Bot  {}", layout::APP_LABEL);
+        has(&text, &[&header]);
         assert!(!text.contains("Test Bot"));
         let mut terminal = TestTerminal::new(TestBackend::new(100, 40)).unwrap();
         terminal.draw(|frame| app.draw(frame, t)).unwrap();
@@ -1305,12 +1306,20 @@ mod tests {
         let header = text.lines().find(|line| line.contains(&badge)).unwrap();
         assert!(!header.contains('#'), "{header}");
 
-        let feed =
-            crate::fixture::feed_with(&[crate::fixture::ephemeral("Adam", layout::NO_RESPONSE)]);
+        let feed = crate::fixture::feed_with(&[crate::fixture::no_response("Adam")]);
         let joined = crate::fixture::layout_texts(&feed, "Adam", 120, None).join("\n");
         assert!(joined.contains(layout::NO_RESPONSE), "{joined}");
         assert!(!joined.contains(layout::EPHEMERAL_PREFIX), "{joined}");
         assert!(!joined.contains(layout::APP_LABEL), "{joined}");
+        let spoken =
+            crate::fixture::feed_with(&[crate::fixture::ephemeral("Adam", layout::NO_RESPONSE)]);
+        let spoken = crate::fixture::layout_texts(&spoken, "Adam", 120, None).join("\n");
+        assert!(
+            spoken.contains(layout::NO_RESPONSE)
+                && spoken.contains(layout::EPHEMERAL_PREFIX)
+                && spoken.contains(layout::APP_LABEL),
+            "{spoken}"
+        );
         let notice = joined
             .lines()
             .find(|line| line.contains(layout::NO_RESPONSE))
@@ -1325,6 +1334,97 @@ mod tests {
                 .join("\n")
                 .contains(layout::NO_RESPONSE),
             "only the target viewer sees the notice"
+        );
+    }
+
+    #[test]
+    fn gif_frames_are_capped_and_run_from_top_to_bottom() {
+        use gym_tracker_bot::sim::Author;
+
+        let at = crate::fixture::now();
+        let mut events = vec![Event::Clock(at)];
+        for i in 0..24u8 {
+            events.push(Event::Post {
+                id: usize::from(i) + 1,
+                author: Author::Bot,
+                post: crate::fixture::post(&format!("marker {i:02}"), Vec::new()),
+            });
+        }
+        struct ScrollDriver {
+            events: Vec<Event>,
+            at: chrono::DateTime<chrono::Utc>,
+        }
+        impl Driver for ScrollDriver {
+            fn users(&self) -> Vec<String> {
+                vec!["Adam".into()]
+            }
+            fn now(&self) -> chrono::DateTime<chrono::Utc> {
+                self.at
+            }
+            fn history(&self) -> &[Event] {
+                &self.events
+            }
+            fn mention(&self, _: u64) -> Option<String> {
+                None
+            }
+            fn run_line(&mut self, _: &str, _: &str) -> Vec<Event> {
+                Vec::new()
+            }
+        }
+        let mut picker = ratatui_image::picker::Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Halfblocks);
+        let mut app = App::new(
+            Box::new(ScrollDriver { events, at }),
+            Images::new(picker),
+            1.0,
+            true,
+            Bot::default(),
+        );
+        let (w, h, t) = (80u16, 15u16, Instant::now());
+        let text = |capture: &Capture| -> String {
+            (0..capture.rows)
+                .map(|y| {
+                    (0..capture.cols)
+                        .map(|x| {
+                            capture.cells
+                                [usize::from(y) * usize::from(capture.cols) + usize::from(x)]
+                            .symbol
+                            .as_str()
+                        })
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let frames = app.capture_gif_frames(w, h, t, 4);
+        assert!(
+            (2..=4).contains(&frames.len()),
+            "expected 2..=4 frames, got {}",
+            frames.len()
+        );
+        let top = text(&frames[0]);
+        let bottom = text(frames.last().unwrap());
+        assert!(
+            top.contains("marker 00") && !top.contains("marker 23"),
+            "first frame is the top of the feed:\n{top}"
+        );
+        assert!(
+            bottom.contains("marker 23") && !bottom.contains("marker 00"),
+            "last frame is the bottom of the feed:\n{bottom}"
+        );
+        for pair in frames.windows(2) {
+            assert!(
+                text(&pair[0]) != text(&pair[1]),
+                "distinct scroll positions"
+            );
+        }
+        let one = app.capture_gif_frames(w, h, t, 1);
+        assert_eq!(one.len(), 1);
+        assert!(text(&one[0]).contains("marker 23"));
+        assert_eq!(
+            text(&one[0]),
+            text(&app.capture(w, h, t)),
+            "max_frames 1 is scroll 0"
         );
     }
 }

@@ -996,6 +996,7 @@ mod tests {
             Event::Command {
                 user: "Adam".into(),
                 line: "/gym log push".into(),
+                deferred: None,
             },
             Event::Post {
                 id: 1,
@@ -1128,6 +1129,123 @@ mod tests {
                     .0;
                 assert_eq!(px, cell.bg, "image painted over row {row} col {col}");
             }
+        }
+    }
+
+    #[test]
+    fn gif_frames_keep_the_screen_colours() {
+        use gym_tracker_bot::core::respond::{Button, ButtonStyle};
+        use image::AnimationDecoder;
+        use image::codecs::gif::GifDecoder;
+
+        let at = crate::fixture::now();
+        let events = vec![
+            Event::Clock(at),
+            crate::fixture::prompt_event(
+                1,
+                "Adam",
+                "Pick one?",
+                vec![
+                    Button {
+                        id: "primary",
+                        label: "Post Vote".into(),
+                        style: ButtonStyle::Primary,
+                    },
+                    Button {
+                        id: "secondary",
+                        label: "Cancel".into(),
+                        style: ButtonStyle::Secondary,
+                    },
+                    Button {
+                        id: "success",
+                        label: "2 weeks".into(),
+                        style: ButtonStyle::Success,
+                    },
+                ],
+            ),
+            Event::Post {
+                id: 1,
+                author: Author::Bot,
+                post: Post {
+                    content: "hello <@1>".into(),
+                    files: Vec::new(),
+                    react_with: vec!["🔥".into()],
+                },
+            },
+        ];
+        struct ColourDriver {
+            events: Vec<Event>,
+            at: chrono::DateTime<chrono::Utc>,
+        }
+        impl Driver for ColourDriver {
+            fn users(&self) -> Vec<String> {
+                vec!["Adam".into()]
+            }
+            fn now(&self) -> chrono::DateTime<chrono::Utc> {
+                self.at
+            }
+            fn history(&self) -> &[Event] {
+                &self.events
+            }
+            fn mention(&self, id: u64) -> Option<String> {
+                (id == 1).then(|| "Adam".into())
+            }
+            fn run_line(&mut self, _: &str, _: &str) -> Vec<Event> {
+                Vec::new()
+            }
+        }
+        let mut picker = ratatui_image::picker::Picker::halfblocks();
+        picker.set_protocol_type(ratatui_image::picker::ProtocolType::Halfblocks);
+        let mut app = crate::app::App::new(
+            Box::new(ColourDriver { events, at }),
+            Images::new(picker),
+            1.0,
+            true,
+            Bot::default(),
+        );
+        let capture = app.capture(100, 40, Instant::now());
+        let rendered = render(&capture);
+        let bytes = gif(std::slice::from_ref(&capture));
+        let frames = GifDecoder::new(Cursor::new(&bytes))
+            .unwrap()
+            .into_frames()
+            .collect_frames()
+            .unwrap();
+        assert_eq!(frames.len(), 1);
+        let decoded = frames[0].clone().into_buffer();
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            (rendered.width(), rendered.height())
+        );
+        let tolerance = 4u8;
+        for (name, color) in [
+            ("INPUT_BG", palette::INPUT_BG),
+            ("PILL_BG", palette::PILL_BG),
+            ("MENTION_BG", palette::MENTION_BG),
+            ("BUTTON_PRIMARY", palette::BUTTON_PRIMARY),
+            ("BUTTON_SECONDARY", palette::BUTTON_SECONDARY),
+            ("BUTTON_SUCCESS", palette::BUTTON_SUCCESS),
+            ("HIGHLIGHT_BG", palette::HIGHLIGHT_BG),
+            ("HIGHLIGHT_BAR", palette::HIGHLIGHT_BAR),
+        ] {
+            let rgb = palette::rgb(color);
+            let mut samples = 0usize;
+            let mut worst = 0u8;
+            for (x, y, px) in rendered.enumerate_pixels() {
+                if px.0 != rgb {
+                    continue;
+                }
+                samples += 1;
+                let got = decoded.get_pixel(x, y).0;
+                for (i, &want) in rgb.iter().enumerate() {
+                    worst = worst.max(got[i].abs_diff(want));
+                }
+            }
+            assert!(samples > 0, "{name} never rendered");
+            assert!(
+                worst <= tolerance,
+                "{name}: GIF drifted by {worst} on {samples} pixels"
+            );
         }
     }
 }
