@@ -2,15 +2,33 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use image::codecs::gif::{GifEncoder, Repeat};
-use image::imageops::FilterType;
-use image::{Delay, DynamicImage, Frame, ImageFormat, Rgb, RgbImage, RgbaImage};
+use image::{Delay, DynamicImage, Frame, ImageFormat, RgbImage, RgbaImage};
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier};
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::{Options, Tree, fontdb::Source};
+use twemoji_assets::svg::SvgTwemojiAsset;
 use unicode_width::UnicodeWidthStr;
 
+use crate::media;
 use crate::palette;
+
+const COMMAND_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1.2" fill="#546ceb"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1.2" fill="#546ceb"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1.2" fill="#546ceb"/><rect x="9" y="9" width="4.5" height="4.5" rx="1.2" fill="#546ceb"/></svg>"##;
+
+fn emoji_asset(symbol: &str) -> Option<&'static SvgTwemojiAsset> {
+    let symbol = symbol.trim();
+    if symbol.is_empty() {
+        return None;
+    }
+    SvgTwemojiAsset::from_emoji(symbol).or_else(|| {
+        let stripped = symbol.replace('\u{fe0f}', "");
+        SvgTwemojiAsset::from_emoji(&stripped)
+    })
+}
+
+fn glyph_image_symbol(symbol: &str) -> bool {
+    symbol.trim() == "⌗" || emoji_asset(symbol).is_some()
+}
 
 const MONO: &[u8] = include_bytes!("fonts/DejaVuSansMono.ttf");
 const MONO_BOLD: &[u8] = include_bytes!("fonts/DejaVuSansMono-Bold.ttf");
@@ -156,11 +174,7 @@ pub fn render(capture: &Capture) -> RgbImage {
             let cell = capture.cell(x, y);
             if cell.symbol.trim().is_empty()
                 || cell.wide
-                || cell
-                    .symbol
-                    .chars()
-                    .next()
-                    .is_some_and(|c| crate::emoji::key(c).is_some())
+                || glyph_image_symbol(&cell.symbol)
                 || button_color(cell.bg).is_some()
             {
                 x += 1;
@@ -173,11 +187,7 @@ pub fn render(capture: &Capture) -> RgbImage {
                 let next = capture.cell(x, y);
                 if next.symbol.trim().is_empty()
                     || next.wide
-                    || next
-                        .symbol
-                        .chars()
-                        .next()
-                        .is_some_and(|c| crate::emoji::key(c).is_some())
+                    || glyph_image_symbol(&next.symbol)
                     || button_color(next.bg).is_some()
                     || next.fg != fg
                     || next.bold != bold
@@ -212,10 +222,56 @@ pub fn render(capture: &Capture) -> RgbImage {
     }
     svg.push_str("</svg>");
     let mut canvas = rasterize(&svg, width, height);
+    draw_glyph_images(&mut canvas, capture);
     for placed in &capture.images {
         composite(&mut canvas, placed);
     }
     canvas
+}
+
+fn rasterize_transparent(svg: &str, width: u32, height: u32) -> RgbaImage {
+    let options = Options::default();
+    let tree = Tree::from_str(svg, &options).expect("glyph SVG should parse");
+    let mut pixmap = Pixmap::new(width, height).expect("glyph pixmap allocates");
+    resvg::render(&tree, Transform::default(), &mut pixmap.as_mut());
+    let png = pixmap.encode_png().expect("glyph pixmap encodes");
+    image::load_from_memory(&png)
+        .expect("glyph pixmap decodes")
+        .to_rgba8()
+}
+
+fn draw_glyph_images(canvas: &mut RgbImage, capture: &Capture) {
+    for y in 0..capture.rows {
+        for x in 0..capture.cols {
+            let cell = capture.cell(x, y);
+            let symbol = cell.symbol.trim();
+            if let Some(asset) = emoji_asset(symbol) {
+                let cols = if cell.wide { 2 } else { 1 };
+                let width = cols * CELL_W;
+                let layer = rasterize_transparent(&asset, width, CELL_H);
+                media::blend_over(
+                    canvas,
+                    &layer,
+                    i32::from(x) * CELL_W as i32,
+                    i32::from(y) * CELL_H as i32,
+                    0,
+                    width,
+                    CELL_H,
+                );
+            } else if symbol == "⌗" {
+                let layer = rasterize_transparent(COMMAND_ICON, CELL_W, CELL_H);
+                media::blend_over(
+                    canvas,
+                    &layer,
+                    i32::from(x) * CELL_W as i32,
+                    i32::from(y) * CELL_H as i32,
+                    0,
+                    CELL_W,
+                    CELL_H,
+                );
+            }
+        }
+    }
 }
 
 fn rasterize(svg: &str, width: u32, height: u32) -> RgbImage {
@@ -240,58 +296,21 @@ fn rasterize(svg: &str, width: u32, height: u32) -> RgbImage {
 }
 
 fn composite(canvas: &mut RgbImage, placed: &ShotImage) {
-    let (sw, sh) = (placed.image.width().max(1), placed.image.height().max(1));
     let (fw, fh) = (
         u32::from(placed.full_cols) * CELL_W,
         u32::from(placed.full_rows) * CELL_H,
     );
-    let scale = (fw as f64 / sw as f64).min(fh as f64 / sh as f64);
-    let dw = ((sw as f64 * scale).round() as u32).clamp(1, fw.max(1));
-    let dh = ((sh as f64 * scale).round() as u32).clamp(1, fh.max(1));
-    let resized = placed
-        .image
-        .resize_exact(dw, dh, FilterType::Triangle)
-        .to_rgba8();
-    let mut layer = RgbaImage::new(fw.max(1), fh.max(1));
-    let ox = (fw.saturating_sub(dw)) / 2;
-    let oy = (fh.saturating_sub(dh)) / 2;
-    for (x, y, px) in resized.enumerate_pixels() {
-        if ox + x < fw && oy + y < fh {
-            layer.put_pixel(ox + x, oy + y, *px);
-        }
-    }
+    let layer = media::fit_in_box(&placed.image, fw, fh);
     let source_y = u32::from(placed.skip_rows) * CELL_H;
-    let visible_w = u32::from(placed.cols) * CELL_W;
-    let visible_h = u32::from(placed.rows) * CELL_H;
-    let dest_x = i32::from(placed.col) * CELL_W as i32;
-    let dest_y = placed.row * CELL_H as i32;
-    for y in 0..visible_h {
-        let ty = dest_y + y as i32;
-        if ty < 0 || ty >= canvas.height() as i32 {
-            continue;
-        }
-        let sy = source_y + y;
-        if sy >= layer.height() {
-            continue;
-        }
-        for x in 0..visible_w {
-            let tx = dest_x + x as i32;
-            if tx < 0 || tx >= canvas.width() as i32 {
-                continue;
-            }
-            let px = *layer.get_pixel(x, sy);
-            let a = f32::from(px[3]) / 255.0;
-            if a <= 0.0 {
-                continue;
-            }
-            let dst = canvas.get_pixel(tx as u32, ty as u32).0;
-            let mut out = dst;
-            for i in 0..3 {
-                out[i] = (f32::from(dst[i]) * (1.0 - a) + f32::from(px[i]) * a).round() as u8;
-            }
-            canvas.put_pixel(tx as u32, ty as u32, Rgb(out));
-        }
-    }
+    media::blend_over(
+        canvas,
+        &layer,
+        i32::from(placed.col) * CELL_W as i32,
+        placed.row * CELL_H as i32,
+        source_y,
+        u32::from(placed.cols) * CELL_W,
+        u32::from(placed.rows) * CELL_H,
+    );
 }
 
 #[cfg(test)]
@@ -394,6 +413,7 @@ mod tests {
     use crate::images::Images;
     use gym_tracker_bot::core::Post;
     use gym_tracker_bot::sim::{Author, Driver, Event, Sim, scenarios};
+    use image::Rgb;
     use ratatui::style::Style;
     use std::time::Instant;
 
@@ -504,6 +524,15 @@ mod tests {
         assert!(count(CELL_W, 3 * CELL_W, red) > count(4 * CELL_W, 6 * CELL_W, red));
         let underline_y = BASELINE + 2;
         assert!((7 * CELL_W..8 * CELL_W).any(|x| image.get_pixel(x, underline_y).0 == red));
+    }
+
+    #[test]
+    fn twemoji_assets_crate_covers_emoji_beyond_the_old_subset() {
+        for emoji in ["❤️‍🔥", "🏳️‍🌈", "👍🏽", "🇺🇸", "1️⃣", "🫠", "🧑‍🔬"]
+        {
+            assert!(emoji_asset(emoji).is_some(), "{emoji}");
+        }
+        assert!(emoji_asset("A").is_none());
     }
 
     #[test]
@@ -642,25 +671,19 @@ mod tests {
                 let cell =
                     &capture.cells[usize::from(y) * usize::from(capture.cols) + usize::from(x)];
                 let symbol = cell.symbol.trim();
-                if symbol.is_empty() {
+                if symbol.is_empty()
+                    || symbol
+                        .chars()
+                        .all(|ch| matches!(ch, '\u{fe0f}' | '\u{fe0e}'))
+                {
                     continue;
                 }
-                let covered = capture.images.iter().any(|img| {
-                    let (cx, cy) = (i32::from(x), i32::from(y));
-                    cx >= i32::from(img.col)
-                        && cx < i32::from(img.col) + i32::from(img.cols)
-                        && cy >= img.row
-                        && cy < img.row + i32::from(img.rows)
-                });
-                if symbol
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| crate::emoji::key(ch).is_some())
-                {
-                    assert!(covered, "emoji/glyph {symbol:?} at {x},{y} has no image");
-                } else if !covered {
-                    assert!(glyph_renders(symbol), "missing glyph {symbol:?} at {x},{y}");
+                if glyph_renders(symbol) || emoji_asset(symbol).is_some() || symbol == "⌗" {
+                    continue;
                 }
+                panic!(
+                    "missing glyph {symbol:?} at {x},{y}: not in DejaVu Sans Mono or twemoji-assets"
+                );
             }
         }
     }
@@ -721,18 +744,11 @@ mod tests {
         );
         let capture = app.capture(120, 30, t);
         check_capture_glyphs(&capture);
-        let keys: Vec<&str> = app.glyphs().iter().map(|g| g.key.as_str()).collect();
-        for want in [
-            "1f4aa", "1f4f7", "1f6a9", "2705", "274c", "1f5d1", "1f3d6", "1f3c1", "1f525", "1f3af",
-            "1faaa", "1faa6", "1f4c8", "1f3c6", "1f4ca", "1f447", "1f642", "1f4ce", "command",
-        ] {
-            assert!(
-                keys.contains(&want),
-                "missing glyph placement {want}: {keys:?}"
-            );
-        }
-        let png = png(&capture);
-        let image = image::load_from_memory(&png).unwrap().to_rgb8();
+        assert!(
+            capture.cells.iter().any(|cell| cell.symbol.trim() == "⌗"),
+            "command icon cell missing"
+        );
+        let image = render(&capture);
         assert!(
             image.pixels().any(|p| {
                 (p.0[0] as i16 - 0x54).abs() < 12
@@ -747,6 +763,24 @@ mod tests {
                 .any(|p| p.0[0] > 180 && p.0[1] < 140 && p.0[2] < 100),
             "Twemoji colour pixels missing"
         );
+        for y in 0..capture.rows {
+            for x in 0..capture.cols {
+                let cell = capture.cell(x, y);
+                let symbol = cell.symbol.trim();
+                if emoji_asset(symbol).is_none() || symbol.is_empty() {
+                    continue;
+                }
+                let width = if cell.wide { 2 * CELL_W } else { CELL_W };
+                let x0 = u32::from(x) * CELL_W;
+                let y0 = u32::from(y) * CELL_H;
+                assert!(
+                    (x0..(x0 + width).min(image.width()))
+                        .any(|px| (y0..(y0 + CELL_H).min(image.height()))
+                            .any(|py| image.get_pixel(px, py).0 != cell.bg)),
+                    "emoji {symbol:?} at {x},{y} was not drawn"
+                );
+            }
+        }
         for scenario in scenarios() {
             let mut picker = ratatui_image::picker::Picker::halfblocks();
             picker.set_protocol_type(ratatui_image::picker::ProtocolType::Halfblocks);

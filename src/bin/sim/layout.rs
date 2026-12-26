@@ -4,9 +4,7 @@ use gym_tracker_bot::core::{File, FileKind};
 use gym_tracker_bot::sim::Author;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthChar;
 
-use crate::emoji;
 use crate::feed::{
     Audience, Body, Bot, Entry, Feed, Invocation, Pending, Reactions, Reply, starts_group,
 };
@@ -46,20 +44,9 @@ pub struct AvatarPlacement {
     pub rows: u16,
 }
 
-/// A Twemoji or app-command icon drawn over the cells of one line.
-#[derive(Debug, Clone, PartialEq)]
-pub struct GlyphPlacement {
-    pub key: String,
-    pub row: u16,
-    pub col: u16,
-    pub cols: u16,
-    pub rows: u16,
-}
-
 pub struct Layout {
     pub blocks: Vec<Block>,
     pub avatars: Vec<AvatarPlacement>,
-    pub glyphs: Vec<GlyphPlacement>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -180,7 +167,6 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Layout {
     let mut out = Out {
         blocks: Vec::new(),
         avatars: Vec::new(),
-        glyphs: Vec::new(),
         rows: 0,
         ctx,
         now: feed.clock,
@@ -305,14 +291,12 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Layout {
     Layout {
         blocks: out.blocks,
         avatars: out.avatars,
-        glyphs: out.glyphs,
     }
 }
 
 struct Out<'a> {
     blocks: Vec<Block>,
     avatars: Vec<AvatarPlacement>,
-    glyphs: Vec<GlyphPlacement>,
     rows: u16,
     ctx: &'a Ctx<'a>,
     now: DateTime<Utc>,
@@ -321,26 +305,6 @@ struct Out<'a> {
 
 impl Out<'_> {
     fn text(&mut self, line: Line<'static>) {
-        let mut col = 0u16;
-        for span in &line.spans {
-            for ch in span.content.chars() {
-                if let Some(key) = emoji::key(ch) {
-                    let cols = emoji::columns(key);
-                    self.glyphs.push(GlyphPlacement {
-                        key: key.to_string(),
-                        row: self.rows,
-                        col,
-                        cols,
-                        rows: 1,
-                    });
-                    let advance = ch.width().unwrap_or(0).max(1) as u16;
-                    col += advance.max(if key == "command" { advance } else { cols });
-                } else if ch == '\u{fe0f}' {
-                } else {
-                    col += ch.width().unwrap_or(0) as u16;
-                }
-            }
-        }
         self.blocks.push(Block::Text(line));
         self.rows += 1;
     }

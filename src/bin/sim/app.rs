@@ -16,7 +16,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::feed::{Bot, Feed, Pending, steps};
 use crate::images::Images;
-use crate::layout::{self, AvatarPlacement, Block, Ctx, GUTTER, GlyphPlacement};
+use crate::layout::{self, AvatarPlacement, Block, Ctx, GUTTER};
 use crate::palette;
 use crate::player::Player;
 use crate::shot::{self, Capture, ShotImage};
@@ -92,7 +92,6 @@ pub struct App {
     scroll: u16,
     blocks: Vec<Block>,
     avatars: Vec<AvatarPlacement>,
-    glyphs: Vec<GlyphPlacement>,
     layout_width: u16,
     dirty: Dirty,
     tick: usize,
@@ -142,7 +141,6 @@ impl App {
             scroll: 0,
             blocks: Vec::new(),
             avatars: Vec::new(),
-            glyphs: Vec::new(),
             layout_width: 0,
             dirty: Dirty {
                 layout: true,
@@ -184,11 +182,6 @@ impl App {
     pub fn with_name(mut self, name: &str) -> Self {
         self.name = name.to_string();
         self
-    }
-
-    #[cfg(test)]
-    pub fn glyphs(&self) -> &[GlyphPlacement] {
-        &self.glyphs
     }
 
     pub fn protocol_type(&self) -> ProtocolType {
@@ -468,12 +461,8 @@ impl App {
         );
         self.blocks = rendered.blocks;
         self.avatars = rendered.avatars;
-        self.glyphs = rendered.glyphs;
         for placement in &self.avatars {
             self.images.load_avatar(&placement.key);
-        }
-        for placement in &self.glyphs {
-            self.images.load_glyph(&placement.key);
         }
         self.layout_width = width;
     }
@@ -577,32 +566,6 @@ impl App {
                 continue;
             }
             if let Some(protocol) = self.images.frame_avatar(&placement.key, size) {
-                SlicedImage::new(protocol, position).render(area, frame.buffer_mut());
-            }
-        }
-        for placement in &self.glyphs {
-            let gy = base_y + i32::from(placement.row);
-            let position = SignedPosition::from((placement.col as i16, gy as i16));
-            let size = Size::new(placement.cols, placement.rows);
-            let Some(slice) = place_image(size, position, area) else {
-                continue;
-            };
-            if let Some(images) = shots.as_deref_mut() {
-                if let Some(image) = self.images.glyph_image(&placement.key) {
-                    images.push(ShotImage {
-                        col: slice.col,
-                        row: i32::from(slice.row),
-                        cols: slice.cols,
-                        rows: slice.rows,
-                        full_cols: slice.full_cols,
-                        full_rows: slice.full_rows,
-                        skip_rows: slice.skip_rows,
-                        image: image.clone(),
-                    });
-                }
-                continue;
-            }
-            if let Some(protocol) = self.images.frame_glyph(&placement.key, size) {
                 SlicedImage::new(protocol, position).render(area, frame.buffer_mut());
             }
         }
@@ -733,9 +696,7 @@ mod tests {
         has(&text, &["# gym-tracker", "Szn 3 has ended"]);
         let badge = format!(" {} ", layout::APP_LABEL);
         assert!(text.contains(&app.feed.bot.name) && text.contains(&badge));
-        has(&text, &["@Jess", "2", "Adam used", "gym season end"]);
-        assert!(app.glyphs.iter().any(|g| g.key == "1f525"));
-        assert!(app.glyphs.iter().any(|g| g.key == "command"));
+        has(&text, &["@Jess", "🔥 2", "Adam used", "gym season end"]);
         for _ in 0..2 {
             app.handle(term_key(KeyCode::Tab));
         }

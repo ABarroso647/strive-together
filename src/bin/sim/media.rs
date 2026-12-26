@@ -4,7 +4,7 @@ use std::time::Duration;
 use gym_tracker_bot::core::FileKind;
 use image::codecs::gif::GifDecoder;
 use image::imageops::FilterType;
-use image::{AnimationDecoder, DynamicImage, ImageFormat, Rgba, RgbaImage};
+use image::{AnimationDecoder, DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 
 /// Discord shows inline attachments at most this many pixels wide and tall.
 pub const MAX_WIDTH: u32 = 550;
@@ -156,6 +156,68 @@ fn round_corners(image: DynamicImage) -> DynamicImage {
     DynamicImage::ImageRgba8(out)
 }
 
+/// Fit an image inside a pixel box, preserving aspect ratio and centering it on transparency.
+pub fn fit_in_box(image: &DynamicImage, box_w: u32, box_h: u32) -> RgbaImage {
+    let (sw, sh) = (image.width().max(1), image.height().max(1));
+    let (box_w, box_h) = (box_w.max(1), box_h.max(1));
+    let scale = (box_w as f64 / sw as f64).min(box_h as f64 / sh as f64);
+    let dw = ((sw as f64 * scale).round() as u32).clamp(1, box_w);
+    let dh = ((sh as f64 * scale).round() as u32).clamp(1, box_h);
+    let resized = image.resize_exact(dw, dh, FilterType::Triangle).to_rgba8();
+    let mut layer = RgbaImage::new(box_w, box_h);
+    let (ox, oy) = ((box_w - dw) / 2, (box_h - dh) / 2);
+    for (x, y, px) in resized.enumerate_pixels() {
+        layer.put_pixel(ox + x, oy + y, *px);
+    }
+    layer
+}
+
+/// Fit an image into a cell grid using the shared font cell size.
+pub fn fit_to_cells(image: &DynamicImage, cols: u16, rows: u16, font: (u16, u16)) -> DynamicImage {
+    let box_w = u32::from(cols.max(1)) * u32::from(font.0.max(1));
+    let box_h = u32::from(rows.max(1)) * u32::from(font.1.max(1));
+    DynamicImage::ImageRgba8(fit_in_box(image, box_w, box_h))
+}
+
+/// Alpha-blend a visible slice of `layer` onto `canvas` at `(dest_x, dest_y)`.
+pub fn blend_over(
+    canvas: &mut RgbImage,
+    layer: &RgbaImage,
+    dest_x: i32,
+    dest_y: i32,
+    source_y: u32,
+    visible_w: u32,
+    visible_h: u32,
+) {
+    for y in 0..visible_h {
+        let ty = dest_y + y as i32;
+        if ty < 0 || ty >= canvas.height() as i32 {
+            continue;
+        }
+        let sy = source_y + y;
+        if sy >= layer.height() {
+            continue;
+        }
+        for x in 0..visible_w {
+            let tx = dest_x + x as i32;
+            if tx < 0 || tx >= canvas.width() as i32 || x >= layer.width() {
+                continue;
+            }
+            let px = *layer.get_pixel(x, sy);
+            let a = f32::from(px[3]) / 255.0;
+            if a <= 0.0 {
+                continue;
+            }
+            let dst = canvas.get_pixel(tx as u32, ty as u32).0;
+            let mut out = dst;
+            for i in 0..3 {
+                out[i] = (f32::from(dst[i]) * (1.0 - a) + f32::from(px[i]) * a).round() as u8;
+            }
+            canvas.put_pixel(tx as u32, ty as u32, Rgb(out));
+        }
+    }
+}
+
 fn limit_frames<T>(frames: Vec<T>, delays: Vec<Duration>, max: usize) -> (Vec<T>, Vec<Duration>) {
     if frames.len() <= max {
         return (frames, delays);
@@ -169,6 +231,20 @@ fn limit_frames<T>(frames: Vec<T>, delays: Vec<Duration>, max: usize) -> (Vec<T>
 mod tests {
     use super::*;
     use crate::fixture::{gif, png};
+
+    #[test]
+    fn fit_in_box_preserves_aspect_and_centers() {
+        let wide = DynamicImage::ImageRgb8(RgbImage::from_pixel(100, 50, Rgb([1, 2, 3])));
+        let layer = fit_in_box(&wide, 100, 100);
+        assert_eq!((layer.width(), layer.height()), (100, 100));
+        assert_eq!(layer.get_pixel(50, 10).0[3], 0);
+        assert_eq!(layer.get_pixel(50, 50).0, [1, 2, 3, 255]);
+        let tall = DynamicImage::ImageRgb8(RgbImage::from_pixel(50, 100, Rgb([4, 5, 6])));
+        let layer = fit_in_box(&tall, 100, 100);
+        assert_eq!(layer.get_pixel(5, 50).0[3], 0);
+        assert_eq!(layer.get_pixel(25, 50).0, [4, 5, 6, 255]);
+        assert_eq!(layer.get_pixel(75, 50).0[3], 0);
+    }
 
     #[test]
     fn gif_still_and_frame_limit_cases() {

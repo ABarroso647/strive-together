@@ -24,6 +24,7 @@ sim-tui = [
   "dep:ratatui-image",
   "dep:unicode-width",
   "dep:rustix",
+  "dep:twemoji-assets",
   "image/gif",
 ]
 
@@ -74,6 +75,7 @@ imageproc = { version = "0.27", default-features = false, optional = true }
 # Sim terminal player
 ratatui = { version = "0.30", optional = true }
 ratatui-image = { version = "12", optional = true, default-features = false, features = ["crossterm"] }
+twemoji-assets = { version = "1.5.1", default-features = false, features = ["svg"], optional = true }
 unicode-width = { version = "0.2", optional = true }
 rustix = { version = "1", optional = true, features = ["event", "fs", "pty", "termios"] }
 

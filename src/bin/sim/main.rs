@@ -1,7 +1,6 @@
 mod app;
 mod avatars;
 mod detect;
-mod emoji;
 mod feed;
 #[cfg(test)]
 mod fixture;
