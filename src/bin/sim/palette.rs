@@ -3,6 +3,7 @@ use ratatui::text::Span;
 
 pub const BG: Color = Color::Rgb(0x31, 0x33, 0x38);
 pub const BG_RGB: [u8; 3] = [0x31, 0x33, 0x38];
+pub const TEXT_RGB: [u8; 3] = [0xdb, 0xde, 0xe1];
 
 pub fn rgb(color: Color) -> [u8; 3] {
     match color {

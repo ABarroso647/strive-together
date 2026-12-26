@@ -123,6 +123,17 @@ cargo run --features sim-tui --bin sim -- week-in-the-life
 
 The terminal player (`--features sim-tui` / the `sim` bin) is Unix-only: it talks to `/dev/tty` through `rustix` and does not build on Windows.
 
+Take PNG shots without a terminal (the scenario plays to the end first):
+
+```bash
+cargo run --features sim-tui --bin sim -- week-in-the-life --shot week.png
+cargo run --features sim-tui --bin sim -- week-in-the-life --shot week.png --cols 140 --rows 45
+cargo run --features sim-tui --bin sim -- season-end --shots sim-shots
+cargo run --features sim-tui --bin sim -- season-end --gif scroll.gif --cols 140 --rows 45
+```
+
+`--shot` writes the final view; `--shots DIR` writes one PNG per screen scrolling from the top to the bottom (`<scenario>-01.png`, ...); `--gif` writes an animated scroll-through. In the interactive player, `Ctrl-S` saves the current view to `./sim-shots/<scenario>-<n>.png` and shows a brief `Saved ...` toast without touching the input.
+
 ## Setup
 
 ### Prerequisites

@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gym_tracker_bot::sim::{Driver, Event};
@@ -18,6 +19,7 @@ use crate::images::Images;
 use crate::layout::{self, AvatarPlacement, Block, Ctx, GUTTER};
 use crate::palette;
 use crate::player::Player;
+use crate::shot::{self, Capture, ShotImage};
 
 const CHANNEL: &str = "gym-tracker";
 const HINT: &str = "Tab switch user · PgUp/PgDn scroll · q quit";
@@ -49,6 +51,12 @@ pub struct App {
     next_frame: Option<Instant>,
     view_height: u16,
     last_top: Option<u16>,
+    name: String,
+    shot_seq: usize,
+    shot_dir: PathBuf,
+    save_requested: bool,
+    status_until: Option<Instant>,
+    screen: (u16, u16),
     pub quit: bool,
 }
 
@@ -92,8 +100,19 @@ impl App {
             next_frame: None,
             view_height: 0,
             last_top: None,
+            name: "scenario".into(),
+            shot_seq: 1,
+            shot_dir: PathBuf::from("sim-shots"),
+            save_requested: false,
+            status_until: None,
+            screen: (0, 0),
             quit: false,
         }
+    }
+
+    pub fn with_name(mut self, name: &str) -> Self {
+        self.name = name.to_string();
+        self
     }
 
     pub fn protocol_type(&self) -> ProtocolType {
@@ -109,6 +128,33 @@ impl App {
         if self.player.tick(now, &mut self.feed, &self.viewer) {
             self.touched();
         }
+        if self.save_requested {
+            self.save_requested = false;
+            let (width, height) = self.screen;
+            if width > 0 && height > 0 {
+                let capture = self.capture(width, height, now);
+                let path = self
+                    .shot_dir
+                    .join(format!("{}-{}.png", self.name, self.shot_seq));
+                self.status = Some(match shot::write_png(&capture, &path) {
+                    Ok(()) => {
+                        self.shot_seq += 1;
+                        format!("Saved {}", path.display())
+                    }
+                    Err(error) => format!("Save failed: {error}"),
+                });
+                self.status_until = Some(now + Duration::from_secs(3));
+                self.dirty.layout = true;
+                self.dirty.moved = true;
+            }
+        }
+        if let Some(until) = self.status_until
+            && now >= until
+        {
+            self.status = None;
+            self.status_until = None;
+            self.dirty.layout = true;
+        }
         if now >= self.next_dots {
             self.tick += 1;
             self.next_dots = now + DOTS_EVERY;
@@ -122,6 +168,7 @@ impl App {
         [
             self.player.next_wake(),
             self.next_frame,
+            self.status_until,
             Some(self.next_dots),
         ]
         .into_iter()
@@ -159,6 +206,7 @@ impl App {
         let page = self.view_height.saturating_sub(2).max(1) as i32;
         match key.code {
             KeyCode::Char('c') if ctrl => self.quit = true,
+            KeyCode::Char('s') if ctrl => self.save_requested = true,
             KeyCode::Char('q') if self.input.is_empty() => self.quit = true,
             KeyCode::Char(c) if !ctrl => self.input.push(c),
             KeyCode::Backspace => {
@@ -224,7 +272,77 @@ impl App {
     }
 
     pub fn draw(&mut self, frame: &mut Frame, now: Instant) {
+        self.draw_with(frame, now, None);
+    }
+
+    pub fn capture(&mut self, width: u16, height: u16, now: Instant) -> Capture {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                .expect("test backend");
+        let mut images = Vec::new();
+        terminal
+            .draw(|frame| self.draw_with(frame, now, Some(&mut images)))
+            .expect("capture draws");
+        Capture::from_buffer(terminal.backend().buffer(), images)
+    }
+
+    pub fn capture_pages(&mut self, width: u16, height: u16, now: Instant) -> Vec<Capture> {
+        let _ = self.capture(width, height, now);
+        let total = self.total_height();
+        let body = height.saturating_sub(6).max(1);
+        let max_scroll = total.saturating_sub(body);
+        let mut captures = Vec::new();
+        let mut scroll = max_scroll;
+        loop {
+            self.scroll = scroll;
+            captures.push(self.capture(width, height, now));
+            if scroll == 0 {
+                break;
+            }
+            scroll = scroll.saturating_sub(body);
+        }
+        self.scroll = 0;
+        captures
+    }
+
+    pub fn capture_gif_frames(
+        &mut self,
+        width: u16,
+        height: u16,
+        now: Instant,
+        max_frames: u16,
+    ) -> Vec<Capture> {
+        let _ = self.capture(width, height, now);
+        let total = self.total_height();
+        let body = height.saturating_sub(6).max(1);
+        let max_scroll = total.saturating_sub(body);
+        let max_frames = max_frames.max(1);
+        let step = if max_frames <= 1 {
+            max_scroll.max(1)
+        } else {
+            (max_scroll / (max_frames - 1)).max(1)
+        };
+        let mut scrolls = Vec::new();
+        let mut scroll = max_scroll;
+        loop {
+            scrolls.push(scroll);
+            if scroll == 0 {
+                break;
+            }
+            scroll = scroll.saturating_sub(step);
+        }
+        let mut captures = Vec::new();
+        for scroll in scrolls {
+            self.scroll = scroll;
+            captures.push(self.capture(width, height, now));
+        }
+        self.scroll = 0;
+        captures
+    }
+
+    fn draw_with(&mut self, frame: &mut Frame, now: Instant, shots: Option<&mut Vec<ShotImage>>) {
         let area = frame.area();
+        self.screen = (area.width, area.height);
         Fill::default()
             .style(palette::fg(palette::TEXT).bg(palette::BG))
             .render(area, frame.buffer_mut());
@@ -243,7 +361,7 @@ impl App {
             "▔".repeat(rule.width as usize),
             palette::fg(palette::HEADER_BORDER),
         );
-        self.draw_feed(frame, body, now);
+        self.draw_feed(frame, body, now, shots);
         self.draw_typing(frame, typing);
         self.draw_input(frame, input);
     }
@@ -273,7 +391,13 @@ impl App {
         self.layout_width = width;
     }
 
-    fn draw_feed(&mut self, frame: &mut Frame, area: Rect, now: Instant) {
+    fn draw_feed(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        now: Instant,
+        mut shots: Option<&mut Vec<ShotImage>>,
+    ) {
         let previous_total = self.total_height();
         self.relayout(area.width);
         let total = self.total_height();
@@ -313,7 +437,17 @@ impl App {
                                 .buffer_mut()
                                 .set_line(area.x, area.y + y as u16, gutter, GUTTER);
                         }
-                        if let Some((protocol, next)) =
+                        if let Some(images) = shots.as_deref_mut() {
+                            if let Some(image) = self.images.attachment_image(*key) {
+                                images.push(ShotImage {
+                                    col: area.x + GUTTER,
+                                    row: area.y as i32 + y,
+                                    cols: *cols,
+                                    rows: *rows,
+                                    image: image.clone(),
+                                });
+                            }
+                        } else if let Some((protocol, next)) =
                             self.images.frame(*key, Size::new(*cols, *rows), now)
                         {
                             SlicedImage::new(
@@ -331,6 +465,18 @@ impl App {
         for placement in &self.avatars {
             let ay = base_y + i32::from(placement.row);
             if ay + i32::from(placement.rows) <= 0 || ay >= i32::from(area.height) {
+                continue;
+            }
+            if let Some(images) = shots.as_deref_mut() {
+                if let Some(image) = self.images.avatar_image(&placement.key) {
+                    images.push(ShotImage {
+                        col: area.x + placement.col,
+                        row: area.y as i32 + ay,
+                        cols: placement.cols,
+                        rows: placement.rows,
+                        image: image.clone(),
+                    });
+                }
                 continue;
             }
             if let Some(protocol) = self
@@ -951,6 +1097,29 @@ mod tests {
         assert_eq!(glyphs(2, y + 1, 4), "▀██▀");
         let my = top_row + mini.row;
         assert_eq!(glyphs(mini.col, my, 2), "◖◗");
+    }
+
+    #[test]
+    fn ctrl_s_saves_screen_without_touching_input() {
+        let (t, mut app) = (Instant::now(), new_app(true));
+        let dir = std::env::temp_dir().join(format!("sim-ctrl-s-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        app.shot_dir = dir.clone();
+        app.name = "test".into();
+        let _ = screen_at(&mut app, 60, 20, t);
+        app.input = "hello".into();
+        app.handle(ctrl_key('s'));
+        app.update(t);
+        assert_eq!(app.input, "hello");
+        let first = std::fs::read(dir.join("test-1.png")).unwrap();
+        assert!(first.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert!(app.status.as_deref().unwrap().contains("Saved"));
+        app.handle(ctrl_key('s'));
+        app.update(t + Duration::from_millis(10));
+        assert!(dir.join("test-2.png").exists());
+        app.update(t + Duration::from_secs(10));
+        assert!(app.status.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

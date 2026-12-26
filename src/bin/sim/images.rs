@@ -78,6 +78,14 @@ impl Images {
         Some((media.width(), media.frames[0].height()))
     }
 
+    pub fn attachment_image(&self, key: MediaKey) -> Option<&image::DynamicImage> {
+        self.slots.get(&key)?.media.as_ref()?.frames.first()
+    }
+
+    pub fn avatar_image(&self, key: &AvatarKey) -> Option<&image::DynamicImage> {
+        self.avatars.get(key)?.media.as_ref()?.frames.first()
+    }
+
     pub fn load_avatar(&mut self, key: &AvatarKey) {
         self.avatars.entry(key.clone()).or_insert_with(|| Slot {
             media: media::decode_avatar(&crate::avatars::png(&key.initials, key.color)).ok(),

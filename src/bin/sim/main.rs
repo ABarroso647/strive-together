@@ -10,6 +10,7 @@ mod markdown;
 mod media;
 mod palette;
 mod player;
+mod shot;
 mod wrap;
 
 use std::io::{Read, stdout};
@@ -28,7 +29,7 @@ use crate::detect::{Decoder, Detection};
 use crate::feed::Bot;
 use crate::images::Images;
 
-const USAGE: &str = "usage: sim [--list] <scenario> [--speed N] [--all] [--protocol kitty|sixel|iterm2|halfblocks]\n           [--bot-name NAME] [--bot-color #rrggbb] [--bot-avatar TEXT]\nnote: Unix-only (uses /dev/tty and rustix; does not build on Windows)";
+const USAGE: &str = "usage: sim [--list] <scenario> [--speed N] [--all] [--protocol kitty|sixel|iterm2|halfblocks]\n           [--bot-name NAME] [--bot-color #rrggbb] [--bot-avatar TEXT]\n           [--shot FILE.png] [--shots DIR] [--gif FILE.gif] [--cols N] [--rows N]\nnote: Unix-only for interactive play (uses /dev/tty and rustix); does not build on Windows";
 
 #[derive(Debug, PartialEq)]
 struct Args {
@@ -38,6 +39,11 @@ struct Args {
     all: bool,
     protocol: Option<ProtocolType>,
     bot: BotOverrides,
+    shot: Option<std::path::PathBuf>,
+    shots: Option<std::path::PathBuf>,
+    gif: Option<std::path::PathBuf>,
+    cols: Option<u16>,
+    rows: Option<u16>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -79,6 +85,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         all: false,
         protocol: None,
         bot: BotOverrides::default(),
+        shot: None,
+        shots: None,
+        gif: None,
+        cols: None,
+        rows: None,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -112,6 +123,35 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--bot-avatar" => {
                 parsed.bot.avatar = Some(args.next().ok_or("--bot-avatar needs a value")?);
             }
+            "--shot" => {
+                parsed.shot = Some(args.next().ok_or("--shot needs a file")?.into());
+            }
+            "--shots" => {
+                parsed.shots = Some(args.next().ok_or("--shots needs a directory")?.into());
+            }
+            "--gif" => {
+                parsed.gif = Some(args.next().ok_or("--gif needs a file")?.into());
+            }
+            "--cols" => {
+                let value = args.next().ok_or("--cols needs a number")?;
+                parsed.cols = Some(
+                    value
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| format!("--cols: not a positive number: {value}"))?,
+                );
+            }
+            "--rows" => {
+                let value = args.next().ok_or("--rows needs a number")?;
+                parsed.rows = Some(
+                    value
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| format!("--rows: not a positive number: {value}"))?,
+                );
+            }
             flag if flag.starts_with('-') => return Err(format!("unknown flag {flag}")),
             name if parsed.scenario.is_none() => parsed.scenario = Some(name.to_string()),
             extra => return Err(format!("unexpected argument {extra}")),
@@ -144,6 +184,48 @@ fn main() -> ExitCode {
         eprintln!("unknown scenario {name}; run `sim --list`");
         return ExitCode::from(2);
     };
+    if args.shot.is_some() || args.shots.is_some() || args.gif.is_some() {
+        let cols = args.cols.unwrap_or(140);
+        let rows = args.rows.unwrap_or(45);
+        let mut picker = ratatui_image::picker::Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Halfblocks);
+        let sim = (scenario.build)();
+        let bot = args
+            .bot
+            .resolve(Bot::generated(sim.cast().iter().map(|p| p.name())));
+        let mut app =
+            App::new(Box::new(sim), Images::new(picker), 1.0, true, bot).with_name(scenario.name);
+        let now = Instant::now();
+        let result = (|| -> std::io::Result<()> {
+            if let Some(file) = &args.shot {
+                shot::write_png(&app.capture(cols, rows, now), file)?;
+            }
+            if let Some(dir) = &args.shots {
+                for (i, capture) in app.capture_pages(cols, rows, now).iter().enumerate() {
+                    shot::write_png(
+                        capture,
+                        &dir.join(format!("{}-{:02}.png", scenario.name, i + 1)),
+                    )?;
+                }
+            }
+            if let Some(file) = &args.gif {
+                let frames = app.capture_gif_frames(cols, rows, now, 16);
+                let bytes = shot::gif(&frames);
+                if let Some(parent) = file.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(file, bytes)?;
+            }
+            Ok(())
+        })();
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("sim: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let Detection::Picker(mut picker) = detect::detect() else {
         return ExitCode::from(130);
     };
@@ -169,7 +251,8 @@ fn main() -> ExitCode {
         args.speed,
         args.all,
         bot,
-    );
+    )
+    .with_name(scenario.name);
     let result = run(&mut terminal, &mut app);
     let _ = execute!(stdout(), DisableMouseCapture);
     ratatui::restore();
@@ -339,6 +422,13 @@ mod tests {
             parse("--protocol kitty --list").unwrap().protocol,
             Some(ProtocolType::Kitty)
         );
+        let shots =
+            parse("season-end --shot out.png --shots shots --gif scroll.gif --cols 100 --rows 30")
+                .unwrap();
+        assert_eq!(shots.shot, Some("out.png".into()));
+        assert_eq!(shots.shots, Some("shots".into()));
+        assert_eq!(shots.gif, Some("scroll.gif".into()));
+        assert_eq!((shots.cols, shots.rows), (Some(100), Some(30)));
         for bad in [
             "x --speed 0",
             "x y",
@@ -351,6 +441,11 @@ mod tests {
             "x --bot-color",
             "x --bot-name",
             "x --bot-avatar",
+            "x --shot",
+            "x --shots",
+            "x --gif",
+            "x --cols 0",
+            "x --rows nope",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
