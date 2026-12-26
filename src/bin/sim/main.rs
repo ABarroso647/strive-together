@@ -19,7 +19,7 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use gym_tracker_bot::sim::scenarios;
+use gym_tracker_bot::sim::{Scenario, scenarios};
 use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event as TermEvent};
 use ratatui::crossterm::execute;
 use ratatui::style::Color;
@@ -31,7 +31,7 @@ use crate::feed::Bot;
 use crate::images::Images;
 use crate::tz::Zone;
 
-const USAGE: &str = "usage: sim [--list] <scenario> [--speed N] [--all] [--protocol kitty|sixel|iterm2|halfblocks]\n           [--bot-name NAME] [--bot-color #rrggbb] [--bot-avatar TEXT]\n           [--mobile] [--tz ZONE] [--debug-ids]\n           [--shot FILE.png] [--shots DIR] [--gif FILE.gif] [--cols N] [--rows N]\nnote: Unix-only for interactive play (uses /dev/tty and rustix); does not build on Windows";
+const USAGE: &str = "usage: sim [--list] <scenario> [--speed N] [--all] [--protocol kitty|sixel|iterm2|halfblocks]\n           [--bot-name NAME] [--bot-color #rrggbb] [--bot-avatar TEXT]\n           [--mobile] [--tz ZONE] [--debug-ids]\n           [--shot FILE.png] [--shots DIR] [--gif FILE.gif] [--cols N] [--rows N] [--as NAME]\nnote: Unix-only for interactive play (uses /dev/tty and rustix); does not build on Windows";
 
 #[derive(Debug, PartialEq)]
 struct Args {
@@ -49,9 +49,11 @@ struct Args {
     mobile: bool,
     tz: Zone,
     debug_ids: bool,
+    /// Viewer for headless shots; the scenario's first user when unset.
+    viewer: Option<String>,
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct BotOverrides {
     name: Option<String>,
     color: Option<Color>,
@@ -98,6 +100,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         mobile: false,
         tz: Zone::Utc,
         debug_ids: false,
+        viewer: None,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -140,6 +143,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--shot" => {
                 parsed.shot = Some(args.next().ok_or("--shot needs a file")?.into());
             }
+            "--as" => parsed.viewer = Some(args.next().ok_or("--as needs a user name")?),
             "--shots" => {
                 parsed.shots = Some(args.next().ok_or("--shots needs a directory")?.into());
             }
@@ -171,7 +175,35 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             extra => return Err(format!("unexpected argument {extra}")),
         }
     }
+    if parsed.viewer.is_some() && !parsed.headless() {
+        return Err(
+            "--as picks the viewer for --shot/--shots/--gif; in the player use /as or Tab".into(),
+        );
+    }
     Ok(parsed)
+}
+
+impl Args {
+    fn headless(&self) -> bool {
+        self.shot.is_some() || self.shots.is_some() || self.gif.is_some()
+    }
+}
+
+/// The app a headless capture renders: every event applied, seen by `--as` or the first user.
+fn shot_app(scenario: &Scenario, args: &Args) -> Result<App, String> {
+    let mut picker = ratatui_image::picker::Picker::halfblocks();
+    picker.set_protocol_type(ProtocolType::Halfblocks);
+    let sim = (scenario.build)();
+    let bot = args
+        .bot
+        .clone()
+        .resolve(Bot::generated(sim.cast().iter().map(|p| p.name())));
+    App::new(Box::new(sim), Images::new(picker), 1.0, true, bot)
+        .with_name(scenario.name)
+        .with_mobile(args.mobile)
+        .with_tz(args.tz)
+        .with_debug_ids(args.debug_ids)
+        .with_viewer(args.viewer.as_deref())
 }
 
 fn print_scenarios() {
@@ -189,7 +221,7 @@ fn main() -> ExitCode {
         print_scenarios();
         return ExitCode::SUCCESS;
     }
-    let Some(name) = args.scenario else {
+    let Some(name) = args.scenario.as_deref() else {
         eprintln!("{USAGE}\n\nscenarios:");
         print_scenarios();
         return ExitCode::from(2);
@@ -198,20 +230,16 @@ fn main() -> ExitCode {
         eprintln!("unknown scenario {name}; run `sim --list`");
         return ExitCode::from(2);
     };
-    if args.shot.is_some() || args.shots.is_some() || args.gif.is_some() {
+    if args.headless() {
         let cols = args.cols.unwrap_or(140);
         let rows = args.rows.unwrap_or(45);
-        let mut picker = ratatui_image::picker::Picker::halfblocks();
-        picker.set_protocol_type(ProtocolType::Halfblocks);
-        let sim = (scenario.build)();
-        let bot = args
-            .bot
-            .resolve(Bot::generated(sim.cast().iter().map(|p| p.name())));
-        let mut app = App::new(Box::new(sim), Images::new(picker), 1.0, true, bot)
-            .with_name(scenario.name)
-            .with_mobile(args.mobile)
-            .with_tz(args.tz)
-            .with_debug_ids(args.debug_ids);
+        let mut app = match shot_app(&scenario, &args) {
+            Ok(app) => app,
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::from(2);
+            }
+        };
         let now = Instant::now();
         let result = (|| -> std::io::Result<()> {
             if let Some(file) = &args.shot {
@@ -364,6 +392,63 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Resul
 mod tests {
     use super::*;
     use gym_tracker_bot::util::rng::Mulberry32;
+
+    #[test]
+    fn shots_view_the_channel_as_the_chosen_user() {
+        use gym_tracker_bot::core::loa::{CANCEL_LABEL, POST_VOTE_LABEL};
+
+        let scenario = scenarios()
+            .into_iter()
+            .find(|s| s.name == "loa-prompt")
+            .unwrap();
+        let cast: Vec<String> = (scenario.build)()
+            .cast()
+            .iter()
+            .map(|p| p.name().to_string())
+            .collect();
+        let shot = |viewer: Option<&str>| {
+            let mut line = vec!["loa-prompt", "--shot", "unused.png"];
+            line.extend(viewer.map(|name| ["--as", name]).into_iter().flatten());
+            let args = parse_args(line.into_iter().map(String::from)).unwrap();
+            shot_app(&scenario, &args)
+                .unwrap()
+                .capture(140, 45, Instant::now())
+        };
+        let labels = |viewer: Option<&str>| -> Vec<(String, [u8; 3])> {
+            shot(viewer)
+                .buttons
+                .into_iter()
+                .map(|b| (b.label, b.color))
+                .collect()
+        };
+        assert!(labels(None).is_empty(), "default viewer sees no prompt");
+        let (success, secondary, primary) = (
+            palette::rgb(palette::BUTTON_SUCCESS),
+            palette::rgb(palette::BUTTON_SECONDARY),
+            palette::rgb(palette::BUTTON_PRIMARY),
+        );
+        assert_eq!(
+            labels(Some(&cast[1])),
+            [
+                (POST_VOTE_LABEL.to_string(), success),
+                (CANCEL_LABEL.to_string(), secondary)
+            ]
+        );
+        let weeks = labels(Some(&cast[2]));
+        assert_eq!(
+            weeks.iter().map(|b| b.1).collect::<Vec<_>>(),
+            [success, primary, secondary],
+            "rollover-day prompt: extra week, just the asked weeks, cancel"
+        );
+        assert_eq!(weeks[2].0, CANCEL_LABEL);
+        assert!(labels(Some(&cast[3])).is_empty(), "no prompt of their own");
+        let unknown = parse("loa-prompt --shot x.png --as nobody").unwrap();
+        assert!(shot_app(&scenario, &unknown).is_err());
+        assert!(
+            parse("loa-prompt --as somebody").is_err(),
+            "--as needs a shot"
+        );
+    }
 
     fn parse(line: &str) -> Result<Args, String> {
         parse_args(line.split_whitespace().map(String::from))

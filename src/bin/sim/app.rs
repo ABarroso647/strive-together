@@ -186,6 +186,23 @@ impl App {
         self
     }
 
+    /// Views the channel as `viewer` (one of the driver's users) instead of the first user.
+    pub fn with_viewer(mut self, viewer: Option<&str>) -> Result<Self, String> {
+        let Some(viewer) = viewer else {
+            return Ok(self);
+        };
+        let users = self.driver.users();
+        if !users.iter().any(|user| user == viewer) {
+            return Err(format!(
+                "--as: unknown user {viewer}; one of: {}",
+                users.join(", ")
+            ));
+        }
+        self.viewer = viewer.to_string();
+        self.dirty.layout = true;
+        Ok(self)
+    }
+
     pub fn protocol_type(&self) -> ProtocolType {
         self.images.protocol_type()
     }

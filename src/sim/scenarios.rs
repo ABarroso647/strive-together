@@ -135,6 +135,15 @@ fn loa_vote() -> Sim {
     sim
 }
 
+fn loa_prompt() -> Sim {
+    let (mut sim, p) = demo();
+    // Both prompts stay open; each is visible only to its requester.
+    sim.loa_request(&p[1], 1, None).expect("LOA prompt");
+    sim.loa_request(&p[2], 1, Some("2026-12-27"))
+        .expect("rollover-day LOA prompt");
+    sim
+}
+
 fn scenario(name: &'static str, about: &'static str, build: fn() -> Sim) -> Scenario {
     Scenario { name, about, build }
 }
@@ -161,6 +170,11 @@ pub(super) fn all() -> Vec<Scenario> {
             "loa-vote",
             "Leave votes: early approval, a denied tie, an expired auto-approval, and the LOA week in the rollover",
             loa_vote,
+        ),
+        scenario(
+            "loa-prompt",
+            "Open leave prompts only their requesters see: Post Vote / Cancel, and a rollover-day choice of weeks (shots: --as NAME)",
+            loa_prompt,
         ),
     ]
 }

@@ -130,9 +130,10 @@ cargo run --features sim-tui --bin sim -- week-in-the-life --shot week.png
 cargo run --features sim-tui --bin sim -- week-in-the-life --shot week.png --cols 140 --rows 45
 cargo run --features sim-tui --bin sim -- season-end --shots sim-shots
 cargo run --features sim-tui --bin sim -- season-end --gif scroll.gif --cols 140 --rows 45
+cargo run --features sim-tui --bin sim -- loa-prompt --as sinewy-bitterling --shot prompt.png
 ```
 
-`--shot` writes the final view; `--shots DIR` writes one PNG per screen scrolling from the top to the bottom (`<scenario>-01.png`, ...); `--gif` writes an animated scroll-through. In the interactive player, `Ctrl-S` saves the current view to `./sim-shots/<scenario>-<n>.png` and shows a brief `Saved ...` toast without touching the input.
+`--shot` writes the final view; `--shots DIR` writes one PNG per screen scrolling from the top to the bottom (`<scenario>-01.png`, ...); `--gif` writes an animated scroll-through. Shots show the channel as the scenario's first user unless `--as NAME` picks another of its users; ephemeral replies and prompts appear only for their requester, so `loa-prompt` (two open leave prompts) needs `--as` with a requester to show its buttons. In the interactive player, `Ctrl-S` saves the current view to `./sim-shots/<scenario>-<n>.png` and shows a brief `Saved ...` toast without touching the input.
 
 `--mobile` caps message content at a phone-width column; `--tz ZONE` (an IANA name like `America/New_York` or a fixed offset like `-05:00`) sets the viewer's timezone for the header clock, `<t:...>` timestamps, "Today/Yesterday", date dividers and day splits; `--debug-ids` shows post ids (hidden from the default view). Ephemeral prompts render with a row of button chips (Primary blurple, Secondary grey, Success green, centered white labels) visible only to the prompt's user; a prompt that times out keeps its message but loses the buttons, and a clicked prompt is removed. Reaction pills are thin boxes on the cell grid: `▁` on the row above, `▏`/`▕` on the sides and `▔` on the row below, with a blurple border on reactions the viewer added. The command chip uses `∷` for Discord's app-command icon.
 
