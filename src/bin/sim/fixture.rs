@@ -1,6 +1,7 @@
 use std::time::Instant;
 
 use chrono::{DateTime, TimeZone, Utc};
+use gym_tracker_bot::core::respond::Button;
 use gym_tracker_bot::core::{File, Post};
 use gym_tracker_bot::sim::{Author, Driver, Event};
 use image::codecs::gif::{GifEncoder, Repeat};
@@ -48,6 +49,23 @@ pub fn ephemeral(user: &str, text: &str) -> Event {
 
 pub fn clock(at: DateTime<Utc>) -> Event {
     Event::Clock(at)
+}
+
+pub fn prompt_event(id: usize, user: &str, text: &str, buttons: Vec<Button>) -> Event {
+    Event::Prompt {
+        id,
+        user: user.into(),
+        text: text.into(),
+        buttons,
+    }
+}
+
+pub fn click_event(user: &str, prompt: usize, label: &str) -> Event {
+    Event::Click {
+        user: user.into(),
+        prompt,
+        label: label.into(),
+    }
 }
 
 pub fn reaction(user: &str, emoji: &str, post_id: usize, added: bool) -> Event {

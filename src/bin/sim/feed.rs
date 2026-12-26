@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Utc};
 use gym_tracker_bot::core::Post;
+use gym_tracker_bot::core::respond::Button;
 use gym_tracker_bot::sim::{Author, Event};
 use petname::{Generator, Petnames};
 use rand::SeedableRng;
@@ -104,13 +105,21 @@ pub enum Reply {
         user: String,
         text: String,
     },
+    Prompt {
+        id: usize,
+        user: String,
+        text: String,
+        buttons: Vec<Button>,
+    },
 }
 
 impl Reply {
     pub fn audience(&self) -> Audience {
         match self {
             Reply::Post { .. } => Audience::Everyone,
-            Reply::Ephemeral { user, .. } => Audience::Only(user.clone()),
+            Reply::Ephemeral { user, .. } | Reply::Prompt { user, .. } => {
+                Audience::Only(user.clone())
+            }
         }
     }
 }
@@ -122,6 +131,15 @@ pub enum Step {
     Reply {
         invoked: Option<Invocation>,
         reply: Reply,
+    },
+    Prompt {
+        id: usize,
+        user: String,
+        text: String,
+        buttons: Vec<Button>,
+    },
+    Click {
+        prompt: usize,
     },
     Reaction {
         user: String,
@@ -135,6 +153,7 @@ impl Step {
     pub fn visible_to(&self, viewer: &str) -> bool {
         match self {
             Step::Reply { reply, .. } => reply.audience().visible_to(viewer),
+            Step::Prompt { user, .. } => Audience::Only(user.clone()).visible_to(viewer),
             Step::Clock(_) => false,
             _ => true,
         }
@@ -152,6 +171,17 @@ fn reply(event: &Event) -> Option<Reply> {
             user: user.clone(),
             text: text.clone(),
         }),
+        Event::Prompt {
+            id,
+            user,
+            text,
+            buttons,
+        } => Some(Reply::Prompt {
+            id: *id,
+            user: user.clone(),
+            text: text.clone(),
+            buttons: buttons.clone(),
+        }),
         _ => None,
     }
 }
@@ -161,52 +191,70 @@ pub fn steps(events: &[Event]) -> Vec<Step> {
     let mut i = 0;
     while i < events.len() {
         let mut advance = 1;
-        let step =
-            match &events[i] {
-                Event::Command { user, line } => {
-                    let invocation = Invocation {
-                        user: user.clone(),
-                        line: line.clone(),
-                    };
-                    let paired = events
+        let step = match &events[i] {
+            Event::Command { user, line } => {
+                let invocation = Invocation {
+                    user: user.clone(),
+                    line: line.clone(),
+                };
+                let paired = events
                     .get(i + 1)
                     .and_then(|next| match next {
-                        Event::Post { author: Author::Bot, .. } | Event::Ephemeral { .. } => {
-                            reply(next)
+                        Event::Post {
+                            author: Author::Bot,
+                            ..
                         }
+                        | Event::Ephemeral { .. }
+                        | Event::Prompt { .. } => reply(next),
                         _ => None,
                     })
                     .filter(|r| {
-                        !matches!(r, Reply::Ephemeral { user, .. } if *user != invocation.user)
+                        !matches!(
+                            r,
+                            Reply::Ephemeral { user, .. } | Reply::Prompt { user, .. }
+                                if *user != invocation.user
+                        )
                     });
-                    match paired {
-                        Some(reply) => {
-                            advance = 2;
-                            Step::Reply {
-                                invoked: Some(invocation),
-                                reply,
-                            }
+                match paired {
+                    Some(reply) => {
+                        advance = 2;
+                        Step::Reply {
+                            invoked: Some(invocation),
+                            reply,
                         }
-                        None => Step::Command(invocation),
                     }
+                    None => Step::Command(invocation),
                 }
-                Event::Post { .. } | Event::Ephemeral { .. } => Step::Reply {
-                    invoked: None,
-                    reply: reply(&events[i]).unwrap(),
-                },
-                Event::Reaction {
-                    user,
-                    emoji,
-                    post_id,
-                    added,
-                } => Step::Reaction {
-                    user: user.clone(),
-                    emoji: emoji.clone(),
-                    post_id: *post_id,
-                    added: *added,
-                },
-                Event::Clock(at) => Step::Clock(*at),
-            };
+            }
+            Event::Post { .. } | Event::Ephemeral { .. } => Step::Reply {
+                invoked: None,
+                reply: reply(&events[i]).unwrap(),
+            },
+            Event::Prompt {
+                id,
+                user,
+                text,
+                buttons,
+            } => Step::Prompt {
+                id: *id,
+                user: user.clone(),
+                text: text.clone(),
+                buttons: buttons.clone(),
+            },
+            Event::Click { prompt, .. } => Step::Click { prompt: *prompt },
+            Event::Reaction {
+                user,
+                emoji,
+                post_id,
+                added,
+            } => Step::Reaction {
+                user: user.clone(),
+                emoji: emoji.clone(),
+                post_id: *post_id,
+                added: *added,
+            },
+            Event::Clock(at) => Step::Clock(*at),
+        };
         out.push(step);
         i += advance;
     }
@@ -251,7 +299,7 @@ impl Entry {
         matches!(
             self.body,
             Body::Reply {
-                reply: Reply::Ephemeral { .. },
+                reply: Reply::Ephemeral { .. } | Reply::Prompt { .. },
                 ..
             }
         )
@@ -319,6 +367,36 @@ impl Feed {
                     },
                 );
             }
+            Step::Prompt {
+                id,
+                user,
+                text,
+                buttons,
+            } => {
+                self.push(
+                    at,
+                    Body::Reply {
+                        invoked: None,
+                        reply: Reply::Prompt {
+                            id: *id,
+                            user: user.clone(),
+                            text: text.clone(),
+                            buttons: buttons.clone(),
+                        },
+                    },
+                );
+            }
+            Step::Click { prompt } => {
+                self.entries.retain(|entry| {
+                    !matches!(
+                        &entry.body,
+                        Body::Reply {
+                            reply: Reply::Prompt { id, .. },
+                            ..
+                        } if id == prompt
+                    )
+                });
+            }
             Step::Command(invocation) => self.push(at, Body::Command(invocation.clone())),
             Step::Reaction {
                 user,
@@ -330,6 +408,30 @@ impl Feed {
     }
 
     fn push(&mut self, at: DateTime<Utc>, body: Body) {
+        if let Body::Reply {
+            invoked,
+            reply: incoming @ Reply::Prompt { id, .. },
+        } = &body
+            && let Some(entry) = self.entries.iter_mut().find(|entry| {
+                matches!(
+                    &entry.body,
+                    Body::Reply {
+                        reply: Reply::Prompt { id: existing, .. },
+                        ..
+                    } if existing == id
+                )
+            })
+            && let Body::Reply {
+                invoked: existing_invoked,
+                reply: existing_reply,
+            } = &mut entry.body
+        {
+            if invoked.is_some() {
+                *existing_invoked = invoked.clone();
+            }
+            *existing_reply = incoming.clone();
+            return;
+        }
         if let Body::Reply {
             reply: Reply::Post { id, post, .. },
             ..

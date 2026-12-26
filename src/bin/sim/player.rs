@@ -85,7 +85,7 @@ fn lead(step: &Step, viewer: &str, bot_name: &str) -> (u64, Option<Pending>) {
         return (0, None);
     }
     match step {
-        Step::Clock(_) | Step::Command(_) => (0, None),
+        Step::Clock(_) | Step::Command(_) | Step::Prompt { .. } | Step::Click { .. } => (0, None),
         Step::Reaction { .. } => (500, None),
         Step::Reply { invoked, reply } => match (invoked, reply) {
             (Some(inv), reply) if inv.defers() => {
@@ -103,7 +103,7 @@ fn lead(step: &Step, viewer: &str, bot_name: &str) -> (u64, Option<Pending>) {
                 )
             }
             (Some(_), _) => (400, None),
-            (None, Reply::Ephemeral { .. }) => (400, None),
+            (None, Reply::Ephemeral { .. } | Reply::Prompt { .. }) => (400, None),
             (None, Reply::Post { author, post, .. }) => match author {
                 Author::Bot => (
                     if post.files.is_empty() { 1200 } else { 2000 },
@@ -120,7 +120,7 @@ fn gap(step: &Step, viewer: &str) -> u64 {
         return 0;
     }
     match step {
-        Step::Clock(_) => 0,
+        Step::Clock(_) | Step::Prompt { .. } | Step::Click { .. } => 0,
         Step::Reaction { .. } => 100,
         Step::Command(_) => 400,
         Step::Reply { .. } => 600,

@@ -1,7 +1,8 @@
 use chrono::{DateTime, Days, NaiveDate, Utc};
+use gym_tracker_bot::core::respond::{Button, ButtonStyle};
 use gym_tracker_bot::core::{File, FileKind};
 use gym_tracker_bot::sim::Author;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
@@ -110,6 +111,9 @@ enum Kind<'a> {
         id: usize,
         reactions: &'a [Reactions],
     },
+    Prompt {
+        buttons: &'a [Button],
+    },
     Ephemeral,
     Notice,
     Thinking(Audience),
@@ -130,10 +134,17 @@ impl Kind<'_> {
         }
     }
 
+    fn buttons(&self) -> &[Button] {
+        match self {
+            Kind::Prompt { buttons } => buttons,
+            _ => &[],
+        }
+    }
+
     fn ephemeral(&self) -> bool {
         match self {
             Kind::Post { .. } | Kind::Notice => false,
-            Kind::Ephemeral => true,
+            Kind::Prompt { .. } | Kind::Ephemeral => true,
             Kind::Thinking(audience) => !matches!(audience, Audience::Everyone),
         }
     }
@@ -221,6 +232,20 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Layout {
                         },
                         new_day || starts_group(previous, entry),
                         mentions_viewer(&post.content, ctx),
+                    ),
+                    Reply::Prompt { text, buttons, .. } => (
+                        Actor::Bot,
+                        markdown::render(
+                            text,
+                            palette::fg(palette::TEXT),
+                            ctx.resolve,
+                            feed.clock,
+                            ctx.tz,
+                        ),
+                        Vec::new(),
+                        Kind::Prompt { buttons },
+                        true,
+                        false,
                     ),
                     Reply::Ephemeral { text, .. } if text == NO_RESPONSE => (
                         Actor::Bot,
@@ -456,6 +481,23 @@ impl Out<'_> {
             self.text(tint(Line::from(spans), self.ctx.width, highlight));
             row += 1;
         }
+        let buttons = message.kind.buttons();
+        if !buttons.is_empty() {
+            let mut spans = gutter(row).spans;
+            for (i, button) in buttons.iter().enumerate() {
+                if i > 0 {
+                    spans.push(Span::raw(" "));
+                }
+                let color = button_color(button.style);
+                let label = button.label.as_str();
+                spans.push(palette::span(
+                    format!("{label}    "),
+                    palette::bold(palette::WHITE).bg(color),
+                ));
+            }
+            self.text(tint(Line::from(spans), self.ctx.width, highlight));
+            row += 1;
+        }
         let had_files = !message.files.is_empty();
         for (key, file) in message.files {
             match (self.ctx.image_size)(key) {
@@ -542,6 +584,14 @@ impl Out<'_> {
             spans.push(Span::styled(DISMISS_LABEL, palette::fg(palette::LINK)));
             self.text(tint(Line::from(spans), self.ctx.width, highlight));
         }
+    }
+}
+
+fn button_color(style: ButtonStyle) -> Color {
+    match style {
+        ButtonStyle::Primary => palette::BUTTON_PRIMARY,
+        ButtonStyle::Secondary => palette::BUTTON_SECONDARY,
+        ButtonStyle::Success => palette::BUTTON_SUCCESS,
     }
 }
 
@@ -674,10 +724,11 @@ pub fn invocation_spans(invocation: &Invocation) -> Vec<Span<'static>> {
 mod tests {
     use super::*;
     use crate::fixture::{
-        bot_post, command, feed, feed_with, file, files, invocation, layout_blocks, layout_texts,
-        link_preview, now, post, post_event, reaction,
+        at, bot_post, click_event, clock, command, feed, feed_with, file, files, invocation,
+        layout_blocks, layout_texts, link_preview, now, post, post_event, prompt_event, reaction,
     };
     use chrono::TimeZone;
+    use gym_tracker_bot::core::respond::{Button, ButtonStyle};
     use ratatui::style::{Color, Modifier};
 
     #[test]
@@ -1133,5 +1184,123 @@ mod tests {
             .find(|span| span.content == "Adam")
             .unwrap();
         assert_eq!(name.style.fg, Some(palette::NAME));
+    }
+
+    fn prompt_buttons() -> Vec<Button> {
+        vec![
+            Button {
+                id: "post",
+                label: "Post Vote".into(),
+                style: ButtonStyle::Primary,
+            },
+            Button {
+                id: "cancel",
+                label: "Cancel".into(),
+                style: ButtonStyle::Secondary,
+            },
+            Button {
+                id: "weeks",
+                label: "2 weeks".into(),
+                style: ButtonStyle::Success,
+            },
+        ]
+    }
+
+    #[test]
+    fn prompts_render_only_for_their_user_with_button_styles() {
+        let feed = feed_with(&[
+            command("Adam", "/gym loa request 1"),
+            prompt_event(1, "Adam", "Post a leave vote?", prompt_buttons()),
+        ]);
+        let blocks = layout_blocks(&feed, "Adam", 100, None);
+        let texts = layout_texts(&feed, "Adam", 100, None);
+        let joined = texts.join("\n");
+        assert!(joined.contains("Post a leave vote?"), "{joined}");
+        assert!(joined.contains(EPHEMERAL_PREFIX), "{joined}");
+        assert!(joined.contains(DISMISS_LABEL), "{joined}");
+        let line = blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Text(line) if line.to_string().contains("Post Vote") => Some(line),
+                _ => None,
+            })
+            .unwrap();
+        for (label, rgb) in [
+            ("Post Vote", [0x58, 0x65, 0xf2]),
+            ("Cancel", [0x4e, 0x50, 0x58]),
+            ("2 weeks", [0x24, 0x80, 0x46]),
+        ] {
+            let span = line
+                .spans
+                .iter()
+                .find(|span| span.content.starts_with(label))
+                .unwrap();
+            assert_eq!(span.style.bg.map(palette::rgb), Some(rgb), "{label}");
+            assert_eq!(span.style.fg, Some(palette::WHITE), "{label}");
+            assert!(span.style.add_modifier.contains(Modifier::BOLD), "{label}");
+        }
+        let first = line
+            .spans
+            .iter()
+            .flat_map(|span| span.content.chars())
+            .position(|ch| !ch.is_whitespace())
+            .unwrap();
+        assert_eq!(first, usize::from(GUTTER));
+
+        let other = layout_texts(&feed, "Jess", 100, None).join("\n");
+        assert!(!other.contains("Post a leave vote?"), "{other}");
+        assert!(!other.contains("Post Vote"), "{other}");
+        assert!(!other.contains(EPHEMERAL_PREFIX), "{other}");
+    }
+
+    #[test]
+    fn prompt_timeout_replaces_buttons_and_click_removes_prompt() {
+        let before = feed_with(&[
+            command("Adam", "/gym loa request 1"),
+            prompt_event(1, "Adam", "Confirm?", prompt_buttons()),
+        ]);
+        assert!(
+            layout_texts(&before, "Adam", 100, None)
+                .join("\n")
+                .contains("Post Vote")
+        );
+        let timed_out = feed_with(&[
+            command("Adam", "/gym loa request 1"),
+            prompt_event(1, "Adam", "Confirm?", prompt_buttons()),
+            clock(at(20)),
+            prompt_event(1, "Adam", "Timed out.", Vec::new()),
+        ]);
+        let joined = layout_texts(&timed_out, "Adam", 100, None).join("\n");
+        assert!(joined.contains("Timed out."), "{joined}");
+        assert!(!joined.contains("Confirm?"), "{joined}");
+        assert!(!joined.contains("Post Vote"), "{joined}");
+        assert!(!joined.contains("Cancel"), "{joined}");
+        assert_eq!(
+            timed_out
+                .entries
+                .iter()
+                .filter(|entry| matches!(
+                    entry.body,
+                    Body::Reply {
+                        reply: Reply::Prompt { .. },
+                        ..
+                    }
+                ))
+                .count(),
+            1,
+            "timeout edits the same prompt"
+        );
+
+        let clicked = feed_with(&[
+            command("Adam", "/gym loa request 1"),
+            prompt_event(1, "Adam", "Confirm?", prompt_buttons()),
+            click_event("Adam", 1, "Post Vote"),
+            post_event(2, Author::Bot, post("Vote posted", Vec::new())),
+        ]);
+        let clicked_text = layout_texts(&clicked, "Adam", 100, None).join("\n");
+        assert!(!clicked_text.contains("Confirm?"), "{clicked_text}");
+        assert!(!clicked_text.contains("Post Vote"), "{clicked_text}");
+        assert!(!clicked_text.contains("gym loa request"), "{clicked_text}");
+        assert!(clicked_text.contains("Vote posted"), "{clicked_text}");
     }
 }
