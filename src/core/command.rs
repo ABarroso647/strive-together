@@ -162,8 +162,13 @@ pub(crate) async fn run(
                 let conn = db.conn();
                 loa::request(&conn, guild_id, user_id, weeks, start_date.as_deref())?
             };
-            reply.prompt(&request.prompt(weeks)).await?;
-            Ok(Ran::Asked(Asked { request, weeks }))
+            let prompt = request.prompt(weeks);
+            reply.prompt(&prompt).await?;
+            Ok(Ran::Asked(Asked {
+                request,
+                weeks,
+                prompt,
+            }))
         }
         Command::SeasonNew => {
             let response = season::new(&db.conn(), guild_id, user_id, channel.now())?;

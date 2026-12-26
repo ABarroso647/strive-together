@@ -21,9 +21,9 @@ use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 
 use crate::Error;
 use crate::core::command::{self, Command, Image, Ran};
-use crate::core::loa::{self, Asked};
+use crate::core::loa::Asked;
 use crate::core::log::WeeksAgo;
-use crate::core::respond::{Button, Respond, Visibility};
+use crate::core::respond::{Button, Prompt, Respond, Visibility};
 use crate::core::rollover::{self, NextPeriod};
 use crate::core::vote::VOTE_EMOJIS;
 use crate::core::{self, File, Post, reactions};
@@ -141,9 +141,15 @@ struct Reaction {
 
 struct Pending {
     prompt: usize,
-    user_id: u64,
     at: DateTime<Utc>,
     asked: Asked,
+}
+
+fn button<'p>(prompt: &'p Prompt, label: &str) -> Option<&'p Button> {
+    prompt
+        .buttons
+        .iter()
+        .find(|b| b.label.eq_ignore_ascii_case(label.trim()))
 }
 
 pub struct Sim {
@@ -211,7 +217,8 @@ impl Sim {
 
     fn step(io: &SimIo, result: Result<(), Error>) {
         if let Err(e) = result {
-            let _ = block_on(io.reply(core::error_message(&e), Visibility::Ephemeral));
+            let failure = core::failure(&e);
+            let _ = block_on(io.reply(failure.reply, failure.visibility));
         }
     }
 
@@ -221,24 +228,24 @@ impl Sim {
         }
         self.seeded.now = at;
         self.history.push(Event::Clock(at));
-        let timeout = TimeDelta::seconds(loa::PROMPT_TIMEOUT_SECS as i64);
         let (expired, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
             .into_iter()
-            .partition(|p| p.at + timeout <= at);
+            .partition(|p| {
+                let timeout = TimeDelta::seconds(p.asked.prompt.timeout_secs as i64);
+                p.at + timeout <= at
+            });
         self.pending = waiting;
         for p in expired {
-            let user = self.user_name(p.user_id);
+            let Prompt {
+                user_id, timed_out, ..
+            } = p.asked.prompt;
             self.history.push(Event::Prompt {
                 id: p.prompt,
-                user,
-                text: loa::TIMED_OUT.to_string(),
+                user: self.seeded.people.name(user_id),
+                text: timed_out,
                 buttons: Vec::new(),
             });
         }
-    }
-
-    fn user_name(&self, user_id: u64) -> String {
-        self.seeded.people.name(user_id)
     }
 
     fn time_command(&mut self, user: &str, arg: Option<&str>) {
@@ -403,15 +410,14 @@ impl Sim {
     }
 
     fn click_command(&mut self, user: &str, user_id: u64, label: &str) {
-        let found = self
-            .pending
-            .iter()
-            .rposition(|p| p.user_id == user_id && self.button(p.prompt, label).is_some());
+        let found = self.pending.iter().rposition(|p| {
+            p.asked.prompt.user_id == user_id && button(&p.asked.prompt, label).is_some()
+        });
         let Some(index) = found else {
             return self.ephemeral(user, no_button(label));
         };
         let pending = self.pending.remove(index);
-        let Some(button) = self.button(pending.prompt, label).cloned() else {
+        let Some(button) = button(&pending.asked.prompt, label).cloned() else {
             return;
         };
         self.history.push(Event::Click {
@@ -424,15 +430,6 @@ impl Sim {
         Self::step(&io, block_on(answered));
         let out = io.finish();
         self.finish(out);
-    }
-
-    fn button(&self, prompt: usize, label: &str) -> Option<&Button> {
-        self.history.iter().rev().find_map(|event| match event {
-            Event::Prompt { id, buttons, .. } if *id == prompt => buttons
-                .iter()
-                .find(|b| b.label.eq_ignore_ascii_case(label.trim())),
-            _ => None,
-        })
     }
 
     fn parse_users(&self, opts: &[(&str, &str)]) -> Result<Vec<u64>, String> {
@@ -582,7 +579,6 @@ impl Sim {
             }
             Some(Ran::Asked(asked)) => self.pending.push(Pending {
                 prompt: out.prompts,
-                user_id,
                 at: self.seeded.now,
                 asked,
             }),
@@ -669,9 +665,9 @@ mod tests {
     use std::pin::Pin;
 
     use super::*;
-    use crate::core::People;
     use crate::core::reactions::FIRE;
     use crate::core::respond::{Channel, Prompt};
+    use crate::core::{People, loa};
     use crate::db::gym::models::{MessageRef, VoteRecord};
     use crate::tasks::gym::votes::{Tally, VoteIo};
 

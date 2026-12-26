@@ -1,4 +1,6 @@
+use gym_tracker_bot::core::respond::Respond;
 use gym_tracker_bot::core::{self, reactions};
+use gym_tracker_bot::util::discord::Interaction;
 use gym_tracker_bot::{Data, Error, commands, db, tasks};
 use poise::serenity_prelude as serenity;
 use std::sync::Arc;
@@ -101,23 +103,15 @@ async fn main() {
                 Box::pin(async move {
                     match error {
                         poise::FrameworkError::Command { error, ctx, .. } => {
-                            if core::is_internal(&error) {
-                                tracing::error!(
-                                    "Internal error in /{}: {:?}",
-                                    ctx.command().qualified_name,
-                                    error
-                                );
+                            let failure = core::failure(&error);
+                            let name = &ctx.command().qualified_name;
+                            if failure.level == tracing::Level::ERROR {
+                                tracing::error!("Internal error in /{name}: {error:?}");
                             } else {
-                                tracing::debug!(
-                                    "Command user error in /{}: {}",
-                                    ctx.command().qualified_name,
-                                    error
-                                );
+                                tracing::debug!("Command user error in /{name}: {error}");
                             }
-                            let msg = core::error_message(&error);
-                            let _ = ctx
-                                .send(poise::CreateReply::default().content(msg).ephemeral(true))
-                                .await;
+                            let io = Interaction::new(ctx);
+                            let _ = io.reply(failure.reply, failure.visibility).await;
                         }
                         poise::FrameworkError::ArgumentParse { error, ctx, .. } => {
                             let _ = ctx

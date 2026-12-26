@@ -1,5 +1,4 @@
 use crate::core::command::{self, Command, Ran};
-use crate::core::loa;
 use crate::core::respond::{Respond, Visibility};
 use crate::db::gym::queries;
 use crate::tasks::gym::votes::close_vote;
@@ -44,50 +43,11 @@ pub async fn loa_request(ctx: poise::ApplicationContext<'_, Data, Error>) -> Res
     let Ran::Asked(asked) = io.run(command).await? else {
         return Ok(());
     };
-    let mut confirm_msg = io.message().await.ok_or("LOA prompt was not sent")?;
-
-    let requester_discord_id = ctx.interaction.user.id;
-    let confirm_msg_id = confirm_msg.id;
-    let clicked = serenity::ComponentInteractionCollector::new(ctx.serenity_context)
-        .filter(move |i| i.message.id == confirm_msg_id && i.user.id == requester_discord_id)
-        .timeout(std::time::Duration::from_secs(loa::PROMPT_TIMEOUT_SECS))
-        .await;
-
-    let mci = match clicked {
-        None => {
-            // Timed out — remove buttons so it can't be clicked late
-            confirm_msg
-                .edit(
-                    ctx.serenity_context,
-                    serenity::EditMessage::new()
-                        .content(loa::TIMED_OUT)
-                        .components(vec![]),
-                )
-                .await
-                .ok();
-            return Ok(());
-        }
-        Some(mci) => mci,
+    let Some(button) = io.await_click(&asked.prompt).await? else {
+        return Ok(());
     };
-
-    // Dismiss the confirmation message entirely
-    mci.create_response(
-        ctx.serenity_context,
-        serenity::CreateInteractionResponse::Acknowledge,
-    )
-    .await?;
-    ctx.interaction
-        .delete_followup(ctx.serenity_context, confirm_msg.id)
-        .await
-        .ok();
-
-    command::answer(
-        &HttpIo(&ctx.serenity_context.http),
-        &ctx.data.db,
-        &asked,
-        &mci.data.custom_id,
-    )
-    .await
+    let http = HttpIo(&ctx.serenity_context.http);
+    command::answer(&http, &ctx.data.db, &asked, &button).await
 }
 
 /// Force-resolve a pending LOA vote immediately based on current reactions (admin only)

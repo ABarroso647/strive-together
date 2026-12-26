@@ -25,11 +25,16 @@ pub struct Button {
     pub style: ButtonStyle,
 }
 
-/// An ephemeral reply with one row of buttons; the clicked button's id continues the command.
+/// An ephemeral reply with one row of buttons that only `user_id` can click. A click is acknowledged,
+/// deletes the prompt and its button id continues the command. Unclicked after `timeout_secs`, the
+/// prompt is edited to `timed_out` with no buttons.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prompt {
     pub content: String,
     pub buttons: Vec<Button>,
+    pub user_id: u64,
+    pub timeout_secs: u64,
+    pub timed_out: String,
 }
 
 /// The jump link to a message in a guild channel.

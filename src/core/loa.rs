@@ -33,6 +33,7 @@ pub const TIMED_OUT: &str = "LOA request timed out.";
 pub struct Asked {
     pub request: Request,
     pub weeks: i32,
+    pub prompt: Prompt,
 }
 
 fn button(id: &'static str, label: impl Into<String>, style: ButtonStyle) -> Button {
@@ -143,32 +144,32 @@ pub fn request(
 impl Request {
     pub fn prompt(&self, weeks: i32) -> Prompt {
         let cancel = button(CANCEL, CANCEL_LABEL, ButtonStyle::Secondary);
-        match self.rollover_day {
-            None => Prompt {
-                content: format!(
+        let (content, buttons) = match self.rollover_day {
+            None => (
+                format!(
                     "**{} LOA** — this will pause your goal tracking for:\n{}\nPost vote to <#{}>?",
                     weeks_label(weeks),
                     preview(self.loa_start, weeks).join("\n"),
                     self.channel_id,
                 ),
-                buttons: vec![
+                vec![
                     button(CONFIRM, POST_VOTE_LABEL, ButtonStyle::Success),
                     cancel,
                 ],
-            },
+            ),
             Some(_) => {
                 let mut lines = preview(self.loa_start, weeks + 1);
                 if let Some(last) = lines.last_mut() {
                     last.push_str(&format!(" _(only with {})_", weeks_label(weeks + 1)));
                 }
-                Prompt {
-                    content: format!(
+                (
+                    format!(
                         "📅 **{} is the weekly rollover**, so your start date falls in two weeks.\n{}\nPost vote to <#{}>?",
                         format_utc_short(&loa::week_end(self.loa_start)),
                         lines.join("\n"),
                         self.channel_id,
                     ),
-                    buttons: vec![
+                    vec![
                         button(CONFIRM_EXTRA, weeks_label(weeks + 1), ButtonStyle::Success),
                         button(
                             CONFIRM,
@@ -177,8 +178,15 @@ impl Request {
                         ),
                         cancel,
                     ],
-                }
+                )
             }
+        };
+        Prompt {
+            content,
+            buttons,
+            user_id: self.user_id,
+            timeout_secs: PROMPT_TIMEOUT_SECS,
+            timed_out: TIMED_OUT.to_string(),
         }
     }
 
