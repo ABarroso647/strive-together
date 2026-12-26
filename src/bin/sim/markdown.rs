@@ -3,16 +3,29 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::palette;
+use crate::tz::Zone;
 
 pub type Resolve<'a> = &'a dyn Fn(u64) -> Option<String>;
 
-pub fn render(text: &str, base: Style, resolve: Resolve, now: DateTime<Utc>) -> Vec<Line<'static>> {
+pub fn render(
+    text: &str,
+    base: Style,
+    resolve: Resolve,
+    now: DateTime<Utc>,
+    zone: Zone,
+) -> Vec<Line<'static>> {
     text.split('\n')
-        .map(|line| Line::from(inline(line, base, resolve, now)))
+        .map(|line| Line::from(inline(line, base, resolve, now, zone)))
         .collect()
 }
 
-fn inline(text: &str, base: Style, resolve: Resolve, now: DateTime<Utc>) -> Vec<Span<'static>> {
+fn inline(
+    text: &str,
+    base: Style,
+    resolve: Resolve,
+    now: DateTime<Utc>,
+    zone: Zone,
+) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut plain = String::new();
     let mut bold = false;
@@ -43,7 +56,7 @@ fn inline(text: &str, base: Style, resolve: Resolve, now: DateTime<Utc>) -> Vec<
             i += end + 2;
             continue;
         }
-        if let Some((span, len)) = tag(rest, resolve, now) {
+        if let Some((span, len)) = tag(rest, resolve, now, zone) {
             flush(&mut spans, &mut plain, styled(bold));
             spans.push(span);
             i += len;
@@ -51,7 +64,13 @@ fn inline(text: &str, base: Style, resolve: Resolve, now: DateTime<Utc>) -> Vec<
         }
         if let Some((label, len)) = masked_link(rest) {
             flush(&mut spans, &mut plain, styled(bold));
-            spans.extend(inline(label, styled(bold).fg(palette::LINK), resolve, now));
+            spans.extend(inline(
+                label,
+                styled(bold).fg(palette::LINK),
+                resolve,
+                now,
+                zone,
+            ));
             i += len;
             continue;
         }
@@ -78,7 +97,12 @@ fn flush(spans: &mut Vec<Span<'static>>, plain: &mut String, style: Style) {
     }
 }
 
-fn tag(rest: &str, resolve: Resolve, now: DateTime<Utc>) -> Option<(Span<'static>, usize)> {
+fn tag(
+    rest: &str,
+    resolve: Resolve,
+    now: DateTime<Utc>,
+    zone: Zone,
+) -> Option<(Span<'static>, usize)> {
     let inner = rest.strip_prefix('<')?;
     let end = inner.find('>')?;
     let inner = &inner[..end];
@@ -98,14 +122,14 @@ fn tag(rest: &str, resolve: Resolve, now: DateTime<Utc>) -> Option<(Span<'static
     let at = DateTime::<Utc>::from_timestamp(secs.parse().ok()?, 0)?;
     Some((
         Span::styled(
-            timestamp(at, style, now),
+            timestamp(at, style, now, zone),
             palette::chip(palette::TEXT, palette::CODE_BG),
         ),
         len,
     ))
 }
 
-fn timestamp(at: DateTime<Utc>, style: &str, now: DateTime<Utc>) -> String {
+fn timestamp(at: DateTime<Utc>, style: &str, now: DateTime<Utc>, zone: Zone) -> String {
     if style == "R" {
         return relative(at, now);
     }
@@ -117,7 +141,7 @@ fn timestamp(at: DateTime<Utc>, style: &str, now: DateTime<Utc>) -> String {
         "F" => "%A, %B %-d, %Y %-I:%M %p",
         _ => "%B %-d, %Y %-I:%M %p",
     };
-    at.format(format).to_string()
+    zone.dt(at).format(format).to_string()
 }
 
 fn relative(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
@@ -178,7 +202,7 @@ mod tests {
     }
 
     fn spans(text: &str) -> Vec<(String, Style)> {
-        render(text, palette::fg(palette::TEXT), &names, now())
+        render(text, palette::fg(palette::TEXT), &names, now(), Zone::Utc)
             .into_iter()
             .flat_map(|line| line.spans)
             .map(|span| (span.content.to_string(), span.style))
@@ -199,7 +223,7 @@ mod tests {
                 base.fg(palette::LINK).add_modifier(Modifier::BOLD)
             )
         );
-        assert_eq!(render("a\n\nb", base, &names, now()).len(), 3);
+        assert_eq!(render("a\n\nb", base, &names, now(), Zone::Utc).len(), 3);
         assert_eq!(spans("2 ** 3")[0], ("2 ** 3".into(), base));
         assert_eq!(spans("Use `/gym season new` now")[1].0, "/gym season new");
         assert_eq!(
@@ -215,6 +239,16 @@ mod tests {
             assert_eq!(got[i * 2], ((*want).into(), mention));
         }
         assert_eq!(spans("<t:1798372800:f>")[0].0, "December 27, 2026 12:00 PM");
+        let zone = Zone::parse("-05:00").unwrap();
+        let at = Utc.with_ymd_and_hms(2026, 12, 20, 12, 5, 0).unwrap();
+        let line = render(
+            &format!("<t:{}:f>", at.timestamp()),
+            base,
+            &names,
+            now(),
+            zone,
+        );
+        assert_eq!(line[0].to_string(), "December 20, 2026 7:05 AM");
         let relative = |offset: i64| {
             let at = now() + chrono::Duration::seconds(offset);
             spans(&format!("<t:{}:R>", at.timestamp()))[0].0.clone()

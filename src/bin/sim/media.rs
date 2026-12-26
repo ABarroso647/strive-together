@@ -4,7 +4,7 @@ use std::time::Duration;
 use gym_tracker_bot::core::FileKind;
 use image::codecs::gif::GifDecoder;
 use image::imageops::FilterType;
-use image::{AnimationDecoder, DynamicImage, ImageFormat};
+use image::{AnimationDecoder, DynamicImage, ImageFormat, Rgba, RgbaImage};
 
 /// Discord shows inline attachments at most this many pixels wide and tall.
 pub const MAX_WIDTH: u32 = 550;
@@ -90,7 +90,7 @@ pub fn decode_avatar(bytes: &[u8]) -> Result<Media, image::ImageError> {
 pub fn decode(bytes: &[u8]) -> Result<Media, image::ImageError> {
     if image::guess_format(bytes)? != ImageFormat::Gif {
         return Ok(Media {
-            frames: vec![shrink(image::load_from_memory(bytes)?)],
+            frames: vec![round_corners(shrink(image::load_from_memory(bytes)?))],
             delays: vec![Duration::ZERO],
         });
     }
@@ -103,7 +103,9 @@ pub fn decode(bytes: &[u8]) -> Result<Media, image::ImageError> {
         let (n, d) = frame.delay().numer_denom_ms();
         let ms = n as u64 / d.max(1) as u64;
         delays.push(Duration::from_millis(if ms <= 10 { 100 } else { ms }));
-        images.push(shrink(DynamicImage::ImageRgba8(frame.into_buffer())));
+        images.push(round_corners(shrink(DynamicImage::ImageRgba8(
+            frame.into_buffer(),
+        ))));
     }
     let (frames, delays) = limit_frames(images, delays, MAX_FRAMES);
     Ok(Media { frames, delays })
@@ -115,6 +117,43 @@ fn shrink(image: DynamicImage) -> DynamicImage {
     }
     let height = (image.height() as u64 * MAX_WIDTH as u64 / image.width() as u64).max(1);
     image.resize_exact(MAX_WIDTH, height as u32, FilterType::Triangle)
+}
+
+fn round_corners(image: DynamicImage) -> DynamicImage {
+    let rgba = image.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let bg = crate::palette::BG_RGB;
+    let mut out = RgbaImage::from_pixel(w, h, Rgba([bg[0], bg[1], bg[2], 255]));
+    let radius = (w.min(h) as f32 * 0.04).max(3.0);
+    let r = radius.min(w as f32 / 2.0).min(h as f32 / 2.0);
+    for (x, y, px) in rgba.enumerate_pixels() {
+        let cx = x as f32 + 0.5;
+        let cy = y as f32 + 0.5;
+        let dx = if cx < r {
+            r - cx
+        } else if cx > w as f32 - r {
+            cx - (w as f32 - r)
+        } else {
+            0.0
+        };
+        let dy = if cy < r {
+            r - cy
+        } else if cy > h as f32 - r {
+            cy - (h as f32 - r)
+        } else {
+            0.0
+        };
+        if dx * dx + dy * dy > r * r {
+            continue;
+        }
+        let a = f32::from(px[3]) / 255.0;
+        let mut c = bg;
+        for i in 0..3 {
+            c[i] = (f32::from(bg[i]) * (1.0 - a) + f32::from(px[i]) * a).round() as u8;
+        }
+        out.put_pixel(x, y, Rgba([c[0], c[1], c[2], 255]));
+    }
+    DynamicImage::ImageRgba8(out)
 }
 
 fn limit_frames<T>(frames: Vec<T>, delays: Vec<Duration>, max: usize) -> (Vec<T>, Vec<Duration>) {
@@ -154,6 +193,9 @@ mod tests {
         let still = decode(&png(40, 20)).unwrap();
         assert_eq!((still.width(), still.frame_at(ms(3000))), (40, 0));
         assert_eq!(still.until_next_frame(ms(3000)), None);
+        let flats = still.frames[0].to_rgb8();
+        assert_eq!(flats.get_pixel(0, 0).0, crate::palette::BG_RGB);
+        assert!((0..40).any(|x| flats.get_pixel(x, 10).0 != crate::palette::BG_RGB));
         let avatar = decode_avatar(&crate::avatars::png("TB", [200, 40, 80])).unwrap();
         let rgb = avatar.frames[0].to_rgb8();
         assert_eq!(rgb.get_pixel(0, 0).0, crate::palette::BG_RGB);

@@ -30,12 +30,16 @@ pub struct ShotCell {
     pub wide: bool,
 }
 
+/// A placement already clipped to the feed viewport by `app::place_image`.
 #[derive(Clone)]
 pub struct ShotImage {
     pub col: u16,
     pub row: i32,
     pub cols: u16,
     pub rows: u16,
+    pub full_cols: u16,
+    pub full_rows: u16,
+    pub skip_rows: u16,
     pub image: DynamicImage,
 }
 
@@ -114,7 +118,14 @@ pub fn render(capture: &Capture) -> RgbImage {
         let mut x = 0;
         while x < capture.cols {
             let cell = capture.cell(x, y);
-            if cell.symbol.trim().is_empty() || cell.wide {
+            if cell.symbol.trim().is_empty()
+                || cell.wide
+                || cell
+                    .symbol
+                    .chars()
+                    .next()
+                    .is_some_and(|c| crate::emoji::key(c).is_some())
+            {
                 x += 1;
                 continue;
             }
@@ -125,6 +136,11 @@ pub fn render(capture: &Capture) -> RgbImage {
                 let next = capture.cell(x, y);
                 if next.symbol.trim().is_empty()
                     || next.wide
+                    || next
+                        .symbol
+                        .chars()
+                        .next()
+                        .is_some_and(|c| crate::emoji::key(c).is_some())
                     || next.fg != fg
                     || next.bold != bold
                     || next.underline != underline
@@ -187,46 +203,76 @@ fn rasterize(svg: &str, width: u32, height: u32) -> RgbImage {
 
 fn composite(canvas: &mut RgbImage, placed: &ShotImage) {
     let (sw, sh) = (placed.image.width().max(1), placed.image.height().max(1));
-    let (cw, ch) = (
-        u32::from(placed.cols) * CELL_W,
-        u32::from(placed.rows) * CELL_H,
+    let (fw, fh) = (
+        u32::from(placed.full_cols) * CELL_W,
+        u32::from(placed.full_rows) * CELL_H,
     );
-    let scale = (cw as f64 / sw as f64).min(ch as f64 / sh as f64);
-    let dw = ((sw as f64 * scale).round() as u32).clamp(1, cw.max(1));
-    let dh = ((sh as f64 * scale).round() as u32).clamp(1, ch.max(1));
+    let scale = (fw as f64 / sw as f64).min(fh as f64 / sh as f64);
+    let dw = ((sw as f64 * scale).round() as u32).clamp(1, fw.max(1));
+    let dh = ((sh as f64 * scale).round() as u32).clamp(1, fh.max(1));
     let resized = placed
         .image
         .resize_exact(dw, dh, FilterType::Triangle)
         .to_rgba8();
-    let mut layer = RgbImage::from_pixel(cw.max(1), ch.max(1), Rgb(palette::BG_RGB));
-    let ox = (cw.saturating_sub(dw)) / 2;
-    let oy = (ch.saturating_sub(dh)) / 2;
+    let mut layer = RgbaImage::new(fw.max(1), fh.max(1));
+    let ox = (fw.saturating_sub(dw)) / 2;
+    let oy = (fh.saturating_sub(dh)) / 2;
     for (x, y, px) in resized.enumerate_pixels() {
-        let bg = palette::BG_RGB;
-        let a = f32::from(px[3]) / 255.0;
-        let mut out = bg;
-        for i in 0..3 {
-            out[i] = (f32::from(bg[i]) * (1.0 - a) + f32::from(px[i]) * a).round() as u8;
-        }
-        if ox + x < cw && oy + y < ch {
-            layer.put_pixel(ox + x, oy + y, Rgb(out));
+        if ox + x < fw && oy + y < fh {
+            layer.put_pixel(ox + x, oy + y, *px);
         }
     }
+    let source_y = u32::from(placed.skip_rows) * CELL_H;
+    let visible_w = u32::from(placed.cols) * CELL_W;
+    let visible_h = u32::from(placed.rows) * CELL_H;
     let dest_x = i32::from(placed.col) * CELL_W as i32;
     let dest_y = placed.row * CELL_H as i32;
-    for y in 0..layer.height() {
+    for y in 0..visible_h {
         let ty = dest_y + y as i32;
         if ty < 0 || ty >= canvas.height() as i32 {
             continue;
         }
-        for x in 0..layer.width() {
+        let sy = source_y + y;
+        if sy >= layer.height() {
+            continue;
+        }
+        for x in 0..visible_w {
             let tx = dest_x + x as i32;
             if tx < 0 || tx >= canvas.width() as i32 {
                 continue;
             }
-            canvas.put_pixel(tx as u32, ty as u32, *layer.get_pixel(x, y));
+            let px = *layer.get_pixel(x, sy);
+            let a = f32::from(px[3]) / 255.0;
+            if a <= 0.0 {
+                continue;
+            }
+            let dst = canvas.get_pixel(tx as u32, ty as u32).0;
+            let mut out = dst;
+            for i in 0..3 {
+                out[i] = (f32::from(dst[i]) * (1.0 - a) + f32::from(px[i]) * a).round() as u8;
+            }
+            canvas.put_pixel(tx as u32, ty as u32, Rgb(out));
         }
     }
+}
+
+#[cfg(test)]
+fn glyph_bitmap(symbol: &str) -> RgbImage {
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><text x="0" y="{BASELINE}" font-family="DejaVu Sans Mono" font-size="{FONT_SIZE:.2}" fill="#ffffff" xml:space="preserve">{}</text></svg>"##,
+        gym_tracker_bot::images::escape_svg(symbol)
+    );
+    rasterize(&svg, 20, 20)
+}
+
+/// Whether the bundled mono font draws `symbol` (space and empty cells are always covered).
+#[cfg(test)]
+pub fn glyph_renders(symbol: &str) -> bool {
+    let symbol = symbol.trim();
+    if symbol.is_empty() {
+        return true;
+    }
+    glyph_bitmap(symbol) != glyph_bitmap("\u{10fffd}")
 }
 
 pub fn png(capture: &Capture) -> Vec<u8> {
@@ -308,7 +354,8 @@ mod tests {
     use crate::feed::Bot;
     use crate::fixture::app;
     use crate::images::Images;
-    use gym_tracker_bot::sim::{Driver, Sim};
+    use gym_tracker_bot::core::Post;
+    use gym_tracker_bot::sim::{Author, Driver, Event, Sim, scenarios};
     use ratatui::style::Style;
     use std::time::Instant;
 
@@ -360,6 +407,9 @@ mod tests {
                 row: 2,
                 cols: 4,
                 rows: 2,
+                full_cols: 4,
+                full_rows: 2,
+                skip_rows: 0,
                 image: solid,
             }],
         );
@@ -416,5 +466,180 @@ mod tests {
         assert!(count(CELL_W, 3 * CELL_W, red) > count(4 * CELL_W, 6 * CELL_W, red));
         let underline_y = BASELINE + 2;
         assert!((7 * CELL_W..8 * CELL_W).any(|x| image.get_pixel(x, underline_y).0 == red));
+    }
+
+    fn check_capture_glyphs(capture: &Capture) {
+        assert!(glyph_renders("A"));
+        assert!(!glyph_renders("\u{10fffd}"));
+        assert!(!glyph_renders("💪"));
+        for y in 0..capture.rows {
+            for x in 0..capture.cols {
+                let cell =
+                    &capture.cells[usize::from(y) * usize::from(capture.cols) + usize::from(x)];
+                let symbol = cell.symbol.trim();
+                if symbol.is_empty() {
+                    continue;
+                }
+                let covered = capture.images.iter().any(|img| {
+                    let (cx, cy) = (i32::from(x), i32::from(y));
+                    cx >= i32::from(img.col)
+                        && cx < i32::from(img.col) + i32::from(img.cols)
+                        && cy >= img.row
+                        && cy < img.row + i32::from(img.rows)
+                });
+                if symbol
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| crate::emoji::key(ch).is_some())
+                {
+                    assert!(covered, "emoji/glyph {symbol:?} at {x},{y} has no image");
+                } else if !covered {
+                    assert!(glyph_renders(symbol), "missing glyph {symbol:?} at {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn image_taker_has_no_missing_glyphs_and_draws_emoji_and_command_icon() {
+        let t = Instant::now();
+        let at = crate::fixture::now();
+        let content = "💪 📷 🚩 ✅ ❌ 🗑️ 🏖️ 🏁 🔥 🎯 🪪 🪦 📈 🏆 📊 👇 🙂 📎";
+        let events = vec![
+            Event::Clock(at),
+            Event::Command {
+                user: "Adam".into(),
+                line: "/gym log push".into(),
+            },
+            Event::Post {
+                id: 1,
+                author: Author::Bot,
+                post: Post {
+                    content: content.into(),
+                    files: Vec::new(),
+                    react_with: Vec::new(),
+                },
+            },
+        ];
+        struct EmojiDriver {
+            events: Vec<Event>,
+            at: chrono::DateTime<chrono::Utc>,
+        }
+        impl Driver for EmojiDriver {
+            fn users(&self) -> Vec<String> {
+                vec!["Adam".into()]
+            }
+            fn now(&self) -> chrono::DateTime<chrono::Utc> {
+                self.at
+            }
+            fn history(&self) -> &[Event] {
+                &self.events
+            }
+            fn mention(&self, _: u64) -> Option<String> {
+                None
+            }
+            fn run_line(&mut self, _: &str, _: &str) -> Vec<Event> {
+                Vec::new()
+            }
+        }
+        let mut picker = ratatui_image::picker::Picker::halfblocks();
+        picker.set_protocol_type(ratatui_image::picker::ProtocolType::Halfblocks);
+        let mut app = crate::app::App::new(
+            Box::new(EmojiDriver {
+                events: events.clone(),
+                at,
+            }),
+            Images::new(picker),
+            1.0,
+            true,
+            Bot::default(),
+        );
+        let capture = app.capture(120, 30, t);
+        check_capture_glyphs(&capture);
+        let keys: Vec<&str> = app.glyphs().iter().map(|g| g.key.as_str()).collect();
+        for want in [
+            "1f4aa", "1f4f7", "1f6a9", "2705", "274c", "1f5d1", "1f3d6", "1f3c1", "1f525", "1f3af",
+            "1faaa", "1faa6", "1f4c8", "1f3c6", "1f4ca", "1f447", "1f642", "1f4ce", "command",
+        ] {
+            assert!(
+                keys.contains(&want),
+                "missing glyph placement {want}: {keys:?}"
+            );
+        }
+        let png = png(&capture);
+        let image = image::load_from_memory(&png).unwrap().to_rgb8();
+        assert!(
+            image.pixels().any(|p| {
+                (p.0[0] as i16 - 0x54).abs() < 12
+                    && (p.0[1] as i16 - 0x6c).abs() < 12
+                    && (p.0[2] as i16 - 0xeb).abs() < 12
+            }),
+            "command icon blue pixels missing"
+        );
+        assert!(
+            image
+                .pixels()
+                .any(|p| p.0[0] > 180 && p.0[1] < 140 && p.0[2] < 100),
+            "Twemoji colour pixels missing"
+        );
+        for scenario in scenarios() {
+            let mut picker = ratatui_image::picker::Picker::halfblocks();
+            picker.set_protocol_type(ratatui_image::picker::ProtocolType::Halfblocks);
+            let mut app = crate::app::App::new(
+                Box::new((scenario.build)()),
+                Images::new(picker),
+                1.0,
+                true,
+                Bot::default(),
+            );
+            let capture = app.capture(140, 45, t);
+            check_capture_glyphs(&capture);
+        }
+    }
+
+    #[test]
+    fn images_clip_to_the_message_viewport() {
+        let t = Instant::now();
+        let mut picker = ratatui_image::picker::Picker::halfblocks();
+        picker.set_protocol_type(ratatui_image::picker::ProtocolType::Halfblocks);
+        let mut sim = Sim::demo();
+        let users = sim.users();
+        sim.run_line(&users[1], "/gym log push image:bench.png");
+        let mut app = crate::app::App::new(
+            Box::new(sim),
+            Images::new(picker),
+            1.0,
+            true,
+            Bot::default(),
+        );
+        let (w, h) = (80u16, 15u16);
+        let pages = app.capture_pages(w, h, t);
+        let body_bottom = 2 + (h - 6);
+        assert!(
+            pages
+                .iter()
+                .any(|capture| capture.images.iter().any(|img| {
+                    img.cols > 10 && (img.skip_rows > 0 || img.rows < img.full_rows)
+                })),
+            "expected a photo crossing the viewport edge"
+        );
+        for capture in &pages {
+            assert!(
+                capture.images.iter().all(|img| {
+                    img.row >= 2
+                        && img.row + i32::from(img.rows) <= i32::from(body_bottom)
+                        && u16::from(img.col) + img.cols <= w
+                }),
+                "every image slice stays inside the feed viewport"
+            );
+            let png = render(capture);
+            for (col, row) in [(18u16, 0u16), (30, h - 2)] {
+                let cell = &capture.cells[usize::from(row) * usize::from(w) + usize::from(col)];
+                let px = png
+                    .get_pixel(u32::from(col) * CELL_W + 5, u32::from(row) * CELL_H + 10)
+                    .0;
+                assert_eq!(px, cell.bg, "image painted over row {row} col {col}");
+            }
+        }
     }
 }

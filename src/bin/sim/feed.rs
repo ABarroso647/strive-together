@@ -21,7 +21,7 @@ impl Bot {
     pub fn named(name: impl Into<String>) -> Self {
         let name = name.into();
         Self {
-            color: palette::avatar(&name),
+            color: palette::NAME,
             avatar: initials(&name),
             name,
         }
@@ -435,7 +435,7 @@ mod tests {
         let named = Bot::named("Test Bot");
         assert_eq!(
             (named.name.as_str(), named.avatar.as_str(), named.color),
-            ("Test Bot", "TB", palette::avatar("Test Bot"))
+            ("Test Bot", "TB", palette::NAME)
         );
         let mut custom = feed_with(&[]);
         custom.bot = Bot::named("Tester Bot");

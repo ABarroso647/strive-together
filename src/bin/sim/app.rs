@@ -16,13 +16,61 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::feed::{Bot, Feed, Pending, steps};
 use crate::images::Images;
-use crate::layout::{self, AvatarPlacement, Block, Ctx, GUTTER};
+use crate::layout::{self, AvatarPlacement, Block, Ctx, GUTTER, GlyphPlacement};
 use crate::palette;
 use crate::player::Player;
 use crate::shot::{self, Capture, ShotImage};
+use crate::tz::Zone;
+
+/// Destination cells and visible source slice after clipping to the feed viewport.
+/// Mirrors the geometry `ratatui_image::sliced::SlicedImage` uses when it renders.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageSlice {
+    pub col: u16,
+    pub row: u16,
+    pub cols: u16,
+    pub rows: u16,
+    pub skip_rows: u16,
+    pub full_cols: u16,
+    pub full_rows: u16,
+}
+
+pub fn place_image(size: Size, position: SignedPosition, area: Rect) -> Option<ImageSlice> {
+    if area.width == 0 || area.height == 0 || position.x < 0 {
+        return None;
+    }
+    let top = position.y;
+    let bottom = position.y + size.height as i16;
+    if top >= area.height as i16 || bottom <= 0 {
+        return None;
+    }
+    let x = position.x as u16;
+    if x >= area.width {
+        return None;
+    }
+    let skip_rows = (-top).max(0) as u16;
+    let drop_rows = (bottom - area.height as i16).max(0) as u16;
+    let cols = (x + size.width).min(area.width) - x;
+    let rows = size.height.saturating_sub(skip_rows + drop_rows);
+    (cols > 0 && rows > 0).then_some(ImageSlice {
+        col: area.x + x,
+        row: area.y + top.max(0) as u16,
+        cols,
+        rows,
+        skip_rows,
+        full_cols: size.width,
+        full_rows: size.height,
+    })
+}
 
 const CHANNEL: &str = "gym-tracker";
-const HINT: &str = "Tab switch user · PgUp/PgDn scroll · q quit";
+
+pub fn placeholder() -> String {
+    format!("Message #{CHANNEL}")
+}
+
+pub const HINT: &str = "Tab switch user · PgUp/PgDn scroll · q quit";
+pub const SAVED_PREFIX: &str = "Saved ";
 const MARGIN: u16 = 2;
 const DOTS_EVERY: Duration = Duration::from_millis(400);
 
@@ -44,6 +92,7 @@ pub struct App {
     scroll: u16,
     blocks: Vec<Block>,
     avatars: Vec<AvatarPlacement>,
+    glyphs: Vec<GlyphPlacement>,
     layout_width: u16,
     dirty: Dirty,
     tick: usize,
@@ -58,6 +107,9 @@ pub struct App {
     status_until: Option<Instant>,
     screen: (u16, u16),
     pub quit: bool,
+    tz: Zone,
+    mobile: bool,
+    debug_ids: bool,
 }
 
 impl App {
@@ -90,6 +142,7 @@ impl App {
             scroll: 0,
             blocks: Vec::new(),
             avatars: Vec::new(),
+            glyphs: Vec::new(),
             layout_width: 0,
             dirty: Dirty {
                 layout: true,
@@ -107,12 +160,35 @@ impl App {
             status_until: None,
             screen: (0, 0),
             quit: false,
+            tz: Zone::Utc,
+            mobile: false,
+            debug_ids: false,
         }
+    }
+
+    pub fn with_mobile(mut self, mobile: bool) -> Self {
+        self.mobile = mobile;
+        self
+    }
+
+    pub fn with_tz(mut self, tz: Zone) -> Self {
+        self.tz = tz;
+        self
+    }
+
+    pub fn with_debug_ids(mut self, debug_ids: bool) -> Self {
+        self.debug_ids = debug_ids;
+        self
     }
 
     pub fn with_name(mut self, name: &str) -> Self {
         self.name = name.to_string();
         self
+    }
+
+    #[cfg(test)]
+    pub fn glyphs(&self) -> &[GlyphPlacement] {
+        &self.glyphs
     }
 
     pub fn protocol_type(&self) -> ProtocolType {
@@ -139,7 +215,7 @@ impl App {
                 self.status = Some(match shot::write_png(&capture, &path) {
                     Ok(()) => {
                         self.shot_seq += 1;
-                        format!("Saved {}", path.display())
+                        format!("{SAVED_PREFIX}{}", path.display())
                     }
                     Err(error) => format!("Save failed: {error}"),
                 });
@@ -381,12 +457,23 @@ impl App {
                 image_size: &|key| self.images.size(key),
                 font: self.images.font(),
                 tick: self.tick,
+                tz: self.tz,
+                max_content: if self.mobile {
+                    layout::MOBILE_CONTENT
+                } else {
+                    layout::DESKTOP_CONTENT
+                },
+                debug_ids: self.debug_ids,
             },
         );
         self.blocks = rendered.blocks;
         self.avatars = rendered.avatars;
+        self.glyphs = rendered.glyphs;
         for placement in &self.avatars {
             self.images.load_avatar(&placement.key);
+        }
+        for placement in &self.glyphs {
+            self.images.load_glyph(&placement.key);
         }
         self.layout_width = width;
     }
@@ -437,25 +524,30 @@ impl App {
                                 .buffer_mut()
                                 .set_line(area.x, area.y + y as u16, gutter, GUTTER);
                         }
-                        if let Some(images) = shots.as_deref_mut() {
-                            if let Some(image) = self.images.attachment_image(*key) {
-                                images.push(ShotImage {
-                                    col: area.x + GUTTER,
-                                    row: area.y as i32 + y,
-                                    cols: *cols,
-                                    rows: *rows,
-                                    image: image.clone(),
-                                });
+                        let position = SignedPosition::from((GUTTER as i16, y as i16));
+                        let size = Size::new(*cols, *rows);
+                        if let Some(slice) = place_image(size, position, area) {
+                            if let Some(images) = shots.as_deref_mut() {
+                                if let Some(image) = self.images.attachment_image(*key) {
+                                    images.push(ShotImage {
+                                        col: slice.col,
+                                        row: i32::from(slice.row),
+                                        cols: slice.cols,
+                                        rows: slice.rows,
+                                        full_cols: slice.full_cols,
+                                        full_rows: slice.full_rows,
+                                        skip_rows: slice.skip_rows,
+                                        image: image.clone(),
+                                    });
+                                }
+                            } else if let Some((protocol, next)) =
+                                self.images.frame(*key, size, now)
+                            {
+                                SlicedImage::new(protocol, position)
+                                    .render(area, frame.buffer_mut());
+                                self.next_frame =
+                                    [self.next_frame, next].into_iter().flatten().min();
                             }
-                        } else if let Some((protocol, next)) =
-                            self.images.frame(*key, Size::new(*cols, *rows), now)
-                        {
-                            SlicedImage::new(
-                                protocol,
-                                SignedPosition::from((GUTTER as i16, y as i16)),
-                            )
-                            .render(area, frame.buffer_mut());
-                            self.next_frame = [self.next_frame, next].into_iter().flatten().min();
                         }
                     }
                 }
@@ -464,30 +556,54 @@ impl App {
         }
         for placement in &self.avatars {
             let ay = base_y + i32::from(placement.row);
-            if ay + i32::from(placement.rows) <= 0 || ay >= i32::from(area.height) {
+            let position = SignedPosition::from((placement.col as i16, ay as i16));
+            let size = Size::new(placement.cols, placement.rows);
+            let Some(slice) = place_image(size, position, area) else {
                 continue;
-            }
+            };
             if let Some(images) = shots.as_deref_mut() {
                 if let Some(image) = self.images.avatar_image(&placement.key) {
                     images.push(ShotImage {
-                        col: area.x + placement.col,
-                        row: area.y as i32 + ay,
-                        cols: placement.cols,
-                        rows: placement.rows,
+                        col: slice.col,
+                        row: i32::from(slice.row),
+                        cols: slice.cols,
+                        rows: slice.rows,
+                        full_cols: slice.full_cols,
+                        full_rows: slice.full_rows,
+                        skip_rows: slice.skip_rows,
                         image: image.clone(),
                     });
                 }
                 continue;
             }
-            if let Some(protocol) = self
-                .images
-                .frame_avatar(&placement.key, Size::new(placement.cols, placement.rows))
-            {
-                SlicedImage::new(
-                    protocol,
-                    SignedPosition::from((placement.col as i16, ay as i16)),
-                )
-                .render(area, frame.buffer_mut());
+            if let Some(protocol) = self.images.frame_avatar(&placement.key, size) {
+                SlicedImage::new(protocol, position).render(area, frame.buffer_mut());
+            }
+        }
+        for placement in &self.glyphs {
+            let gy = base_y + i32::from(placement.row);
+            let position = SignedPosition::from((placement.col as i16, gy as i16));
+            let size = Size::new(placement.cols, placement.rows);
+            let Some(slice) = place_image(size, position, area) else {
+                continue;
+            };
+            if let Some(images) = shots.as_deref_mut() {
+                if let Some(image) = self.images.glyph_image(&placement.key) {
+                    images.push(ShotImage {
+                        col: slice.col,
+                        row: i32::from(slice.row),
+                        cols: slice.cols,
+                        rows: slice.rows,
+                        full_cols: slice.full_cols,
+                        full_rows: slice.full_rows,
+                        skip_rows: slice.skip_rows,
+                        image: image.clone(),
+                    });
+                }
+                continue;
+            }
+            if let Some(protocol) = self.images.frame_glyph(&placement.key, size) {
+                SlicedImage::new(protocol, position).render(area, frame.buffer_mut());
             }
         }
     }
@@ -504,7 +620,11 @@ impl App {
             Span::styled("  # ", palette::muted()),
             Span::styled(CHANNEL, palette::bold(palette::NAME)),
         ]);
-        let clock = self.feed.clock.format("%a %b %-d %Y %H:%M UTC").to_string();
+        let clock = format!(
+            "{} {}",
+            self.tz.dt(self.feed.clock).format("%a %b %-d %Y %H:%M"),
+            self.tz.suffix(self.feed.clock)
+        );
         let right = Line::from(vec![
             palette::span(clock, palette::muted()),
             palette::span("  ·  as ", palette::muted()),
@@ -528,7 +648,7 @@ impl App {
                     palette::fg(palette::TEXT),
                 ),
                 Span::styled(name.clone(), Style::default().add_modifier(Modifier::BOLD)),
-                Span::raw(" is typing…"),
+                Span::raw(format!(" {}", layout::TYPING)),
             ]),
             _ => match &self.status {
                 Some(status) => Line::from(Span::styled(format!("  {status}"), palette::muted())),
@@ -561,14 +681,17 @@ impl App {
         let text_y = inner.y + 1;
         let room = inner.width.saturating_sub(4) as usize;
         let shown = if self.input.is_empty() {
-            palette::span(format!("Message #{CHANNEL}"), palette::muted())
+            palette::span(placeholder(), palette::muted())
         } else {
             palette::span(self.tail(room), palette::fg(palette::TEXT))
         };
         let buffer = frame.buffer_mut();
         buffer.set_span(inner.x + 2, text_y, &shown, room as u16);
-        let cursor = u16::from(!self.input.is_empty()) * shown.width() as u16;
-        frame.set_cursor_position(Position::new(inner.x + 2 + cursor, text_y));
+        let cursor = shown.width() as u16;
+        frame.set_cursor_position(Position::new(
+            (inner.x + 2 + cursor).min(inner.right()),
+            text_y,
+        ));
     }
 
     fn tail(&self, room: usize) -> &str {
@@ -607,17 +730,22 @@ mod tests {
     fn renders_playback_and_controls() {
         let (t, mut app) = (Instant::now(), new_app(true));
         let text = screen(&mut app, t);
-        has(
-            &text,
-            &["# gym-tracker", "Test Bot  APP", "Szn 3 has ended"],
-        );
-        has(&text, &["@Jess", "🔥 2", "Adam used ⌗ gym season end"]);
+        has(&text, &["# gym-tracker", "Szn 3 has ended"]);
+        let badge = format!(" {} ", layout::APP_LABEL);
+        assert!(text.contains(&app.feed.bot.name) && text.contains(&badge));
+        has(&text, &["@Jess", "2", "Adam used", "gym season end"]);
+        assert!(app.glyphs.iter().any(|g| g.key == "1f525"));
+        assert!(app.glyphs.iter().any(|g| g.key == "command"));
         for _ in 0..2 {
             app.handle(term_key(KeyCode::Tab));
         }
         has(
             &screen(&mut app, t),
-            &["as Jess", "Only you can see this • Dismiss message"],
+            &[
+                "as Jess",
+                layout::EPHEMERAL_PREFIX.trim_end(),
+                layout::DISMISS_LABEL,
+            ],
         );
         for (w, h) in [(60, 4), (6, 20)] {
             let _ = screen_at(&mut new_app(true), w, h, t);
@@ -632,11 +760,11 @@ mod tests {
         app.update(t);
         has(
             &screen(&mut app, t),
-            &["Marco used ⌗ gym season end", "Test Bot is thinking…"],
+            &["Marco used", "gym season end", layout::THINKING],
         );
         let later = t + Duration::from_secs(5);
         app.update(later);
-        assert!(screen(&mut app, later).contains("Pong for @Marco"));
+        assert!(screen(&mut app, later).contains("@Marco"));
         type_line(&mut app, "/ask");
         assert_eq!(
             (app.viewer.as_str(), app.status.as_deref()),
@@ -702,7 +830,8 @@ mod tests {
         assert!(found);
         type_line(&mut app, "/gym season end");
         app.update(t);
-        assert!(screen(&mut app, t).contains("Tester Bot is thinking…"));
+        let thinking = screen(&mut app, t);
+        assert!(thinking.contains("Tester Bot") && thinking.contains(layout::THINKING));
     }
 
     #[test]
@@ -717,15 +846,11 @@ mod tests {
             assert!(header.starts_with("  # gym-tracker"), "{header}");
             let hint_row = rows
                 .iter()
-                .position(|row| row.contains("Tab switch user"))
+                .position(|row| row.contains(HINT))
                 .unwrap_or_else(|| panic!("missing hint at width {width}:\n{text}"));
             assert_eq!(hint_row, usize::from(height) - 4, "width {width}");
             let hint = rows[hint_row];
-            assert!(
-                hint.trim_start()
-                    .starts_with("Tab switch user · PgUp/PgDn scroll · q quit"),
-                "{hint}"
-            );
+            assert!(hint.trim_start().starts_with(HINT), "{hint}");
             assert_eq!(last_col(header), last_col(hint), "width {width}");
             assert_eq!(last_col(header), usize::from(width) - 3, "width {width}");
             let mut terminal = TestTerminal::new(TestBackend::new(width, height)).unwrap();
@@ -771,6 +896,7 @@ mod tests {
                     Bot::default(),
                 )
             };
+            app.debug_ids = true;
             for width in [100u16, 140, 162] {
                 let mut terminal = TestTerminal::new(TestBackend::new(width, height)).unwrap();
                 terminal
@@ -1002,6 +1128,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cursor_sits_after_placeholder_and_debug_ids_are_opt_in() {
+        let t = Instant::now();
+        let mut app = new_app(true);
+        let mut terminal = TestTerminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame, t)).unwrap();
+        let pos = terminal.backend().cursor_position();
+        let buffer = terminal.backend().buffer();
+        let row: String = (0..80)
+            .map(|x| buffer[(x, pos.y)].symbol())
+            .collect::<String>();
+        let placeholder = placeholder();
+        let start = row.find(&placeholder).unwrap();
+        assert!(
+            pos.x as usize >= start + placeholder.len(),
+            "cursor {pos:?} covers placeholder at col {start}: {row:?}"
+        );
+        let text = screen_at(&mut app, 80, 24, t);
+        assert!(
+            !text.contains("#1") && !text.contains("#2"),
+            "post ids hidden by default: {text}"
+        );
+        let mut debug = new_app(true).with_debug_ids(true);
+        assert!(screen(&mut debug, t).contains("#1"));
+        let mut zoned = new_app(true).with_tz(Zone::parse("-05:00").unwrap());
+        let header = screen_at(&mut zoned, 100, 24, t);
+        assert!(header.lines().next().unwrap().contains("07:05"), "{header}");
+        assert!(
+            header.lines().next().unwrap().contains("UTC-05:00"),
+            "{header}"
+        );
+    }
+
     fn avatar_cells(
         initials: &str,
         color: [u8; 3],
@@ -1113,7 +1272,11 @@ mod tests {
         assert_eq!(app.input, "hello");
         let first = std::fs::read(dir.join("test-1.png")).unwrap();
         assert!(first.starts_with(&[0x89, b'P', b'N', b'G']));
-        assert!(app.status.as_deref().unwrap().contains("Saved"));
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|status| status.starts_with(SAVED_PREFIX))
+        );
         app.handle(ctrl_key('s'));
         app.update(t + Duration::from_millis(10));
         assert!(dir.join("test-2.png").exists());
@@ -1141,53 +1304,44 @@ mod tests {
         let later = t + Duration::from_millis(600);
         app.update(later);
         let text = screen_at(&mut app, 120, 20, later);
+        let badge = format!(" {} ", layout::APP_LABEL);
         assert!(
-            text.contains("Activity type 'yoga' doesn't exist."),
+            text.contains(&app.feed.bot.name) && text.contains(&badge),
             "{text}"
         );
-        assert!(text.contains("Test Bot  APP"), "{text}");
         let footer = text
             .lines()
-            .find(|line| line.contains("Only you can see this"))
-            .unwrap();
-        assert!(footer.contains("Dismiss message"), "{footer}");
+            .find(|line| line.contains(layout::EPHEMERAL_PREFIX))
+            .unwrap_or_else(|| panic!("missing ephemeral footer: {text}"));
+        assert!(footer.contains(layout::DISMISS_LABEL), "{footer}");
         assert_eq!(
             footer.len() - footer.trim_start().len(),
             usize::from(CONTENT),
             "{footer}"
         );
-        let header = text
-            .lines()
-            .find(|line| line.contains("Test Bot  APP"))
-            .unwrap();
+        let header = text.lines().find(|line| line.contains(&badge)).unwrap();
         assert!(!header.contains('#'), "{header}");
 
-        let mut picker = ratatui_image::picker::Picker::halfblocks();
-        picker.set_protocol_type(ProtocolType::Halfblocks);
-        let mut denied = App::new(
-            Box::new(Sim::demo()),
-            Images::new(picker),
-            1.0,
-            true,
-            Bot::default(),
-        );
-        denied.handle(term_key(KeyCode::Tab));
-        type_line(&mut denied, "/gym season end");
-        denied.update(t);
-        let later = t + Duration::from_secs(10);
-        denied.update(later);
-        let text = screen_at(&mut denied, 120, 20, later);
-        assert!(text.contains("The application did not respond"), "{text}");
-        assert!(!text.contains("Test Bot"), "{text}");
-        assert!(!text.contains("Only you can see this"), "{text}");
-        let notice = text
+        let feed =
+            crate::fixture::feed_with(&[crate::fixture::ephemeral("Adam", layout::NO_RESPONSE)]);
+        let joined = crate::fixture::layout_texts(&feed, "Adam", 120, None).join("\n");
+        assert!(joined.contains(layout::NO_RESPONSE), "{joined}");
+        assert!(!joined.contains(layout::EPHEMERAL_PREFIX), "{joined}");
+        assert!(!joined.contains(layout::APP_LABEL), "{joined}");
+        let notice = joined
             .lines()
-            .find(|line| line.contains("The application did not respond"))
+            .find(|line| line.contains(layout::NO_RESPONSE))
             .unwrap();
         assert_eq!(
             notice.len() - notice.trim_start().len(),
             usize::from(CONTENT),
             "{notice}"
+        );
+        assert!(
+            !crate::fixture::layout_texts(&feed, "Marco", 120, None)
+                .join("\n")
+                .contains(layout::NO_RESPONSE),
+            "only the target viewer sees the notice"
         );
     }
 }

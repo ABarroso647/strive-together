@@ -16,6 +16,7 @@ use crate::feed::{self, Audience, Body, Bot, Entry, Feed, Invocation, Pending, R
 use crate::images::Images;
 use crate::layout::{self, Block, Ctx};
 use crate::player::Player;
+use crate::tz::Zone;
 
 const USERS: [&str; 3] = ["Adam", "Marco", "Jess"];
 
@@ -190,6 +191,9 @@ pub fn layout_blocks(
         image_size: &image_size,
         font: (10, 20),
         tick: 0,
+        tz: Zone::Utc,
+        max_content: layout::DESKTOP_CONTENT,
+        debug_ids: false,
     };
     layout::layout(feed, &ctx).blocks
 }

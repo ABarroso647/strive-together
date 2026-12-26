@@ -1,19 +1,33 @@
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use gym_tracker_bot::core::{File, FileKind};
 use gym_tracker_bot::sim::Author;
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthChar;
 
+use crate::emoji;
 use crate::feed::{
     Audience, Body, Bot, Entry, Feed, Invocation, Pending, Reactions, Reply, starts_group,
 };
 use crate::markdown::{self, Resolve};
 use crate::media;
 use crate::palette;
+use crate::tz::Zone;
 use crate::wrap::wrap;
 
 pub const GUTTER: u16 = 8;
-const NO_RESPONSE: &str = "The application did not respond";
+pub const DESKTOP_CONTENT: u16 = 95;
+pub const MOBILE_CONTENT: u16 = 38;
+pub const NO_RESPONSE: &str = "The application did not respond";
+pub const EPHEMERAL_PREFIX: &str = "Only you can see this • ";
+pub const DISMISS_LABEL: &str = "Dismiss message";
+pub const THINKING: &str = "is thinking…";
+pub const TYPING: &str = "is typing…";
+pub const TODAY_AT: &str = "Today at ";
+pub const YESTERDAY_AT: &str = "Yesterday at ";
+pub const APP_LABEL: &str = "APP";
+pub const USED_SEPARATOR: &str = " used ";
+pub const ADD_REACTION_EMOJI: &str = "🙂";
 pub type MediaKey = (usize, usize);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -31,9 +45,20 @@ pub struct AvatarPlacement {
     pub rows: u16,
 }
 
+/// A Twemoji or app-command icon drawn over the cells of one line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlyphPlacement {
+    pub key: String,
+    pub row: u16,
+    pub col: u16,
+    pub cols: u16,
+    pub rows: u16,
+}
+
 pub struct Layout {
     pub blocks: Vec<Block>,
     pub avatars: Vec<AvatarPlacement>,
+    pub glyphs: Vec<GlyphPlacement>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -63,6 +88,9 @@ pub struct Ctx<'a> {
     pub image_size: &'a dyn Fn(MediaKey) -> Option<(u32, u32)>,
     pub font: (u16, u16),
     pub tick: usize,
+    pub tz: Zone,
+    pub max_content: u16,
+    pub debug_ids: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -119,12 +147,29 @@ struct Message<'a> {
     content: Vec<Line<'static>>,
     files: Vec<(MediaKey, &'a File)>,
     kind: Kind<'a>,
+    highlight: bool,
+}
+
+fn mentions_viewer(content: &str, ctx: &Ctx) -> bool {
+    let mut rest = content;
+    while let Some(pos) = rest.find("<@") {
+        rest = &rest[pos + 2..];
+        let rest_trimmed = rest.strip_prefix('!').unwrap_or(rest);
+        let end = rest_trimmed.find('>').unwrap_or(0);
+        if let Ok(id) = rest_trimmed[..end].parse::<u64>()
+            && (ctx.resolve)(id).as_deref() == Some(ctx.viewer)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn layout(feed: &Feed, ctx: &Ctx) -> Layout {
     let mut out = Out {
         blocks: Vec::new(),
         avatars: Vec::new(),
+        glyphs: Vec::new(),
         rows: 0,
         ctx,
         now: feed.clock,
@@ -132,10 +177,11 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Layout {
     };
     let mut previous: Option<&Entry> = None;
     for entry in feed.entries.iter().filter(|e| e.visible_to(ctx.viewer)) {
-        let new_day = previous.is_none_or(|p| p.at.date_naive() != entry.at.date_naive());
+        let day = ctx.tz.dt(entry.at).date_naive();
+        let new_day = previous.is_none_or(|p| ctx.tz.dt(p.at).date_naive() != day);
         if new_day {
             out.blank();
-            out.divider(entry.at.date_naive());
+            out.divider(day);
         }
         match &entry.body {
             Body::Command(invocation) => {
@@ -151,7 +197,7 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Layout {
                 });
             }
             Body::Reply { invoked, reply } => {
-                let (actor, content, files, kind, first) = match reply {
+                let (actor, content, files, kind, first, highlight) = match reply {
                     Reply::Post { id, author, post } => (
                         match author {
                             Author::Bot => Actor::Bot,
@@ -162,6 +208,7 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Layout {
                             palette::fg(palette::TEXT),
                             ctx.resolve,
                             feed.clock,
+                            ctx.tz,
                         ),
                         post.files
                             .iter()
@@ -173,6 +220,7 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Layout {
                             reactions: feed.reactions_on(*id),
                         },
                         new_day || starts_group(previous, entry),
+                        mentions_viewer(&post.content, ctx),
                     ),
                     Reply::Ephemeral { text, .. } if text == NO_RESPONSE => (
                         Actor::Bot,
@@ -180,13 +228,21 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Layout {
                         Vec::new(),
                         Kind::Notice,
                         true,
+                        false,
                     ),
                     Reply::Ephemeral { text, .. } => (
                         Actor::Bot,
-                        markdown::render(text, palette::fg(palette::TEXT), ctx.resolve, feed.clock),
+                        markdown::render(
+                            text,
+                            palette::fg(palette::TEXT),
+                            ctx.resolve,
+                            feed.clock,
+                            ctx.tz,
+                        ),
                         Vec::new(),
                         Kind::Ephemeral,
                         true,
+                        false,
                     ),
                 };
                 out.message(Message {
@@ -197,6 +253,7 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Layout {
                     content,
                     files,
                     kind,
+                    highlight,
                 });
             }
         }
@@ -212,22 +269,25 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Layout {
             actor: Actor::Bot,
             at: None,
             content: vec![Line::from(palette::span(
-                format!("{dots:<3} {} is thinking…", feed.bot.name),
+                format!("{dots:<3} {} {THINKING}", feed.bot.name),
                 palette::fg(palette::MUTED).add_modifier(Modifier::ITALIC),
             ))],
             files: Vec::new(),
             kind: Kind::Thinking(audience.clone()),
+            highlight: false,
         });
     }
     Layout {
         blocks: out.blocks,
         avatars: out.avatars,
+        glyphs: out.glyphs,
     }
 }
 
 struct Out<'a> {
     blocks: Vec<Block>,
     avatars: Vec<AvatarPlacement>,
+    glyphs: Vec<GlyphPlacement>,
     rows: u16,
     ctx: &'a Ctx<'a>,
     now: DateTime<Utc>,
@@ -236,6 +296,26 @@ struct Out<'a> {
 
 impl Out<'_> {
     fn text(&mut self, line: Line<'static>) {
+        let mut col = 0u16;
+        for span in &line.spans {
+            for ch in span.content.chars() {
+                if let Some(key) = emoji::key(ch) {
+                    let cols = emoji::columns(key);
+                    self.glyphs.push(GlyphPlacement {
+                        key: key.to_string(),
+                        row: self.rows,
+                        col,
+                        cols,
+                        rows: 1,
+                    });
+                    let advance = ch.width().unwrap_or(0).max(1) as u16;
+                    col += advance.max(if key == "command" { advance } else { cols });
+                } else if ch == '\u{fe0f}' {
+                } else {
+                    col += ch.width().unwrap_or(0) as u16;
+                }
+            }
+        }
         self.blocks.push(Block::Text(line));
         self.rows += 1;
     }
@@ -266,9 +346,8 @@ impl Out<'_> {
 
     fn message(&mut self, message: Message) {
         let notice = matches!(message.kind, Kind::Notice);
-        if message.first {
-            self.blank();
-        }
+        let highlight = message.highlight && !notice;
+        self.blank();
         if let Some(invoked) = message.invoked {
             let row = self.rows;
             self.text(Line::from(invocation_spans(invoked)));
@@ -285,29 +364,31 @@ impl Out<'_> {
             Actor::Bot => self.bot.name.clone(),
             Actor::User(name) => name.to_string(),
         };
-        let name_color = if bot {
+        let name_color = if bot { self.bot.color } else { palette::NAME };
+        let avatar = if bot && self.bot.color != palette::NAME {
             self.bot.color
         } else {
             palette::avatar(&name)
         };
-        let avatar = name_color;
         let mut rows = Vec::new();
         if message.first && !notice {
             let mut header = vec![palette::span(name.clone(), palette::bold(name_color))];
             if bot {
                 header.push(Span::raw(" "));
                 header.push(palette::span(
-                    " APP ",
-                    palette::bold(palette::WHITE).bg(palette::BLURPLE),
+                    format!(" {APP_LABEL} "),
+                    palette::bold(palette::WHITE).bg(palette::APP_BG),
                 ));
             }
             if let Some(at) = message.at {
                 header.push(palette::span(
-                    format!("  {}", timestamp(at, self.now)),
+                    format!("  {}", timestamp(at, self.now, self.ctx.tz)),
                     palette::muted(),
                 ));
             }
-            if let Some(id) = message.kind.id() {
+            if self.ctx.debug_ids
+                && let Some(id) = message.kind.id()
+            {
                 header.push(palette::span(
                     format!("  #{id}"),
                     palette::fg(palette::FAINT),
@@ -315,7 +396,11 @@ impl Out<'_> {
             }
             rows.push(Line::from(header));
         }
-        let content_width = self.ctx.width.saturating_sub(GUTTER + 1) as usize;
+        let content_width = self
+            .ctx
+            .width
+            .saturating_sub(GUTTER + 1)
+            .min(self.ctx.max_content) as usize;
         if message.content.iter().any(|line| line.width() > 0) {
             for line in &message.content {
                 rows.extend(wrap(line, content_width));
@@ -335,18 +420,21 @@ impl Out<'_> {
             if notice {
                 return Line::from(" ".repeat(GUTTER as usize));
             }
-            match (message.first, row) {
+            let line = match (message.first, row) {
                 (true, 0) => Line::from(top.clone()),
                 (true, 1) => Line::from(bottom.clone()),
-                (false, 0) if message.kind.id().is_some() => Line::from(Span::styled(
-                    format!(
-                        "{:>6}  ",
-                        format!("#{}", message.kind.id().unwrap_or_default())
-                    ),
-                    palette::fg(palette::FAINT),
-                )),
+                (false, 0) if self.ctx.debug_ids && message.kind.id().is_some() => {
+                    Line::from(Span::styled(
+                        format!(
+                            "{:>6}  ",
+                            format!("#{}", message.kind.id().unwrap_or_default())
+                        ),
+                        palette::fg(palette::FAINT),
+                    ))
+                }
                 _ => Line::from(" ".repeat(GUTTER as usize)),
-            }
+            };
+            if highlight { with_bar(line) } else { line }
         };
         if message.first && !notice {
             let row = self.rows;
@@ -365,9 +453,10 @@ impl Out<'_> {
         for line in rows {
             let mut spans = gutter(row).spans;
             spans.extend(line.spans);
-            self.text(Line::from(spans));
+            self.text(tint(Line::from(spans), self.ctx.width, highlight));
             row += 1;
         }
+        let had_files = !message.files.is_empty();
         for (key, file) in message.files {
             match (self.ctx.image_size)(key) {
                 Some((width, height)) => {
@@ -380,7 +469,7 @@ impl Out<'_> {
                     );
                     self.blocks.push(Block::Image {
                         key,
-                        gutter: gutter(row),
+                        gutter: tint(gutter(row), self.ctx.width, highlight),
                         cols,
                         rows,
                     });
@@ -400,29 +489,58 @@ impl Out<'_> {
         }
         let reactions = message.kind.reactions();
         if !reactions.is_empty() {
+            if had_files {
+                self.text(tint(Line::default(), self.ctx.width, highlight));
+                row += 1;
+            }
             let mut spans = gutter(row).spans;
             for (i, reaction) in reactions.iter().enumerate() {
                 if i > 0 {
                     spans.push(Span::raw(" "));
                 }
-                let style = if reaction.users.iter().any(|u| u == self.ctx.viewer) {
-                    palette::chip(palette::MENTION_FG, palette::CHIP_MINE_BG)
+                let border = if reaction.users.iter().any(|u| u == self.ctx.viewer) {
+                    palette::BLURPLE
                 } else {
-                    palette::chip(palette::TEXT, palette::CHIP_BG)
+                    palette::PILL_BORDER
                 };
                 spans.push(palette::span(
+                    "▏",
+                    Style::default().fg(border).bg(palette::PILL_BG),
+                ));
+                spans.push(palette::span(
                     format!("{} {} ", reaction.emoji, reaction.users.len()),
-                    style,
+                    palette::chip(palette::TEXT, palette::PILL_BG),
+                ));
+                spans.push(palette::span(
+                    "▕",
+                    Style::default().fg(border).bg(palette::PILL_BG),
                 ));
             }
-            self.text(Line::from(spans));
+            spans.push(Span::raw(" "));
+            spans.push(palette::span(
+                "▏",
+                Style::default()
+                    .fg(palette::PILL_BORDER)
+                    .bg(palette::PILL_BG),
+            ));
+            spans.push(palette::span(
+                ADD_REACTION_EMOJI,
+                palette::chip(palette::TEXT, palette::PILL_BG),
+            ));
+            spans.push(palette::span(
+                "▕",
+                Style::default()
+                    .fg(palette::PILL_BORDER)
+                    .bg(palette::PILL_BG),
+            ));
+            self.text(tint(Line::from(spans), self.ctx.width, highlight));
             row += 1;
         }
         if message.kind.ephemeral() {
             let mut spans = gutter(row).spans;
-            spans.push(Span::styled("Only you can see this • ", palette::muted()));
-            spans.push(Span::styled("Dismiss message", palette::fg(palette::LINK)));
-            self.text(Line::from(spans));
+            spans.push(Span::styled(EPHEMERAL_PREFIX, palette::muted()));
+            spans.push(Span::styled(DISMISS_LABEL, palette::fg(palette::LINK)));
+            self.text(tint(Line::from(spans), self.ctx.width, highlight));
         }
     }
 }
@@ -465,15 +583,58 @@ fn user_mini_key(user: &str) -> AvatarKey {
     }
 }
 
-fn timestamp(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let (today, day, time) = (now.date_naive(), at.date_naive(), at.format("%-I:%M %p"));
+fn timestamp(at: DateTime<Utc>, now: DateTime<Utc>, zone: Zone) -> String {
+    let local_now = zone.dt(now);
+    let local_at = zone.dt(at);
+    let (today, day, time) = (
+        local_now.date_naive(),
+        local_at.date_naive(),
+        local_at.format("%-I:%M %p"),
+    );
     if day == today {
-        format!("Today at {time}")
+        format!("{TODAY_AT}{time}")
     } else if today.checked_sub_days(Days::new(1)) == Some(day) {
-        format!("Yesterday at {time}")
+        format!("{YESTERDAY_AT}{time}")
     } else {
-        format!("{} {time}", at.format("%m/%d/%Y"))
+        format!("{} {time}", local_at.format("%m/%d/%Y"))
     }
+}
+
+fn with_bar(mut line: Line<'static>) -> Line<'static> {
+    let mut spans = Vec::new();
+    let mut done = false;
+    for span in line.spans.drain(..) {
+        if done || span.content.is_empty() {
+            spans.push(span);
+            continue;
+        }
+        let rest: String = span.content.chars().skip(1).collect();
+        done = true;
+        if !rest.is_empty() {
+            spans.push(Span::styled(rest, span.style));
+        }
+    }
+    spans.insert(
+        0,
+        Span::styled(" ", Style::default().bg(palette::HIGHLIGHT_BAR)),
+    );
+    Line::from(spans)
+}
+
+fn tint(line: Line<'static>, width: u16, highlight: bool) -> Line<'static> {
+    if !highlight {
+        return line;
+    }
+    let line = with_bar(line);
+    let used = line.width() as u16;
+    let mut spans = line.spans;
+    if used < width {
+        spans.push(Span::styled(
+            " ".repeat((width - used) as usize),
+            Style::default().bg(palette::HIGHLIGHT_BG),
+        ));
+    }
+    Line::from(spans).style(Style::default().bg(palette::HIGHLIGHT_BG))
 }
 
 pub fn fit(kind: FileKind, width: u32, height: u32, max_cols: u16, font: (u16, u16)) -> (u16, u16) {
@@ -494,18 +655,17 @@ pub fn fit(kind: FileKind, width: u32, height: u32, max_cols: u16, font: (u16, u
 
 pub fn invocation_spans(invocation: &Invocation) -> Vec<Span<'static>> {
     let user = invocation.user.as_str();
-    let color = palette::avatar(user);
     vec![
         Span::raw("   "),
-        palette::span("╭──", palette::fg(palette::DIVIDER)),
+        palette::span("╭──", palette::fg(palette::HOOK)),
         Span::raw("  "),
-        palette::span("◖◗", palette::fg(color).bg(palette::BG)),
-        palette::span(user.to_string(), palette::bold(color)),
-        palette::span(" used ", palette::muted()),
-        palette::span("⌗ ", palette::fg(palette::BLURPLE).bg(palette::CHIP_BG)),
+        palette::span("◖◗", palette::fg(palette::avatar(user)).bg(palette::BG)),
+        palette::span(user.to_string(), palette::bold(palette::NAME)),
+        palette::span(USED_SEPARATOR, palette::fg(palette::USED)),
+        palette::span("⌗ ", palette::fg(palette::APP_BG).bg(palette::COMMAND_BG)),
         palette::span(
             format!("{} ", invocation.command()),
-            palette::fg(palette::LINK).bg(palette::CHIP_BG),
+            palette::fg(palette::COMMAND_FG).bg(palette::COMMAND_BG),
         ),
     ]
 }
@@ -528,14 +688,15 @@ mod tests {
             bot_post(2, "🏁 Wrapped", files(1)),
         ]);
         let expected = [
-            "  ─── December 20, 2026 ────",
-            "",
-            "   ╭──  ◖◗Adam used ⌗ gym season end",
-            "  ▄TB▄  Test Bot  APP   Today at 12:05 PM  #1",
-            "  ▀██▀  Szn 3 has ended for",
-            "        @Jess",
-            "    #2  🏁 Wrapped",
-            "[image 21x6]",
+            "  ─── December 20, 2026 ────".to_string(),
+            String::new(),
+            format!("   ╭──  ◖◗Adam{USED_SEPARATOR}⌗ gym season end"),
+            format!("  ▄TB▄  Test Bot  {APP_LABEL}   {TODAY_AT}12:05 PM"),
+            "  ▀██▀  Szn 3 has ended for".to_string(),
+            "        @Jess".to_string(),
+            String::new(),
+            "        🏁 Wrapped".to_string(),
+            "[image 21x6]".to_string(),
         ];
         assert_eq!(
             layout_texts(&channel, "Adam", 30, Some((550, 300))),
@@ -549,12 +710,12 @@ mod tests {
         assert!(
             layout_texts(&pending, "Jess", 60, None)
                 .join("\n")
-                .contains("is thinking…")
+                .contains(THINKING)
         );
         assert!(
             !layout_texts(&pending, "Adam", 60, None)
                 .join("\n")
-                .contains("is thinking…")
+                .contains(THINKING)
         );
         let font = (10, 20);
         for (kind, width, height, cols, want) in [
@@ -573,9 +734,15 @@ mod tests {
                 "{kind:?} {width}x{height} in {cols} cols"
             );
         }
-        assert_eq!(timestamp(now(), now()), "Today at 12:05 PM");
+        assert_eq!(
+            timestamp(now(), now(), Zone::Utc),
+            format!("{TODAY_AT}12:05 PM")
+        );
         let yesterday = Utc.with_ymd_and_hms(2026, 12, 19, 9, 30, 0).unwrap();
-        assert_eq!(timestamp(yesterday, now()), "Yesterday at 9:30 AM");
+        assert_eq!(
+            timestamp(yesterday, now(), Zone::Utc),
+            format!("{YESTERDAY_AT}9:30 AM")
+        );
         let line = |text: &str| {
             Line::from(invocation_spans(&invocation(text)))
                 .to_string()
@@ -584,7 +751,7 @@ mod tests {
         };
         assert_eq!(
             line("/gym log push note:big day out"),
-            "   ╭──  ◖◗Adam used ⌗ gym log"
+            format!("   ╭──  ◖◗Adam{USED_SEPARATOR}⌗ gym log")
         );
         for (text, want) in [
             (
@@ -629,7 +796,10 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(line.to_string().trim_end(), "   ╭──  ◖◗Adam used ⌗ gym log");
+        assert_eq!(
+            line.to_string().trim_end(),
+            format!("   ╭──  ◖◗Adam{USED_SEPARATOR}⌗ gym log")
+        );
         let span = |text: &str| line.spans.iter().find(|s| s.content == text).unwrap();
         let color = palette::avatar("Adam");
         let avatar = span("◖◗");
@@ -638,18 +808,22 @@ mod tests {
             (Some(color), Some(palette::BG))
         );
         let name = span("Adam");
-        assert_eq!(name.style.fg, Some(color));
+        assert_eq!(name.style.fg, Some(palette::NAME));
         assert!(name.style.add_modifier.contains(Modifier::BOLD));
         let icon = span("⌗ ");
         assert_eq!(
             (icon.style.fg, icon.style.bg),
-            (Some(palette::BLURPLE), Some(palette::CHIP_BG))
+            (Some(palette::APP_BG), Some(palette::COMMAND_BG))
         );
         let path = span("gym log ");
         assert_eq!(
             (path.style.fg, path.style.bg),
-            (Some(palette::LINK), Some(palette::CHIP_BG))
+            (Some(palette::COMMAND_FG), Some(palette::COMMAND_BG))
         );
+        let used = span(USED_SEPARATOR);
+        assert_eq!(used.style.fg, Some(palette::USED));
+        let hook = span("╭──");
+        assert_eq!(hook.style.fg, Some(palette::HOOK));
 
         let fake = Color::Rgb(0x11, 0x22, 0x33);
         let mut named = feed_with(&[
@@ -676,7 +850,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             header.to_string().trim_end(),
-            "  ▄TB▄  Tester Bot  APP   Today at 12:05 PM  #1"
+            format!("  ▄TB▄  Tester Bot  {APP_LABEL}   {TODAY_AT}12:05 PM")
         );
         let span = |text: &str| header.spans.iter().find(|s| s.content == text).unwrap();
         let name = span("Tester Bot");
@@ -695,7 +869,7 @@ mod tests {
         let badge = span(" APP ");
         assert_eq!(
             badge.style,
-            palette::bold(palette::WHITE).bg(palette::BLURPLE)
+            palette::bold(palette::WHITE).bg(palette::APP_BG)
         );
 
         named.pending = Some(crate::fixture::thinking(
@@ -703,7 +877,10 @@ mod tests {
             Audience::Everyone,
         ));
         let thinking = layout_texts(&named, "Adam", 80, None).join("\n");
-        assert!(thinking.contains("Tester Bot is thinking…"), "{thinking}");
+        assert!(
+            thinking.contains(THINKING) && thinking.contains("Tester Bot"),
+            "{thinking}"
+        );
     }
 
     #[test]
@@ -731,5 +908,230 @@ mod tests {
         };
         assert_eq!(tall((500, 1000)), (18, 18));
         assert_eq!(tall((854, 338)), (55, 11));
+    }
+
+    #[test]
+    fn palette_pins_discord_reference_colors() {
+        assert_eq!(palette::BG_RGB, [0x08, 0x08, 0x0b]);
+        assert_eq!(palette::TEXT_RGB, [0xf1, 0xf1, 0xf3]);
+        for (color, rgb) in [
+            (palette::TEXT, [0xf1, 0xf1, 0xf3]),
+            (palette::MUTED, [0x9b, 0x9c, 0xa2]),
+            (palette::NAME, [0xf2, 0xf3, 0xf5]),
+            (palette::USED, [0xee, 0xee, 0xf0]),
+            (palette::BLURPLE, [0x58, 0x65, 0xf2]),
+            (palette::APP_BG, [0x54, 0x6c, 0xeb]),
+            (palette::MENTION_BG, [0x18, 0x19, 0x2c]),
+            (palette::LINK, [0x00, 0xa8, 0xfc]),
+            (palette::HOOK, [0x6c, 0x6d, 0x74]),
+            (palette::COMMAND_BG, [0x10, 0x14, 0x29]),
+            (palette::COMMAND_FG, [0x7d, 0xae, 0xee]),
+            (palette::HIGHLIGHT_BG, [0x11, 0x0e, 0x0e]),
+            (palette::HIGHLIGHT_BAR, [0xe7, 0xaf, 0x6a]),
+            (palette::PILL_BG, [0x19, 0x19, 0x1d]),
+            (palette::PILL_BORDER, [0x4c, 0x4d, 0x52]),
+        ] {
+            assert_eq!(palette::rgb(color), rgb, "{color:?}");
+        }
+    }
+
+    #[test]
+    fn mentions_viewer_get_gold_bar_warm_tint_and_grouped_spacing() {
+        let channel = feed_with(&[
+            bot_post(1, "hello <@7>", Vec::new()),
+            bot_post(2, "grouped", Vec::new()),
+        ]);
+        let blocks = layout_blocks(&channel, "Jess", 80, None);
+        let line = |needle: &str| {
+            blocks
+                .iter()
+                .find_map(|block| match block {
+                    Block::Text(line) if line.to_string().contains(needle) => Some(line),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let hi = line("hello @Jess");
+        assert_eq!(hi.style.bg, Some(palette::HIGHLIGHT_BG));
+        assert_eq!(hi.spans[0].style.bg, Some(palette::HIGHLIGHT_BAR));
+        assert_ne!(line("grouped").style.bg, Some(palette::HIGHLIGHT_BG));
+        let texts = layout_texts(&channel, "Jess", 80, None);
+        let i = texts
+            .iter()
+            .position(|text| text.contains("hello @Jess"))
+            .unwrap();
+        assert_eq!(texts[i + 1], "", "grouped messages get a gap");
+    }
+
+    #[test]
+    fn reaction_pills_have_borders_gap_and_add_button() {
+        let mut picture = post("pic", files(1));
+        picture.react_with = vec!["🔥".into()];
+        let feed = feed_with(&[
+            post_event(1, gym_tracker_bot::sim::Author::Bot, picture),
+            reaction("Adam", "🔥", 1, true),
+        ]);
+        let blocks = layout_blocks(&feed, "Adam", 60, Some((550, 300)));
+        let image = blocks
+            .iter()
+            .position(|block| matches!(block, Block::Image { .. }))
+            .unwrap();
+        assert!(
+            matches!(&blocks[image + 1], Block::Text(line) if line.to_string().trim().is_empty()),
+            "gap below image"
+        );
+        let pill = match &blocks[image + 2] {
+            Block::Text(line) => line,
+            _ => panic!("reaction pill after image"),
+        };
+        assert!(pill.to_string().contains("🔥 2"), "{}", pill);
+        assert!(pill.to_string().contains(ADD_REACTION_EMOJI), "{}", pill);
+        let border = |content: &str| {
+            pill.spans
+                .iter()
+                .find(|span| span.content == content)
+                .unwrap()
+        };
+        let left = border("▏");
+        assert_eq!(
+            (left.style.fg, left.style.bg),
+            (Some(palette::BLURPLE), Some(palette::PILL_BG))
+        );
+        let button = pill
+            .spans
+            .iter()
+            .position(|span| span.content == ADD_REACTION_EMOJI)
+            .unwrap();
+        for side in [button - 1, button + 1] {
+            let span = &pill.spans[side];
+            assert!(
+                span.content == "▏" || span.content == "▕",
+                "{:?}",
+                span.content
+            );
+            assert_eq!(
+                (span.style.fg, span.style.bg),
+                (Some(palette::PILL_BORDER), Some(palette::PILL_BG))
+            );
+        }
+        let count = pill
+            .spans
+            .iter()
+            .find(|span| span.content.starts_with("🔥 2"))
+            .unwrap();
+        assert_eq!(count.style.bg, Some(palette::PILL_BG));
+    }
+
+    #[test]
+    fn content_wraps_at_discord_column_width_and_mobile() {
+        let long = format!("{}end", "<@7> ".repeat(30));
+        let feed = feed_with(&[bot_post(1, &long, Vec::new())]);
+        let names = |id: u64| (id == 7).then(|| "Jess".to_string());
+        let sizes = |_: (usize, usize)| None;
+        let render = |max_content: u16| {
+            let ctx = Ctx {
+                viewer: "Adam",
+                width: 140,
+                resolve: &names,
+                image_size: &sizes,
+                font: (10, 20),
+                tick: 0,
+                tz: Zone::Utc,
+                max_content,
+                debug_ids: false,
+            };
+            crate::layout::layout(&feed, &ctx)
+                .blocks
+                .into_iter()
+                .filter_map(|block| match block {
+                    Block::Text(line) => Some(line),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let desktop = render(DESKTOP_CONTENT);
+        let mobile = render(MOBILE_CONTENT);
+        let wrapped = |lines: &[Line<'static>]| {
+            lines
+                .iter()
+                .filter(|line| line.to_string().contains("@Jess"))
+                .map(|line| line.width().saturating_sub(GUTTER as usize))
+                .collect::<Vec<_>>()
+        };
+        let desktop_lines = wrapped(&desktop);
+        let mobile_lines = wrapped(&mobile);
+        assert!(desktop_lines.iter().all(|&w| w <= DESKTOP_CONTENT as usize));
+        assert!(desktop_lines.iter().any(|&w| w > MOBILE_CONTENT as usize));
+        assert!(mobile_lines.iter().all(|&w| w <= MOBILE_CONTENT as usize));
+        assert!(mobile_lines.len() > desktop_lines.len());
+    }
+
+    #[test]
+    fn viewer_timezone_shifts_timestamps_and_day_dividers() {
+        let mut feed = feed();
+        for (hour, id, text) in [(4u32, 1usize, "first"), (12, 2, "second")] {
+            let at = Utc.with_ymd_and_hms(2026, 12, 20, hour, 0, 0).unwrap();
+            feed.entries.push(crate::fixture::entry(
+                at,
+                Body::Reply {
+                    invoked: None,
+                    reply: crate::fixture::post_reply(id, Author::Bot, text),
+                },
+            ));
+        }
+        let resolve = |_: u64| None;
+        let sizes = |_: (usize, usize)| None;
+        let ctx = Ctx {
+            viewer: "Adam",
+            width: 100,
+            resolve: &resolve,
+            image_size: &sizes,
+            font: (10, 20),
+            tick: 0,
+            tz: Zone::parse("-05:00").unwrap(),
+            max_content: DESKTOP_CONTENT,
+            debug_ids: false,
+        };
+        let joined = crate::layout::layout(&feed, &ctx)
+            .blocks
+            .into_iter()
+            .filter_map(|block| match block {
+                Block::Text(line) => Some(line.to_string().trim_end().to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("December 19, 2026"), "{joined}");
+        assert!(joined.contains("December 20, 2026"), "{joined}");
+        assert!(
+            joined.contains(&format!("{YESTERDAY_AT}11:00 PM")),
+            "{joined}"
+        );
+        assert!(joined.contains(&format!("{TODAY_AT}7:00 AM")), "{joined}");
+    }
+
+    #[test]
+    fn user_author_names_default_to_discord_white() {
+        let feed = feed_with(&[post_event(
+            1,
+            Author::User("Adam".into()),
+            post("hello", Vec::new()),
+        )]);
+        let blocks = layout_blocks(&feed, "Adam", 80, None);
+        let line = blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Text(line) if line.spans.iter().any(|span| span.content == "Adam") => {
+                    Some(line)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let name = line
+            .spans
+            .iter()
+            .find(|span| span.content == "Adam")
+            .unwrap();
+        assert_eq!(name.style.fg, Some(palette::NAME));
     }
 }

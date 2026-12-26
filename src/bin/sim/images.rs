@@ -29,6 +29,7 @@ pub struct Images {
     picker: Picker,
     slots: HashMap<MediaKey, Slot>,
     avatars: HashMap<AvatarKey, Slot>,
+    glyphs: HashMap<String, Slot>,
     min_frame: Duration,
 }
 
@@ -43,6 +44,7 @@ impl Images {
             picker,
             slots: HashMap::new(),
             avatars: HashMap::new(),
+            glyphs: HashMap::new(),
             min_frame: Duration::from_millis(1000 / fps),
         }
     }
@@ -84,6 +86,44 @@ impl Images {
 
     pub fn avatar_image(&self, key: &AvatarKey) -> Option<&image::DynamicImage> {
         self.avatars.get(key)?.media.as_ref()?.frames.first()
+    }
+
+    pub fn load_glyph(&mut self, key: &str) {
+        if self.glyphs.contains_key(key) {
+            return;
+        }
+        let media = crate::emoji::png(key)
+            .and_then(|bytes| image::load_from_memory(&bytes).ok())
+            .map(|frames| Media {
+                frames: vec![frames],
+                delays: vec![Duration::ZERO],
+            });
+        self.glyphs.insert(
+            key.to_string(),
+            Slot {
+                media,
+                ..Slot::default()
+            },
+        );
+    }
+
+    pub fn glyph_image(&self, key: &str) -> Option<&image::DynamicImage> {
+        self.glyphs.get(key)?.media.as_ref()?.frames.first()
+    }
+
+    pub fn frame_glyph(&mut self, key: &str, size: Size) -> Option<&SlicedProtocol> {
+        let slot = self.glyphs.get_mut(key)?;
+        let media = slot.media.as_ref()?;
+        let encoded = slot.encoded.get_or_insert_default();
+        if encoded.size != size || encoded.frames.len() != media.frames.len() {
+            encoded.size = size;
+            encoded.frames = (0..media.frames.len()).map(|_| None).collect();
+        }
+        let frame = &mut encoded.frames[0];
+        if frame.is_none() {
+            *frame = SlicedProtocol::new(&self.picker, media.frames[0].clone(), Some(size)).ok();
+        }
+        frame.as_ref()
     }
 
     pub fn load_avatar(&mut self, key: &AvatarKey) {

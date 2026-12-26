@@ -134,6 +134,10 @@ cargo run --features sim-tui --bin sim -- season-end --gif scroll.gif --cols 140
 
 `--shot` writes the final view; `--shots DIR` writes one PNG per screen scrolling from the top to the bottom (`<scenario>-01.png`, ...); `--gif` writes an animated scroll-through. In the interactive player, `Ctrl-S` saves the current view to `./sim-shots/<scenario>-<n>.png` and shows a brief `Saved ...` toast without touching the input.
 
+`--mobile` caps message content at a phone-width column; `--tz ZONE` (an IANA name like `America/New_York` or a fixed offset like `-05:00`) sets the viewer's timezone for the header clock, `<t:...>` timestamps, "Today/Yesterday", date dividers and day splits; `--debug-ids` shows post ids (hidden from the default view). Image-taker output clips photos and avatars to the feed viewport using the same sliced placement the interactive player passes to `ratatui-image`, draws emoji and the command icon as Twemoji/icon images, checks that every visible cell is covered by the bundled mono font or an emoji image, and uses Discord's colours, mention highlight, rounded image corners, pill borders and spacing.
+
+Known limits: the terminal font is fixed monospace (`DejaVu Sans Mono` 10×20 cells in PNG shots) rather than Discord's proportional gg sans 16px, so line widths and small-text sizes differ; rounded chips, pills and image corners are approximated on the cell grid; message links, embeds, prompts and non-image attachment cards are not rendered by the player; user and bot avatars are generated initials images rather than the real Discord pictures.
+
 ## Setup
 
 ### Prerequisites

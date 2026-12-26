@@ -1,6 +1,7 @@
 mod app;
 mod avatars;
 mod detect;
+mod emoji;
 mod feed;
 #[cfg(test)]
 mod fixture;
@@ -11,6 +12,7 @@ mod media;
 mod palette;
 mod player;
 mod shot;
+mod tz;
 mod wrap;
 
 use std::io::{Read, stdout};
@@ -28,8 +30,9 @@ use crate::app::App;
 use crate::detect::{Decoder, Detection};
 use crate::feed::Bot;
 use crate::images::Images;
+use crate::tz::Zone;
 
-const USAGE: &str = "usage: sim [--list] <scenario> [--speed N] [--all] [--protocol kitty|sixel|iterm2|halfblocks]\n           [--bot-name NAME] [--bot-color #rrggbb] [--bot-avatar TEXT]\n           [--shot FILE.png] [--shots DIR] [--gif FILE.gif] [--cols N] [--rows N]\nnote: Unix-only for interactive play (uses /dev/tty and rustix); does not build on Windows";
+const USAGE: &str = "usage: sim [--list] <scenario> [--speed N] [--all] [--protocol kitty|sixel|iterm2|halfblocks]\n           [--bot-name NAME] [--bot-color #rrggbb] [--bot-avatar TEXT]\n           [--mobile] [--tz ZONE] [--debug-ids]\n           [--shot FILE.png] [--shots DIR] [--gif FILE.gif] [--cols N] [--rows N]\nnote: Unix-only for interactive play (uses /dev/tty and rustix); does not build on Windows";
 
 #[derive(Debug, PartialEq)]
 struct Args {
@@ -44,6 +47,9 @@ struct Args {
     gif: Option<std::path::PathBuf>,
     cols: Option<u16>,
     rows: Option<u16>,
+    mobile: bool,
+    tz: Zone,
+    debug_ids: bool,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -90,11 +96,20 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         gif: None,
         cols: None,
         rows: None,
+        mobile: false,
+        tz: Zone::Utc,
+        debug_ids: false,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--list" => parsed.list = true,
             "--all" => parsed.all = true,
+            "--mobile" => parsed.mobile = true,
+            "--debug-ids" => parsed.debug_ids = true,
+            "--tz" => {
+                let value = args.next().ok_or("--tz needs a zone or offset")?;
+                parsed.tz = Zone::parse(&value)?;
+            }
             "--speed" => {
                 let value = args.next().ok_or("--speed needs a number")?;
                 parsed.speed = value
@@ -193,8 +208,11 @@ fn main() -> ExitCode {
         let bot = args
             .bot
             .resolve(Bot::generated(sim.cast().iter().map(|p| p.name())));
-        let mut app =
-            App::new(Box::new(sim), Images::new(picker), 1.0, true, bot).with_name(scenario.name);
+        let mut app = App::new(Box::new(sim), Images::new(picker), 1.0, true, bot)
+            .with_name(scenario.name)
+            .with_mobile(args.mobile)
+            .with_tz(args.tz)
+            .with_debug_ids(args.debug_ids);
         let now = Instant::now();
         let result = (|| -> std::io::Result<()> {
             if let Some(file) = &args.shot {
@@ -232,7 +250,12 @@ fn main() -> ExitCode {
     if let Some(protocol) = args.protocol {
         picker.set_protocol_type(protocol);
     }
-    picker.set_background_color(Some(image::Rgba([0x31, 0x33, 0x38, 0xff])));
+    picker.set_background_color(Some(image::Rgba([
+        palette::BG_RGB[0],
+        palette::BG_RGB[1],
+        palette::BG_RGB[2],
+        0xff,
+    ])));
     let mut terminal = ratatui::init();
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -252,7 +275,10 @@ fn main() -> ExitCode {
         args.all,
         bot,
     )
-    .with_name(scenario.name);
+    .with_name(scenario.name)
+    .with_mobile(args.mobile)
+    .with_tz(args.tz)
+    .with_debug_ids(args.debug_ids);
     let result = run(&mut terminal, &mut app);
     let _ = execute!(stdout(), DisableMouseCapture);
     ratatui::restore();
@@ -429,6 +455,13 @@ mod tests {
         assert_eq!(shots.shots, Some("shots".into()));
         assert_eq!(shots.gif, Some("scroll.gif".into()));
         assert_eq!((shots.cols, shots.rows), (Some(100), Some(30)));
+        let view = parse("season-end --mobile --debug-ids --tz -05:00").unwrap();
+        assert!(view.mobile && view.debug_ids);
+        assert_eq!(view.tz, Zone::parse("-05:00").unwrap());
+        assert_eq!(
+            parse("x --tz America/New_York").unwrap().tz,
+            Zone::parse("America/New_York").unwrap()
+        );
         for bad in [
             "x --speed 0",
             "x y",
@@ -446,6 +479,8 @@ mod tests {
             "x --gif",
             "x --cols 0",
             "x --rows nope",
+            "x --tz Mars/Base",
+            "x --tz",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
@@ -508,7 +543,7 @@ mod tests {
             "{}",
             demo.name
         );
-        assert_eq!(demo.color, crate::palette::avatar(&demo.name));
+        assert_eq!(demo.color, crate::palette::NAME);
         assert_eq!(demo.avatar.len(), 2);
         assert!(demo.avatar.chars().all(|c| c.is_ascii_uppercase()));
         assert_ne!(demo, identity(7));
