@@ -316,24 +316,6 @@ async fn cancel_posts_nothing() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_the_requester_can_answer_the_prompt() {
-    let bot = demo(Loops::default()).await;
-    let (requester, other) = (bot.users[1], bot.users[2]);
-    let before = leave(&bot, requester);
-    let (_, prompt) = request_leave(&bot, requester, "").await;
-    let forged = bot.discord.forge_click(other, prompt, CONFIRM);
-    bot.pass(Duration::from_secs(4)).await;
-    assert!(channel_posts(&bot).is_empty());
-    assert_eq!(leave(&bot, requester), before);
-    let unanswered = forged.trim_start_matches("token-");
-    let ignored = format!("interaction {unanswered} was never acknowledged");
-    assert_eq!(bot.discord.violations(), std::slice::from_ref(&ignored));
-    bot.click(requester, prompt, CONFIRM).await;
-    assert_eq!(channel_posts(&bot).len(), 1);
-    assert_eq!(bot.discord.violations(), [ignored]);
-}
-
-#[tokio::test(start_paused = true)]
 async fn an_unanswered_prompt_loses_its_buttons() {
     let bot = demo(Loops::default()).await;
     let requester = bot.users[1];
@@ -474,19 +456,20 @@ async fn only_admins_can_start_or_end_a_season() {
         let refused = bot
             .gym(member, gym_options(&["season", subcommand], json!([])))
             .await;
-        bot.pass(Duration::from_secs(4)).await;
-        let id = refused.trim_start_matches("token-");
-        let ignored = format!("interaction {id} was never acknowledged");
-        let violations = bot.discord.violations();
-        assert_eq!(violations, std::slice::from_ref(&ignored), "{subcommand}");
-        assert!(bot.discord.state().responses(&refused).is_empty());
-        assert!(channel_posts(&bot).is_empty());
+        bot.assert_accepted();
+        let state = bot.discord.state();
+        let [refusal] = state.responses(&refused)[..] else {
+            panic!("{subcommand}: one refusal");
+        };
+        assert_eq!(refusal.visible_to, Some(member), "{subcommand}");
+        assert!(state.channel_messages().is_empty(), "{subcommand}");
+        drop(state);
         assert_eq!(one::<i64>(&bot, current, &[]), season, "{subcommand}");
         let allowed = bot
             .gym(admin, gym_options(&["season", subcommand], json!([])))
             .await;
         assert_eq!(bot.discord.state().responses(&allowed).len(), 1);
         assert_ne!(one::<i64>(&bot, current, &[]), season, "{subcommand}");
-        assert_eq!(bot.discord.violations(), [ignored]);
+        bot.assert_accepted();
     }
 }

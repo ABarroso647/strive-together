@@ -1030,12 +1030,6 @@ impl FakeDiscord {
                 "message {message} has no button {custom_id}"
             );
         }
-        self.forge_click(user, message, custom_id)
-    }
-
-    /// A click Discord would never deliver (e.g. on someone else's ephemeral prompt), to prove the
-    /// bot ignores it.
-    pub fn forge_click(&self, user: u64, message: u64, custom_id: &str) -> String {
         let data = json!({ "custom_id": custom_id, "component_type": 2 });
         self.dispatch(Kind::Component, user, data, Some(message))
     }

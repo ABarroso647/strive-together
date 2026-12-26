@@ -3,7 +3,7 @@ pub mod gym;
 
 use poise::serenity_prelude as serenity;
 
-use crate::core::respond::Respond;
+use crate::core::respond::{Respond, Visibility};
 use crate::core::{self, reactions};
 use crate::tasks::gym::votes::{ReactionChange, handle_vote_reaction};
 use crate::util::discord::Interaction;
@@ -97,8 +97,20 @@ async fn on_error(error: poise::FrameworkError<'_, Data, Error>) {
                 )
                 .await;
         }
+        error @ (poise::FrameworkError::CommandCheckFailed { .. }
+        | poise::FrameworkError::CommandStructureMismatch { .. }) => {
+            tracing::error!("Framework error: {error:?}");
+            if let Some(ctx) = error.ctx() {
+                let reply = core::INTERNAL_ERROR_MESSAGE.to_string();
+                let _ = Interaction::new(ctx)
+                    .reply(reply, Visibility::Ephemeral)
+                    .await;
+            }
+        }
         other => {
-            tracing::error!("Framework error: {:?}", other);
+            if let Err(e) = poise::builtins::on_error(other).await {
+                tracing::error!("Failed to answer a framework error: {e}");
+            }
         }
     }
 }
