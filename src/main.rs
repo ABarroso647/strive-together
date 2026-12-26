@@ -1,45 +1,6 @@
-use gym_tracker_bot::core::respond::Respond;
-use gym_tracker_bot::core::{self, reactions};
-use gym_tracker_bot::util::discord::Interaction;
 use gym_tracker_bot::{Data, Error, commands, db, tasks};
 use poise::serenity_prelude as serenity;
 use std::sync::Arc;
-use tasks::gym::votes::{ReactionChange, handle_vote_reaction};
-
-async fn handle_reaction(
-    ctx: &serenity::Context,
-    data: &Data,
-    reaction: &serenity::Reaction,
-    added: bool,
-) -> Result<(), Error> {
-    if let (serenity::ReactionType::Unicode(emoji), Some(user_id)) =
-        (&reaction.emoji, reaction.user_id)
-    {
-        let conn = data.db.conn();
-        if added && user_id != ctx.cache.current_user().id {
-            reactions::add(
-                &conn,
-                reaction.message_id.get(),
-                user_id.get(),
-                emoji,
-                chrono::Utc::now(),
-            )?;
-        } else if !added {
-            reactions::remove(&conn, reaction.message_id.get(), user_id.get(), emoji)?;
-        }
-    }
-    handle_vote_reaction(
-        ctx,
-        data,
-        reaction,
-        if added {
-            ReactionChange::Added
-        } else {
-            ReactionChange::Removed
-        },
-    )
-    .await
-}
 
 #[tokio::main]
 async fn main() {
@@ -83,53 +44,7 @@ async fn main() {
 
     // Create framework
     let framework = poise::Framework::builder()
-        .options(poise::FrameworkOptions {
-            commands: commands::commands(),
-            event_handler: |ctx, event, _framework, data| {
-                Box::pin(async move {
-                    match event {
-                        serenity::FullEvent::ReactionAdd { add_reaction } => {
-                            handle_reaction(ctx, data, add_reaction, true).await?;
-                        }
-                        serenity::FullEvent::ReactionRemove { removed_reaction } => {
-                            handle_reaction(ctx, data, removed_reaction, false).await?;
-                        }
-                        _ => {}
-                    }
-                    Ok(())
-                })
-            },
-            on_error: |error| {
-                Box::pin(async move {
-                    match error {
-                        poise::FrameworkError::Command { error, ctx, .. } => {
-                            let failure = core::failure(&error);
-                            let name = &ctx.command().qualified_name;
-                            if failure.level == tracing::Level::ERROR {
-                                tracing::error!("Internal error in /{name}: {error:?}");
-                            } else {
-                                tracing::debug!("Command user error in /{name}: {error}");
-                            }
-                            let io = Interaction::new(ctx);
-                            let _ = io.reply(failure.reply, failure.visibility).await;
-                        }
-                        poise::FrameworkError::ArgumentParse { error, ctx, .. } => {
-                            let _ = ctx
-                                .send(
-                                    poise::CreateReply::default()
-                                        .content(format!("Invalid argument: {}", error))
-                                        .ephemeral(true),
-                                )
-                                .await;
-                        }
-                        other => {
-                            tracing::error!("Framework error: {:?}", other);
-                        }
-                    }
-                })
-            },
-            ..Default::default()
-        })
+        .options(commands::options())
         .setup(move |ctx, _ready, framework| {
             let data = framework_data;
             let http = ctx.http.clone();
