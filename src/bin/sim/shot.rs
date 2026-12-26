@@ -32,6 +32,8 @@ fn emoji_cell(cell: &ShotCell) -> Option<&'static SvgTwemojiAsset> {
 
 const MONO: &[u8] = include_bytes!("fonts/DejaVuSansMono.ttf");
 const MONO_BOLD: &[u8] = include_bytes!("fonts/DejaVuSansMono-Bold.ttf");
+const MONO_OBLIQUE: &[u8] = include_bytes!("fonts/DejaVuSansMono-Oblique.ttf");
+const MONO_BOLD_OBLIQUE: &[u8] = include_bytes!("fonts/DejaVuSansMono-BoldOblique.ttf");
 
 pub const CELL_W: u32 = 10;
 pub const CELL_H: u32 = 20;
@@ -40,6 +42,8 @@ const BASELINE: u32 = 15;
 /// Every emoji is drawn at this size, centered in its two-cell box on the text row.
 const EMOJI_PX: u32 = 18;
 const EMOJI_BOX_W: u32 = 2 * CELL_W;
+/// Strikethrough sits at the middle of lowercase letters (DejaVu x-height ≈ 0.55 em).
+const STRIKE_ABOVE_BASELINE: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShotCell {
@@ -47,8 +51,17 @@ pub struct ShotCell {
     pub fg: [u8; 3],
     pub bg: [u8; 3],
     pub bold: bool,
+    pub italic: bool,
     pub underline: bool,
+    pub strike: bool,
     pub wide: bool,
+}
+
+impl ShotCell {
+    /// Everything a text run must share to be drawn as one `<text>`.
+    fn look(&self) -> ([u8; 3], bool, bool, bool, bool) {
+        (self.fg, self.bold, self.italic, self.underline, self.strike)
+    }
 }
 
 /// A placement already clipped to the feed viewport by `app::place_image`.
@@ -123,7 +136,9 @@ impl Capture {
                     fg: rgb(style.fg.unwrap_or(Color::Reset), palette::TEXT_RGB),
                     bg,
                     bold: style.add_modifier.contains(Modifier::BOLD),
+                    italic: style.add_modifier.contains(Modifier::ITALIC),
                     underline: style.add_modifier.contains(Modifier::UNDERLINED),
+                    strike: style.add_modifier.contains(Modifier::CROSSED_OUT),
                 });
             }
         }
@@ -236,17 +251,13 @@ pub fn render(capture: &Capture) -> RgbImage {
                 x += 1;
                 continue;
             }
-            let (fg, bold, underline) = (cell.fg, cell.bold, cell.underline);
+            let look = cell.look();
+            let (fg, bold, italic, underline, strike) = look;
             let start = x;
             let mut text = String::new();
             while x < capture.cols {
                 let next = capture.cell(x, y);
-                if skip(next, x, y)
-                    || block_rect(&next.symbol).is_some()
-                    || next.fg != fg
-                    || next.bold != bold
-                    || next.underline != underline
-                {
+                if skip(next, x, y) || block_rect(&next.symbol).is_some() || next.look() != look {
                     break;
                 }
                 text.push_str(&next.symbol);
@@ -255,22 +266,20 @@ pub fn render(capture: &Capture) -> RgbImage {
             let px = u32::from(start) * CELL_W;
             let py = u32::from(y) * CELL_H + BASELINE;
             let weight = if bold { "bold" } else { "normal" };
+            let slant = if italic { "italic" } else { "normal" };
             svg.push_str(&format!(
-                r##"<text x="{px}" y="{py}" font-family="DejaVu Sans Mono" font-size="{FONT_SIZE:.2}" font-weight="{weight}" fill="#{:02x}{:02x}{:02x}" xml:space="preserve">{}</text>"##,
-                fg[0],
-                fg[1],
-                fg[2],
+                r##"<text x="{px}" y="{py}" font-family="DejaVu Sans Mono" font-size="{FONT_SIZE:.2}" font-weight="{weight}" font-style="{slant}" fill="{}" xml:space="preserve">{}</text>"##,
+                hex(fg),
                 gym_tracker_bot::images::escape_svg(&text)
             ));
-            if underline {
-                svg.push_str(&format!(
-                    r##"<rect x="{px}" y="{}" width="{}" height="1" fill="#{:02x}{:02x}{:02x}"/>"##,
-                    py + 2,
-                    u32::from(x - start) * CELL_W,
-                    fg[0],
-                    fg[1],
-                    fg[2]
-                ));
+            let run_w = u32::from(x - start) * CELL_W;
+            for (on, line_y) in [(underline, py + 2), (strike, py - STRIKE_ABOVE_BASELINE)] {
+                if on {
+                    svg.push_str(&format!(
+                        r##"<rect x="{px}" y="{line_y}" width="{run_w}" height="1" fill="{}"/>"##,
+                        hex(fg)
+                    ));
+                }
             }
         }
     }
@@ -330,6 +339,8 @@ fn rasterize(svg: &str, width: u32, height: u32) -> RgbImage {
     let fontdb = options.fontdb_mut();
     fontdb.load_font_source(Source::Binary(Arc::new(MONO)));
     fontdb.load_font_source(Source::Binary(Arc::new(MONO_BOLD)));
+    fontdb.load_font_source(Source::Binary(Arc::new(MONO_OBLIQUE)));
+    fontdb.load_font_source(Source::Binary(Arc::new(MONO_BOLD_OBLIQUE)));
     fontdb.set_sans_serif_family("DejaVu Sans Mono");
     let tree = Tree::from_str(svg, &options).expect("shot SVG should parse");
     let mut pixmap = Pixmap::new(width, height).expect("shot pixmap allocates");
@@ -579,6 +590,52 @@ mod tests {
         assert!(count(CELL_W, 3 * CELL_W, red) > count(4 * CELL_W, 6 * CELL_W, red));
         let underline_y = BASELINE + 2;
         assert!((7 * CELL_W..8 * CELL_W).any(|x| image.get_pixel(x, underline_y).0 == red));
+    }
+
+    #[test]
+    fn italic_uses_the_oblique_face_and_strike_crosses_the_run() {
+        let white = Color::Rgb(255, 255, 255);
+        let row = |modifier: Modifier| {
+            let mut buffer = Buffer::empty(ratatui::layout::Rect::new(0, 0, 3, 1));
+            let style = Style::default().fg(white).bg(Color::Rgb(0, 0, 0));
+            buffer.set_string(0, 0, "lll", style.add_modifier(modifier));
+            render(&Capture::from_buffer(&buffer, Placed::default()))
+        };
+        // Ink-weighted mean x of the upper and lower parts of the first `l` (DejaVu keeps `|` upright).
+        let slant = |image: &RgbImage| {
+            let mean = |ys: std::ops::Range<u32>| {
+                let (mut sum, mut weight) = (0.0, 0.0);
+                for y in ys {
+                    for x in 0..CELL_W {
+                        let ink = f32::from(image.get_pixel(x, y).0[0]);
+                        sum += x as f32 * ink;
+                        weight += ink;
+                    }
+                }
+                assert!(weight > 0.0, "the bar is drawn");
+                sum / weight
+            };
+            mean(2..7) - mean(10..15)
+        };
+        let (regular, italic) = (row(Modifier::empty()), row(Modifier::ITALIC));
+        assert!(
+            slant(&italic) - slant(&regular) > 1.0,
+            "italic `l` leans right of the upright one"
+        );
+        let bold_italic = row(Modifier::ITALIC | Modifier::BOLD);
+        let ink = |image: &RgbImage| image.pixels().map(|p| u32::from(p.0[0])).sum::<u32>();
+        assert!(
+            slant(&bold_italic) - slant(&regular) > 1.0,
+            "bold italic leans too"
+        );
+        assert!(
+            ink(&bold_italic) > ink(&italic) * 11 / 10,
+            "bold italic is heavier"
+        );
+        let struck = row(Modifier::CROSSED_OUT);
+        let strike_y = BASELINE - STRIKE_ABOVE_BASELINE;
+        assert!((0..3 * CELL_W).all(|x| struck.get_pixel(x, strike_y).0 == [255, 255, 255]));
+        assert!(!(0..3 * CELL_W).all(|x| regular.get_pixel(x, strike_y).0 == [255, 255, 255]));
     }
 
     /// Pixels that differ from the same capture rendered with every symbol blanked.

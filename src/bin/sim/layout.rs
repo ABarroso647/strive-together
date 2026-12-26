@@ -12,7 +12,6 @@ use crate::markdown::{self, Resolve};
 use crate::media;
 use crate::palette;
 use crate::tz::Zone;
-use crate::wrap::wrap;
 
 pub const GUTTER: u16 = 8;
 pub const DESKTOP_CONTENT: u16 = 95;
@@ -409,7 +408,7 @@ impl Out<'_> {
             .min(self.ctx.max_content) as usize;
         if message.content.iter().any(|line| line.width() > 0) {
             for line in &message.content {
-                rows.extend(wrap(line, content_width));
+                rows.extend(markdown::wrap_line(line, content_width));
             }
         }
         let avatar_letters: String = if bot {

@@ -33,6 +33,7 @@ pub const HIGHLIGHT_BG: Color = Color::Rgb(0x11, 0x0e, 0x0e);
 pub const HIGHLIGHT_BAR: Color = Color::Rgb(0xe7, 0xaf, 0x6a);
 pub const PILL_BG: Color = Color::Rgb(0x19, 0x19, 0x1d);
 pub const PILL_BORDER: Color = Color::Rgb(0x4c, 0x4d, 0x52);
+pub const QUOTE: Color = Color::Rgb(0x4e, 0x50, 0x58);
 pub const BUTTON_PRIMARY: Color = Color::Rgb(0x58, 0x65, 0xf2);
 pub const BUTTON_SECONDARY: Color = Color::Rgb(0x4e, 0x50, 0x58);
 pub const BUTTON_SUCCESS: Color = Color::Rgb(0x24, 0x80, 0x46);

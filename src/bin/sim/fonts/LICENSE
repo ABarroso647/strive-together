@@ -1,4 +1,4 @@
-Fonts: DejaVuSans.ttf, DejaVuSans-Bold.ttf
+Fonts: DejaVuSansMono.ttf, DejaVuSansMono-Bold.ttf, DejaVuSansMono-Oblique.ttf, DejaVuSansMono-BoldOblique.ttf (Debian fonts-dejavu-core/-extra 2.37-2build1)
 Upstream: DejaVu fonts (https://dejavu-fonts.github.io/)
 Copyright: Copyright (c) 2003 by Bitstream, Inc. All Rights Reserved.
  Bitstream Vera is a trademark of Bitstream, Inc.
