@@ -1,0 +1,242 @@
+use chrono::{DateTime, Utc};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+
+use crate::palette;
+
+pub type Resolve<'a> = &'a dyn Fn(u64) -> Option<String>;
+
+pub fn render(text: &str, base: Style, resolve: Resolve, now: DateTime<Utc>) -> Vec<Line<'static>> {
+    text.split('\n')
+        .map(|line| Line::from(inline(line, base, resolve, now)))
+        .collect()
+}
+
+fn inline(text: &str, base: Style, resolve: Resolve, now: DateTime<Utc>) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut plain = String::new();
+    let mut bold = false;
+    let styled = |bold: bool| {
+        if bold {
+            base.add_modifier(Modifier::BOLD)
+        } else {
+            base
+        }
+    };
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        if rest.starts_with("**") && (bold || rest[2..].contains("**")) {
+            flush(&mut spans, &mut plain, styled(bold));
+            bold = !bold;
+            i += 2;
+            continue;
+        }
+        if let Some(code) = rest.strip_prefix('`')
+            && let Some(end) = code.find('`')
+        {
+            flush(&mut spans, &mut plain, styled(bold));
+            spans.push(palette::span(
+                code[..end].to_string(),
+                base.bg(palette::CODE_BG),
+            ));
+            i += end + 2;
+            continue;
+        }
+        if let Some((span, len)) = tag(rest, resolve, now) {
+            flush(&mut spans, &mut plain, styled(bold));
+            spans.push(span);
+            i += len;
+            continue;
+        }
+        if let Some((label, len)) = masked_link(rest) {
+            flush(&mut spans, &mut plain, styled(bold));
+            spans.extend(inline(label, styled(bold).fg(palette::LINK), resolve, now));
+            i += len;
+            continue;
+        }
+        if let Some(url) = bare_link(rest) {
+            flush(&mut spans, &mut plain, styled(bold));
+            spans.push(palette::span(
+                url.to_string(),
+                styled(bold).fg(palette::LINK),
+            ));
+            i += url.len();
+            continue;
+        }
+        let ch = rest.chars().next().expect("rest is not empty");
+        plain.push(ch);
+        i += ch.len_utf8();
+    }
+    flush(&mut spans, &mut plain, styled(bold));
+    spans
+}
+
+fn flush(spans: &mut Vec<Span<'static>>, plain: &mut String, style: Style) {
+    if !plain.is_empty() {
+        spans.push(palette::span(std::mem::take(plain), style));
+    }
+}
+
+fn tag(rest: &str, resolve: Resolve, now: DateTime<Utc>) -> Option<(Span<'static>, usize)> {
+    let inner = rest.strip_prefix('<')?;
+    let end = inner.find('>')?;
+    let inner = &inner[..end];
+    let len = inner.len() + 2;
+    let mention = palette::chip(palette::MENTION_FG, palette::MENTION_BG);
+    if let Some(id) = inner.strip_prefix('@') {
+        let id = id.strip_prefix('!').unwrap_or(id).parse::<u64>().ok()?;
+        let name = resolve(id).unwrap_or_else(|| "unknown-user".to_string());
+        return Some((Span::styled(format!("@{name}"), mention), len));
+    }
+    if let Some(id) = inner.strip_prefix('#') {
+        let name = resolve(id.parse().ok()?).unwrap_or_else(|| "unknown".to_string());
+        return Some((Span::styled(format!("#{name}"), mention), len));
+    }
+    let stamp = inner.strip_prefix("t:")?;
+    let (secs, style) = stamp.split_once(':').unwrap_or((stamp, "f"));
+    let at = DateTime::<Utc>::from_timestamp(secs.parse().ok()?, 0)?;
+    Some((
+        Span::styled(
+            timestamp(at, style, now),
+            palette::chip(palette::TEXT, palette::CODE_BG),
+        ),
+        len,
+    ))
+}
+
+fn timestamp(at: DateTime<Utc>, style: &str, now: DateTime<Utc>) -> String {
+    if style == "R" {
+        return relative(at, now);
+    }
+    let format = match style {
+        "t" => "%-I:%M %p",
+        "T" => "%-I:%M:%S %p",
+        "d" => "%m/%d/%Y",
+        "D" => "%B %-d, %Y",
+        "F" => "%A, %B %-d, %Y %-I:%M %p",
+        _ => "%B %-d, %Y %-I:%M %p",
+    };
+    at.format(format).to_string()
+}
+
+fn relative(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let seconds = (at - now).num_seconds();
+    let future = seconds > 0;
+    let abs = seconds.unsigned_abs();
+    let phrase = match abs {
+        0..=44 => "a few seconds".to_string(),
+        45..=89 => "a minute".to_string(),
+        90..=2699 => format!("{} minutes", (abs + 30) / 60),
+        2700..=5399 => "an hour".to_string(),
+        5400..=79_200 => format!("{} hours", (abs + 1800) / 3600),
+        79_201..=129_600 => "a day".to_string(),
+        129_601..=2_246_400 => format!("{} days", (abs + 43_200) / 86_400),
+        2_246_401..=3_888_000 => "a month".to_string(),
+        3_888_001..=27_648_000 => format!("{} months", (abs + 1_296_000) / 2_592_000),
+        27_648_001..=47_347_200 => "a year".to_string(),
+        _ => format!("{} years", ((abs + 15_768_000) / 31_536_000).max(2)),
+    };
+    if future {
+        format!("in {phrase}")
+    } else {
+        format!("{phrase} ago")
+    }
+}
+
+fn bare_link(rest: &str) -> Option<&str> {
+    if !(rest.starts_with("http://") || rest.starts_with("https://")) {
+        return None;
+    }
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let url = rest[..end].trim_end_matches(['.', ',', ')', ']', '>']);
+    (url.len() > 7).then_some(url)
+}
+
+fn masked_link(rest: &str) -> Option<(&str, usize)> {
+    let label_end = rest.strip_prefix('[')?.find("](")? + 1;
+    let url_start = label_end + 2;
+    let url_len = rest[url_start..].find(')')?;
+    let url = &rest[url_start..url_start + url_len];
+    (url.starts_with("http://") || url.starts_with("https://"))
+        .then_some((&rest[1..label_end], url_start + url_len + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 20, 12, 5, 0).unwrap()
+    }
+
+    fn names(id: u64) -> Option<String> {
+        (id == 1)
+            .then(|| "Adam".into())
+            .or((id == 9).then(|| "gym-tracker".into()))
+    }
+
+    fn spans(text: &str) -> Vec<(String, Style)> {
+        render(text, palette::fg(palette::TEXT), &names, now())
+            .into_iter()
+            .flat_map(|line| line.spans)
+            .map(|span| (span.content.to_string(), span.style))
+            .collect()
+    }
+
+    #[test]
+    fn inline_markup_mentions_and_timestamps() {
+        let base = palette::fg(palette::TEXT);
+        assert_eq!(
+            spans("**Szn 3** ok")[0],
+            ("Szn 3".into(), base.add_modifier(Modifier::BOLD))
+        );
+        assert_eq!(
+            spans("[**Szn 2**](https://x.y)")[0],
+            (
+                "Szn 2".into(),
+                base.fg(palette::LINK).add_modifier(Modifier::BOLD)
+            )
+        );
+        assert_eq!(render("a\n\nb", base, &names, now()).len(), 3);
+        assert_eq!(spans("2 ** 3")[0], ("2 ** 3".into(), base));
+        assert_eq!(spans("Use `/gym season new` now")[1].0, "/gym season new");
+        assert_eq!(
+            spans("[x](ftp://example.com)")[0].0,
+            "[x](ftp://example.com)"
+        );
+        let mention = palette::chip(palette::MENTION_FG, palette::MENTION_BG);
+        let got = spans("<@1> <@!2> <#9> <#8>");
+        for (i, want) in ["@Adam", "@unknown-user", "#gym-tracker", "#unknown"]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(got[i * 2], ((*want).into(), mention));
+        }
+        assert_eq!(spans("<t:1798372800:f>")[0].0, "December 27, 2026 12:00 PM");
+        let relative = |offset: i64| {
+            let at = now() + chrono::Duration::seconds(offset);
+            spans(&format!("<t:{}:R>", at.timestamp()))[0].0.clone()
+        };
+        assert_eq!(relative(30), "in a few seconds");
+        assert_eq!(relative(300), "in 5 minutes");
+        assert_eq!(relative(3600), "in an hour");
+        assert_eq!(relative(-60), "a minute ago");
+        assert_eq!(relative(-2 * 86_400), "2 days ago");
+        assert_eq!(relative(-70 * 86_400), "2 months ago");
+        assert_eq!(relative(365 * 86_400), "in a year");
+        let link = spans("Vote posted: https://discord.com/channels/1/2/3");
+        assert_eq!(link[0].0, "Vote posted: ");
+        assert_eq!(link[1].0, "https://discord.com/channels/1/2/3");
+        assert_eq!(link[1].1, base.fg(palette::LINK));
+        assert_eq!(spans("see (https://example.com/a).")[0].0, "see (");
+        assert_eq!(
+            spans("see (https://example.com/a).")[1].0,
+            "https://example.com/a"
+        );
+        assert_eq!(spans("see (https://example.com/a).")[2].0, ").");
+        assert_eq!(spans("🪪 Everyone")[0].0, "🪪 Everyone");
+        assert_eq!(spans("🪦 Last")[0].0, "🪦 Last");
+    }
+}

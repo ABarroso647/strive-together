@@ -1,0 +1,130 @@
+use std::io::Cursor;
+use std::time::Duration;
+
+use gym_tracker_bot::core::FileKind;
+use image::codecs::gif::GifDecoder;
+use image::imageops::FilterType;
+use image::{AnimationDecoder, DynamicImage, ImageFormat};
+
+/// Discord shows inline attachments at most this many pixels wide and tall.
+pub const MAX_WIDTH: u32 = 550;
+pub const MAX_HEIGHT: u32 = 350;
+/// Discord's link-preview embeds fit inside this box.
+pub const PREVIEW_WIDTH: u32 = 400;
+pub const PREVIEW_HEIGHT: u32 = 300;
+
+pub fn bounds(kind: FileKind) -> (u32, u32) {
+    match kind {
+        FileKind::Attachment => (MAX_WIDTH, MAX_HEIGHT),
+        FileKind::LinkPreview => (PREVIEW_WIDTH, PREVIEW_HEIGHT),
+    }
+}
+const MAX_FRAMES: usize = 240;
+
+pub struct Media {
+    pub frames: Vec<DynamicImage>,
+    pub delays: Vec<Duration>,
+}
+
+impl Media {
+    pub fn width(&self) -> u32 {
+        self.frames[0].width()
+    }
+
+    pub fn frame_at(&self, elapsed: Duration) -> usize {
+        self.locate(elapsed).0
+    }
+
+    pub fn until_next_frame(&self, elapsed: Duration) -> Option<Duration> {
+        (self.frames.len() > 1).then(|| self.locate(elapsed).1)
+    }
+
+    fn locate(&self, elapsed: Duration) -> (usize, Duration) {
+        if self.frames.len() == 1 {
+            return (0, Duration::ZERO);
+        }
+        let total: Duration = self.delays.iter().sum();
+        let mut left = if total.is_zero() {
+            Duration::ZERO
+        } else {
+            Duration::from_nanos((elapsed.as_nanos() % total.as_nanos()) as u64)
+        };
+        for (i, delay) in self.delays.iter().enumerate() {
+            if left < *delay {
+                return (i, *delay - left);
+            }
+            left -= *delay;
+        }
+        (self.frames.len() - 1, Duration::ZERO)
+    }
+}
+
+pub fn decode(bytes: &[u8]) -> Result<Media, image::ImageError> {
+    if image::guess_format(bytes)? != ImageFormat::Gif {
+        return Ok(Media {
+            frames: vec![shrink(image::load_from_memory(bytes)?)],
+            delays: vec![Duration::ZERO],
+        });
+    }
+    let frames = GifDecoder::new(Cursor::new(bytes))?
+        .into_frames()
+        .collect_frames()?;
+    let mut images = Vec::with_capacity(frames.len());
+    let mut delays = Vec::with_capacity(frames.len());
+    for frame in frames {
+        let (n, d) = frame.delay().numer_denom_ms();
+        let ms = n as u64 / d.max(1) as u64;
+        delays.push(Duration::from_millis(if ms <= 10 { 100 } else { ms }));
+        images.push(shrink(DynamicImage::ImageRgba8(frame.into_buffer())));
+    }
+    let (frames, delays) = limit_frames(images, delays, MAX_FRAMES);
+    Ok(Media { frames, delays })
+}
+
+fn shrink(image: DynamicImage) -> DynamicImage {
+    if image.width() <= MAX_WIDTH {
+        return image;
+    }
+    let height = (image.height() as u64 * MAX_WIDTH as u64 / image.width() as u64).max(1);
+    image.resize_exact(MAX_WIDTH, height as u32, FilterType::Triangle)
+}
+
+fn limit_frames<T>(frames: Vec<T>, delays: Vec<Duration>, max: usize) -> (Vec<T>, Vec<Duration>) {
+    if frames.len() <= max {
+        return (frames, delays);
+    }
+    let step = frames.len().div_ceil(max);
+    let delays = delays.chunks(step).map(|c| c.iter().sum()).collect();
+    (frames.into_iter().step_by(step).collect(), delays)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture::{gif, png};
+
+    #[test]
+    fn gif_still_and_frame_limit_cases() {
+        let ms = Duration::from_millis;
+        assert_eq!(
+            decode(&gif(2, 2, &[(0, 0), (90, 50)])).unwrap().delays,
+            [100, 50].map(ms)
+        );
+        let media = decode(&gif(2, 2, &[(0, 100), (90, 300), (180, 100)])).unwrap();
+        assert_eq!(
+            [0, 99, 100, 450, 500].map(|t| media.frame_at(ms(t))),
+            [0, 0, 1, 2, 0]
+        );
+        assert_eq!(media.until_next_frame(ms(150)), Some(ms(250)));
+        let wide = decode(&gif(1100, 600, &[(0, 50), (255, 50)])).unwrap();
+        assert_eq!((wide.width(), wide.frames[0].height()), (550, 300));
+        let (frames, delays) = limit_frames((0..10).collect::<Vec<_>>(), vec![ms(10); 10], 4);
+        assert_eq!(
+            (frames, delays),
+            (vec![0, 3, 6, 9], vec![ms(30), ms(30), ms(30), ms(10)])
+        );
+        let still = decode(&png(40, 20)).unwrap();
+        assert_eq!((still.width(), still.frame_at(ms(3000))), (40, 0));
+        assert_eq!(still.until_next_frame(ms(3000)), None);
+    }
+}

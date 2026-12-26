@@ -1,0 +1,856 @@
+use std::time::{Duration, Instant};
+
+use gym_tracker_bot::sim::{Driver, Event};
+use ratatui::Frame;
+use ratatui::crossterm::event::{
+    Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+};
+use ratatui::layout::{Constraint, Layout, Position, Rect, Size};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block as Fill, Widget};
+use ratatui_image::picker::ProtocolType;
+use ratatui_image::sliced::{SignedPosition, SlicedImage};
+use unicode_width::UnicodeWidthChar;
+
+use crate::feed::{Bot, Feed, Pending, steps};
+use crate::images::Images;
+use crate::layout::{self, Block, Ctx, GUTTER};
+use crate::palette;
+use crate::player::Player;
+
+const CHANNEL: &str = "gym-tracker";
+const HINT: &str = "Tab switch user · PgUp/PgDn scroll · q quit";
+const MARGIN: u16 = 2;
+const DOTS_EVERY: Duration = Duration::from_millis(400);
+
+/// `layout` redraws the block list; `moved` also clears for protocols whose pixels persist.
+#[derive(Default)]
+struct Dirty {
+    layout: bool,
+    moved: bool,
+}
+
+pub struct App {
+    driver: Box<dyn Driver>,
+    viewer: String,
+    feed: Feed,
+    player: Player,
+    images: Images,
+    input: String,
+    status: Option<String>,
+    scroll: u16,
+    blocks: Vec<Block>,
+    layout_width: u16,
+    dirty: Dirty,
+    tick: usize,
+    next_dots: Instant,
+    next_frame: Option<Instant>,
+    view_height: u16,
+    last_top: Option<u16>,
+    pub quit: bool,
+}
+
+impl App {
+    pub fn new(driver: Box<dyn Driver>, images: Images, speed: f64, all: bool, bot: Bot) -> Self {
+        let history = driver.history();
+        let start = history
+            .iter()
+            .find_map(|event| match event {
+                Event::Clock(at) => Some(*at),
+                _ => None,
+            })
+            .unwrap_or_else(|| driver.now());
+        let mut feed = Feed::new(start);
+        feed.bot = bot;
+        let mut player = Player::new(speed);
+        player.enqueue(steps(history));
+        player.enqueue(steps(&[Event::Clock(driver.now())]));
+        if all {
+            player.finish(&mut feed);
+        }
+        let viewer = driver.users().into_iter().next().unwrap_or_default();
+        Self {
+            driver,
+            viewer,
+            feed,
+            player,
+            images,
+            input: String::new(),
+            status: None,
+            scroll: 0,
+            blocks: Vec::new(),
+            layout_width: 0,
+            dirty: Dirty {
+                layout: true,
+                moved: false,
+            },
+            tick: 0,
+            next_dots: Instant::now() + DOTS_EVERY,
+            next_frame: None,
+            view_height: 0,
+            last_top: None,
+            quit: false,
+        }
+    }
+
+    pub fn protocol_type(&self) -> ProtocolType {
+        self.images.protocol_type()
+    }
+
+    fn touched(&mut self) {
+        self.dirty.layout = true;
+        self.dirty.moved = true;
+    }
+
+    pub fn update(&mut self, now: Instant) {
+        if self.player.tick(now, &mut self.feed, &self.viewer) {
+            self.touched();
+        }
+        if now >= self.next_dots {
+            self.tick += 1;
+            self.next_dots = now + DOTS_EVERY;
+            if matches!(self.feed.pending, Some(Pending::Thinking { .. })) {
+                self.dirty.layout = true;
+            }
+        }
+    }
+
+    pub fn next_wake(&self) -> Instant {
+        [
+            self.player.next_wake(),
+            self.next_frame,
+            Some(self.next_dots),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(self.next_dots)
+    }
+
+    /// Sixel and iTerm2 pixels stay on screen until overwritten, so a moved image needs a full clear.
+    pub fn needs_clear(&mut self) -> bool {
+        let clears = matches!(
+            self.images.protocol_type(),
+            ProtocolType::Sixel | ProtocolType::Iterm2
+        );
+        let clear = self.last_top.is_some() && clears && self.dirty.moved;
+        self.dirty.moved = false;
+        clear
+    }
+
+    pub fn handle(&mut self, event: TermEvent) {
+        match event {
+            TermEvent::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
+            TermEvent::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => self.scroll_by(3),
+                MouseEventKind::ScrollDown => self.scroll_by(-3),
+                _ => {}
+            },
+            TermEvent::Resize(..) => self.touched(),
+            _ => {}
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let page = self.view_height.saturating_sub(2).max(1) as i32;
+        match key.code {
+            KeyCode::Char('c') if ctrl => self.quit = true,
+            KeyCode::Char('q') if self.input.is_empty() => self.quit = true,
+            KeyCode::Char(c) if !ctrl => self.input.push(c),
+            KeyCode::Backspace => {
+                self.input.pop();
+            }
+            KeyCode::Esc => self.input.clear(),
+            KeyCode::Enter => self.submit(),
+            KeyCode::Tab => self.cycle_viewer(),
+            KeyCode::PageUp => self.scroll_by(page),
+            KeyCode::PageDown => self.scroll_by(-page),
+            KeyCode::Up => self.scroll_by(1),
+            KeyCode::Down => self.scroll_by(-1),
+            KeyCode::Home => self.scroll_by(i32::from(u16::MAX)),
+            KeyCode::End => self.scroll_by(-i32::from(u16::MAX)),
+            _ => {}
+        }
+    }
+
+    fn scroll_by(&mut self, rows: i32) {
+        self.scroll = (i32::from(self.scroll) + rows).clamp(0, i32::from(u16::MAX)) as u16;
+        self.touched();
+    }
+
+    fn cycle_viewer(&mut self) {
+        let users = self.driver.users();
+        if let Some(index) = users.iter().position(|u| *u == self.viewer) {
+            self.set_viewer(users[(index + 1) % users.len()].clone());
+        }
+    }
+
+    fn set_viewer(&mut self, viewer: String) {
+        self.status = Some(format!("Now acting as {viewer}"));
+        self.viewer = viewer;
+        self.touched();
+    }
+
+    fn submit(&mut self) {
+        let input = std::mem::take(&mut self.input);
+        let line = input.trim();
+        if line.is_empty() {
+            return;
+        }
+        let switch = line.strip_prefix("/as ").or((line == "/as").then_some(""));
+        if let Some(name) = switch {
+            let users = self.driver.users();
+            match users.iter().find(|u| u.eq_ignore_ascii_case(name.trim())) {
+                Some(user) => self.set_viewer(user.clone()),
+                None => {
+                    self.status = Some(format!(
+                        "No user \"{}\". Users: {}",
+                        name.trim(),
+                        users.join(", ")
+                    ))
+                }
+            }
+            return;
+        }
+        self.status = None;
+        let events = self.driver.run_line(&self.viewer, line);
+        self.player.enqueue(steps(&events));
+        self.scroll = 0;
+        self.touched();
+    }
+
+    pub fn draw(&mut self, frame: &mut Frame, now: Instant) {
+        let area = frame.area();
+        Fill::default()
+            .style(palette::fg(palette::TEXT).bg(palette::BG))
+            .render(area, frame.buffer_mut());
+        let [header, rule, body, typing, input] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(3),
+        ])
+        .areas(area);
+        self.draw_header(frame, header);
+        frame.buffer_mut().set_string(
+            rule.x,
+            rule.y,
+            "▔".repeat(rule.width as usize),
+            palette::fg(palette::HEADER_BORDER),
+        );
+        self.draw_feed(frame, body, now);
+        self.draw_typing(frame, typing);
+        self.draw_input(frame, input);
+    }
+
+    fn relayout(&mut self, width: u16) {
+        if !self.dirty.layout && width == self.layout_width {
+            return;
+        }
+        self.dirty.layout = false;
+        self.images.load(&self.feed);
+        self.blocks = layout::layout(
+            &self.feed,
+            &Ctx {
+                viewer: &self.viewer,
+                width,
+                resolve: &|id| self.driver.mention(id),
+                image_size: &|key| self.images.size(key),
+                font: self.images.font(),
+                tick: self.tick,
+            },
+        );
+        self.layout_width = width;
+    }
+
+    fn draw_feed(&mut self, frame: &mut Frame, area: Rect, now: Instant) {
+        let previous_total = self.total_height();
+        self.relayout(area.width);
+        let total = self.total_height();
+        if self.scroll > 0 {
+            self.scroll = self
+                .scroll
+                .saturating_add(total.saturating_sub(previous_total));
+        }
+        self.view_height = area.height;
+        self.scroll = self.scroll.min(total.saturating_sub(area.height));
+        let top = total.saturating_sub(area.height + self.scroll);
+        let mut y = area.height.saturating_sub(total) as i32 - i32::from(top);
+        self.last_top = Some(top);
+        self.next_frame = None;
+        for block in &self.blocks {
+            let height = i32::from(block.height());
+            if y + height > 0 && y < i32::from(area.height) {
+                match block {
+                    Block::Text(line) => {
+                        frame
+                            .buffer_mut()
+                            .set_line(area.x, area.y + y as u16, line, area.width);
+                    }
+                    Block::Image {
+                        key,
+                        gutter,
+                        cols,
+                        rows,
+                    } => {
+                        if area.width <= GUTTER + 1 {
+                            y += height;
+                            continue;
+                        }
+                        if y >= 0 {
+                            frame
+                                .buffer_mut()
+                                .set_line(area.x, area.y + y as u16, gutter, GUTTER);
+                        }
+                        if let Some((protocol, next)) =
+                            self.images.frame(*key, Size::new(*cols, *rows), now)
+                        {
+                            SlicedImage::new(
+                                protocol,
+                                SignedPosition::from((GUTTER as i16, y as i16)),
+                            )
+                            .render(area, frame.buffer_mut());
+                            self.next_frame = [self.next_frame, next].into_iter().flatten().min();
+                        }
+                    }
+                }
+            }
+            y += height;
+        }
+    }
+
+    fn total_height(&self) -> u16 {
+        self.blocks
+            .iter()
+            .map(Block::height)
+            .fold(0u16, u16::saturating_add)
+    }
+
+    fn draw_header(&self, frame: &mut Frame, area: Rect) {
+        let left = Line::from(vec![
+            Span::styled("  # ", palette::muted()),
+            Span::styled(CHANNEL, palette::bold(palette::NAME)),
+        ]);
+        let clock = self.feed.clock.format("%a %b %-d %Y %H:%M UTC").to_string();
+        let right = Line::from(vec![
+            palette::span(clock, palette::muted()),
+            palette::span("  ·  as ", palette::muted()),
+            palette::span(self.viewer.clone(), palette::bold(palette::NAME)),
+            Span::raw("  "),
+        ]);
+        let buffer = frame.buffer_mut();
+        let width = right.width() as u16;
+        if width + left.width() as u16 + 2 <= area.width {
+            buffer.set_line(area.right() - width, area.y, &right, width);
+        }
+        buffer.set_line(area.x, area.y, &left, area.width);
+    }
+
+    fn draw_typing(&self, frame: &mut Frame, area: Rect) {
+        let line = match &self.feed.pending {
+            Some(Pending::Typing(name)) => Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    format!("{:<4}", "•".repeat(self.tick % 3 + 1)),
+                    palette::fg(palette::TEXT),
+                ),
+                Span::styled(name.clone(), Style::default().add_modifier(Modifier::BOLD)),
+                Span::raw(" is typing…"),
+            ]),
+            _ => match &self.status {
+                Some(status) => Line::from(Span::styled(format!("  {status}"), palette::muted())),
+                None => Line::default(),
+            },
+        };
+        let hint = Line::from(palette::span(HINT, palette::muted()));
+        let hint_width = hint.width() as u16;
+        let buffer = frame.buffer_mut();
+        if hint_width + MARGIN <= area.width {
+            let x = area.right() - MARGIN - hint_width;
+            let gap = u16::from(line.width() > 0);
+            if line.width() as u16 + gap <= x {
+                buffer.set_line(x, area.y, &hint, hint_width);
+            }
+        }
+        buffer.set_line(area.x, area.y, &line, area.width);
+    }
+
+    fn draw_input(&self, frame: &mut Frame, area: Rect) {
+        if area.height < 3 || area.width < 6 {
+            return;
+        }
+        let mut inner = area;
+        inner.x += MARGIN;
+        inner.width = area.width.saturating_sub(MARGIN * 2);
+        Fill::default()
+            .style(Style::default().bg(palette::INPUT_BG))
+            .render(inner, frame.buffer_mut());
+        let text_y = inner.y + 1;
+        let room = inner.width.saturating_sub(4) as usize;
+        let shown = if self.input.is_empty() {
+            palette::span(format!("Message #{CHANNEL}"), palette::muted())
+        } else {
+            palette::span(self.tail(room), palette::fg(palette::TEXT))
+        };
+        let buffer = frame.buffer_mut();
+        buffer.set_span(inner.x + 2, text_y, &shown, room as u16);
+        let cursor = u16::from(!self.input.is_empty()) * shown.width() as u16;
+        frame.set_cursor_position(Position::new(inner.x + 2 + cursor, text_y));
+    }
+
+    fn tail(&self, room: usize) -> &str {
+        let (mut width, mut start) = (0, self.input.len());
+        for (i, ch) in self.input.char_indices().rev() {
+            let w = ch.width().unwrap_or(0);
+            if width + w > room {
+                break;
+            }
+            (width, start) = (width + w, i);
+        }
+        &self.input[start..]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::feed::Bot;
+
+    const CONTENT: u16 = 8;
+    use crate::fixture::{
+        app as new_app, app_with, app_with_bot, ctrl_key, screen, screen_at, term_key, type_line,
+    };
+    use ratatui::Terminal as TestTerminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+
+    fn has(text: &str, words: &[&str]) {
+        for word in words {
+            assert!(text.contains(word), "missing {word}");
+        }
+    }
+
+    #[test]
+    fn renders_playback_and_controls() {
+        let (t, mut app) = (Instant::now(), new_app(true));
+        let text = screen(&mut app, t);
+        has(
+            &text,
+            &["# gym-tracker", "Test Bot  APP", "Szn 3 has ended"],
+        );
+        has(&text, &["@Jess", "🔥 2", "A Adam used ⌗ gym season end"]);
+        for _ in 0..2 {
+            app.handle(term_key(KeyCode::Tab));
+        }
+        has(
+            &screen(&mut app, t),
+            &["as Jess", "Only you can see this • Dismiss message"],
+        );
+        for (w, h) in [(60, 4), (6, 20)] {
+            let _ = screen_at(&mut new_app(true), w, h, t);
+        }
+        assert!(screen_at(&mut new_app(true), 60, 5, t).contains("gym-tracker"));
+        let mut tail = new_app(true);
+        tail.input = format!("aaaaa{}", "🔥".repeat(9));
+        let tail_text = screen_at(&mut tail, 30, 20, t);
+        assert!(tail_text.contains(&"🔥".repeat(9)) && !tail_text.contains("aaaaa"));
+        type_line(&mut app, "/as marco");
+        type_line(&mut app, "/gym season end");
+        app.update(t);
+        has(
+            &screen(&mut app, t),
+            &["M Marco used ⌗ gym season end", "Test Bot is thinking…"],
+        );
+        let later = t + Duration::from_secs(5);
+        app.update(later);
+        assert!(screen(&mut app, later).contains("Pong for @Marco"));
+        type_line(&mut app, "/ask");
+        assert_eq!(
+            (app.viewer.as_str(), app.status.as_deref()),
+            ("Marco", None)
+        );
+        for ch in ['/', 'q'] {
+            app.handle(term_key(KeyCode::Char(ch)));
+        }
+        assert_eq!((app.quit, app.input.as_str()), (false, "/q"));
+        app.handle(term_key(KeyCode::Esc));
+        app.handle(term_key(KeyCode::Char('q')));
+        assert!(app.quit);
+        let mut ctrl = new_app(true);
+        ctrl.handle(ctrl_key('c'));
+        assert!(ctrl.quit);
+        let mut scrolled = new_app(true);
+        scrolled.scroll = 7;
+        type_line(&mut scrolled, "/gym season end");
+        assert_eq!(scrolled.scroll, 0);
+        let mut sixel = app_with(ProtocolType::Sixel, false);
+        sixel.update(t);
+        let _ = screen(&mut sixel, t);
+        let _ = sixel.needs_clear();
+        sixel.update(t + DOTS_EVERY * 2);
+        assert!(!sixel.needs_clear());
+        sixel.scroll_by(1);
+        assert!(sixel.needs_clear() && !sixel.needs_clear());
+    }
+
+    #[test]
+    fn custom_bot_identity_shows_in_header_and_thinking() {
+        let fake = Color::Rgb(0x11, 0x22, 0x33);
+        let bot = Bot {
+            name: "Tester Bot".into(),
+            color: fake,
+            avatar: "TB".into(),
+        };
+        let (t, mut app) = (
+            Instant::now(),
+            app_with_bot(ProtocolType::Halfblocks, true, bot),
+        );
+        let text = screen(&mut app, t);
+        has(&text, &["Tester Bot  APP", "▀TB▀  Tester Bot"]);
+        assert!(!text.contains("Test Bot"));
+        let mut terminal = TestTerminal::new(TestBackend::new(100, 40)).unwrap();
+        terminal.draw(|frame| app.draw(frame, t)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut found = false;
+        for y in 0..buffer.area.height {
+            let mut row = String::new();
+            let mut styles = Vec::new();
+            for x in 0..buffer.area.width {
+                let cell = &buffer[(x, y)];
+                row.push_str(cell.symbol());
+                styles.push(cell.style());
+            }
+            if let Some(pos) = row.find("Tester") {
+                let col = row[..pos].chars().count();
+                assert_eq!(styles[col].fg, Some(fake), "{row}");
+                found = true;
+            }
+        }
+        assert!(found);
+        type_line(&mut app, "/gym season end");
+        app.update(t);
+        assert!(screen(&mut app, t).contains("Tester Bot is thinking…"));
+    }
+
+    #[test]
+    fn header_hint_and_left_edges_align() {
+        for width in [100u16, 140] {
+            let (height, t) = (30, Instant::now());
+            let mut app = new_app(true);
+            let text = screen_at(&mut app, width, height, t);
+            let rows: Vec<&str> = text.lines().collect();
+            let last_col = |line: &str| line.trim_end().chars().count() - 1;
+            let header = rows[0];
+            assert!(header.starts_with("  # gym-tracker"), "{header}");
+            let hint_row = rows
+                .iter()
+                .position(|row| row.contains("Tab switch user"))
+                .unwrap_or_else(|| panic!("missing hint at width {width}:\n{text}"));
+            assert_eq!(hint_row, usize::from(height) - 4, "width {width}");
+            let hint = rows[hint_row];
+            assert!(
+                hint.trim_start()
+                    .starts_with("Tab switch user · PgUp/PgDn scroll · q quit"),
+                "{hint}"
+            );
+            assert_eq!(last_col(header), last_col(hint), "width {width}");
+            assert_eq!(last_col(header), usize::from(width) - 3, "width {width}");
+            let mut terminal = TestTerminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| app.draw(frame, t)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let has_bg = |x: u16, color: Color| {
+                (0..height).any(|y| buffer[(x, y)].style().bg == Some(color))
+            };
+            let avatar_x = (0..width)
+                .find(|&x| has_bg(x, palette::avatar("Test Bot")))
+                .unwrap();
+            assert_eq!(avatar_x, 2, "width {width}");
+            let composer_left = (0..width).find(|&x| has_bg(x, palette::INPUT_BG)).unwrap();
+            let composer_right = (0..width)
+                .rev()
+                .find(|&x| has_bg(x, palette::INPUT_BG))
+                .unwrap();
+            assert_eq!(
+                (composer_left, composer_right),
+                (2, width - 3),
+                "width {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_scenario_keeps_the_same_message_columns() {
+        use crate::feed::{Body, Reply, starts_group};
+        use gym_tracker_bot::sim::scenarios;
+
+        let height = 500u16;
+        for scenario in scenarios() {
+            let mut app = {
+                let mut picker = ratatui_image::picker::Picker::halfblocks();
+                picker.set_protocol_type(ProtocolType::Halfblocks);
+                App::new(
+                    Box::new((scenario.build)()),
+                    Images::new(picker),
+                    1.0,
+                    true,
+                    Bot::default(),
+                )
+            };
+            for width in [100u16, 140, 162] {
+                let mut terminal = TestTerminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| app.draw(frame, Instant::now()))
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                let sym = |x: u16, y: u16| buffer[(x, y)].symbol();
+                let is_space = |x: u16, y: u16| sym(x, y).trim().is_empty();
+                let total: u16 = app.blocks.iter().map(Block::height).sum();
+                let body_height = height - 6;
+                assert!(
+                    total <= body_height,
+                    "{} {width}: feed needs {total} rows, body is {body_height}",
+                    scenario.name
+                );
+                let mut image_rows = vec![false; usize::from(height)];
+                let mut cursor = 2 + (body_height - total);
+                for block in &app.blocks {
+                    let rows = block.height();
+                    if matches!(block, Block::Image { .. }) {
+                        for y in cursor..cursor + rows {
+                            image_rows[usize::from(y)] = true;
+                        }
+                    }
+                    cursor += rows;
+                }
+                let cell_char = |x: u16, y: u16| {
+                    let s = sym(x, y);
+                    let mut chars = s.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(c), None) => Some(c),
+                        _ => None,
+                    }
+                };
+                let row_text =
+                    |y: u16| -> String { (0..width).map(|x| sym(x, y)).collect::<String>() };
+                let feed = 2..height - 4;
+                for y in feed.clone() {
+                    let non: Vec<u16> = (0..width).filter(|&x| !is_space(x, y)).collect();
+                    if non.is_empty() || sym(2, y) == "─" {
+                        continue;
+                    }
+                    for bad in [0u16, 1, 6, 7] {
+                        assert!(
+                            is_space(bad, y),
+                            "{} {width}: y={y} glyph at col {bad}: {:?}",
+                            scenario.name,
+                            row_text(y)
+                        );
+                    }
+                    if image_rows[usize::from(y)] {
+                        let cell = &buffer[(CONTENT, y)];
+                        let style = cell.style();
+                        assert!(
+                            !cell.symbol().trim().is_empty()
+                                || style.fg != Some(palette::TEXT)
+                                || style.bg != Some(palette::BG),
+                            "{} {width}: y={y} image missing at col {}: {:?}",
+                            scenario.name,
+                            CONTENT,
+                            row_text(y)
+                        );
+                    } else if let Some(&first) = non.iter().find(|&&x| x >= 6) {
+                        assert_eq!(
+                            first,
+                            CONTENT,
+                            "{} {width}: y={y} content starts at col {first}: {:?}",
+                            scenario.name,
+                            row_text(y)
+                        );
+                    }
+                }
+
+                let bot_color = palette::avatar(&Bot::default().name);
+                let mut avatars = 0;
+                for y in feed.clone() {
+                    if (2..=5).all(|x| buffer[(x, y)].style().bg == Some(bot_color)) {
+                        avatars += 1;
+                        for x in 2..=5 {
+                            assert!(
+                                !is_space(x, y),
+                                "{} {width}: avatar top row gap at col {x}: {:?}",
+                                scenario.name,
+                                row_text(y)
+                            );
+                        }
+                        assert!(buffer[(1, y)].style().bg != Some(bot_color));
+                        assert!(buffer[(6, y)].style().bg != Some(bot_color));
+                        let next = y + 1;
+                        for x in 2..=5 {
+                            assert_eq!(
+                                sym(x, next),
+                                "▀",
+                                "{} {width}: avatar bottom row at col {x}: {:?}",
+                                scenario.name,
+                                row_text(next)
+                            );
+                        }
+                        assert!(is_space(1, next) && is_space(6, next));
+                    }
+                }
+
+                let mut expected = Vec::new();
+                let mut previous: Option<&crate::feed::Entry> = None;
+                for entry in app
+                    .feed
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.visible_to(&app.viewer))
+                {
+                    let new_day =
+                        previous.is_none_or(|p| p.at.date_naive() != entry.at.date_naive());
+                    if let Body::Reply {
+                        reply: Reply::Post { id, .. },
+                        ..
+                    } = &entry.body
+                    {
+                        expected.push((*id, new_day || starts_group(previous, entry)));
+                    }
+                    previous = Some(entry);
+                }
+                let bot_name = app.feed.bot.name.clone();
+                let mut headers = 0;
+                for (id, first) in &expected {
+                    let mut found = Vec::new();
+                    for y in feed.clone() {
+                        for x in 0..width {
+                            if sym(x, y) != "#" {
+                                continue;
+                            }
+                            let mut digits = String::new();
+                            let mut cx = x + 1;
+                            while cx < width && cell_char(cx, y).is_some_and(|c| c.is_ascii_digit())
+                            {
+                                digits.push_str(sym(cx, y));
+                                cx += 1;
+                            }
+                            if digits == id.to_string()
+                                && (cx >= width
+                                    || !cell_char(cx, y).is_some_and(|c| c.is_ascii_digit()))
+                            {
+                                found.push((y, x));
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        found.len(),
+                        1,
+                        "{} {width}: post #{id} should appear once: {found:?}",
+                        scenario.name
+                    );
+                    let (y, x) = found[0];
+                    if *first {
+                        assert!(
+                            x > CONTENT,
+                            "{} {width}: first post #{id} id belongs in the header: {x}",
+                            scenario.name
+                        );
+                        for (i, ch) in bot_name.chars().enumerate() {
+                            assert_eq!(
+                                sym(CONTENT + i as u16, y),
+                                ch.to_string(),
+                                "{} {width}: bot name at col {}: {:?}",
+                                scenario.name,
+                                CONTENT + i as u16,
+                                row_text(y)
+                            );
+                        }
+                        headers += 1;
+                    } else {
+                        assert!(
+                            x <= 5,
+                            "{} {width}: continuation #{id} id belongs in the gutter: {x}",
+                            scenario.name
+                        );
+                    }
+                }
+                assert_eq!(
+                    avatars, headers,
+                    "{} {width}: one avatar block per header",
+                    scenario.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ephemeral_replies_and_system_notices_render_cleanly() {
+        use gym_tracker_bot::sim::Sim;
+
+        let t = Instant::now();
+        let mut picker = ratatui_image::picker::Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Halfblocks);
+        let mut app = App::new(
+            Box::new(Sim::demo()),
+            Images::new(picker),
+            1.0,
+            true,
+            Bot::default(),
+        );
+        type_line(&mut app, "/gym log yoga");
+        app.update(t);
+        let later = t + Duration::from_millis(600);
+        app.update(later);
+        let text = screen_at(&mut app, 120, 20, later);
+        assert!(
+            text.contains("Activity type 'yoga' doesn't exist."),
+            "{text}"
+        );
+        assert!(text.contains("Test Bot  APP"), "{text}");
+        let footer = text
+            .lines()
+            .find(|line| line.contains("Only you can see this"))
+            .unwrap();
+        assert!(footer.contains("Dismiss message"), "{footer}");
+        assert_eq!(
+            footer.len() - footer.trim_start().len(),
+            usize::from(CONTENT),
+            "{footer}"
+        );
+        let header = text
+            .lines()
+            .find(|line| line.contains("Test Bot  APP"))
+            .unwrap();
+        assert!(!header.contains('#'), "{header}");
+
+        let mut picker = ratatui_image::picker::Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Halfblocks);
+        let mut denied = App::new(
+            Box::new(Sim::demo()),
+            Images::new(picker),
+            1.0,
+            true,
+            Bot::default(),
+        );
+        denied.handle(term_key(KeyCode::Tab));
+        type_line(&mut denied, "/gym season end");
+        denied.update(t);
+        let later = t + Duration::from_secs(10);
+        denied.update(later);
+        let text = screen_at(&mut denied, 120, 20, later);
+        assert!(text.contains("The application did not respond"), "{text}");
+        assert!(!text.contains("Test Bot"), "{text}");
+        assert!(!text.contains("Only you can see this"), "{text}");
+        let notice = text
+            .lines()
+            .find(|line| line.contains("The application did not respond"))
+            .unwrap();
+        assert_eq!(
+            notice.len() - notice.trim_start().len(),
+            usize::from(CONTENT),
+            "{notice}"
+        );
+    }
+}
