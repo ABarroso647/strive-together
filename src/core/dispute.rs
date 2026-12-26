@@ -26,6 +26,11 @@ pub fn deadline(
     Ok((now + Duration::hours(VOTE_HOURS)).min(week_end))
 }
 
+/// The disputer's ephemeral reply once the vote is up.
+pub fn vote_posted(link: &str) -> String {
+    format!("Vote posted: {link}")
+}
+
 /// Validate and open a dispute vote for the workout logged as `log_id`.
 pub fn open(
     conn: &Connection,

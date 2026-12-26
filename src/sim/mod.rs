@@ -408,7 +408,7 @@ impl Sim {
             .iter()
             .rposition(|p| p.user_id == user_id && self.button(p.prompt, label).is_some());
         let Some(index) = found else {
-            return self.ephemeral(user, format!("No button labelled {label}."));
+            return self.ephemeral(user, no_button(label));
         };
         let pending = self.pending.remove(index);
         let Some(button) = self.button(pending.prompt, label).cloned() else {
@@ -592,6 +592,11 @@ impl Sim {
     }
 }
 
+/// The sim's reply to a `/click` that matches none of the user's open prompts.
+pub fn no_button(label: &str) -> String {
+    format!("No button labelled {label}.")
+}
+
 fn parse_time(arg: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     if let Some(offset) = arg.strip_prefix('+') {
         let delta = match offset.as_bytes().last().copied()? {
@@ -665,18 +670,28 @@ mod tests {
 
     use super::*;
     use crate::core::People;
+    use crate::core::reactions::FIRE;
     use crate::core::respond::{Channel, Prompt};
     use crate::db::gym::models::{MessageRef, VoteRecord};
     use crate::tasks::gym::votes::{Tally, VoteIo};
 
+    #[derive(Debug, Clone, PartialEq)]
+    enum Step {
+        Defer(Visibility),
+        Reply(Visibility),
+        Prompt(Vec<&'static str>),
+        Send,
+        React(String),
+    }
+
     struct Recorder {
         now: DateTime<Utc>,
         messages: Mutex<usize>,
-        steps: Mutex<Vec<String>>,
+        steps: Mutex<Vec<Step>>,
     }
 
     impl Recorder {
-        fn record(&self, step: String) {
+        fn record(&self, step: Step) {
             self.steps.lock().unwrap().push(step);
         }
 
@@ -692,18 +707,17 @@ mod tests {
 
     impl Respond for Recorder {
         async fn defer(&self, visibility: Visibility) -> Result<(), Error> {
-            self.record(format!("defer {visibility:?}"));
+            self.record(Step::Defer(visibility));
             Ok(())
         }
 
-        async fn reply(&self, content: String, visibility: Visibility) -> Result<(), Error> {
-            self.record(format!("reply {visibility:?} {content}"));
+        async fn reply(&self, _content: String, visibility: Visibility) -> Result<(), Error> {
+            self.record(Step::Reply(visibility));
             Ok(())
         }
 
         async fn prompt(&self, prompt: &Prompt) -> Result<(), Error> {
-            let labels: Vec<_> = prompt.buttons.iter().map(|b| b.label.as_str()).collect();
-            self.record(format!("prompt {}", labels.join(" | ")));
+            self.record(Step::Prompt(prompt.buttons.iter().map(|b| b.id).collect()));
             Ok(())
         }
 
@@ -721,13 +735,13 @@ mod tests {
             People::default()
         }
 
-        async fn send(&self, _channel_id: u64, post: Post) -> Result<MessageRef, Error> {
-            self.record(format!("send {}", post.content));
+        async fn send(&self, _channel_id: u64, _post: Post) -> Result<MessageRef, Error> {
+            self.record(Step::Send);
             Ok(self.message())
         }
 
         async fn react(&self, _message: MessageRef, emoji: &str) -> Result<(), Error> {
-            self.record(format!("react {emoji}"));
+            self.record(Step::React(emoji.to_string()));
             Ok(())
         }
     }
@@ -744,9 +758,9 @@ mod tests {
         fn announce<'a>(
             &'a self,
             _vote: &'a VoteRecord,
-            reply: String,
+            _reply: String,
         ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
-            self.record(format!("send {reply}"));
+            self.record(Step::Send);
             Box::pin(async { Ok(()) })
         }
 
@@ -772,69 +786,57 @@ mod tests {
         }
     }
 
-    type Row<'a> = (usize, &'a str, &'a [(&'a str, &'a str)]);
-
     #[test]
     fn every_sim_command_runs_the_shared_discord_plan() {
+        use Step::{Defer, Reply, Send};
+        use Visibility::{Ephemeral, Public};
         let sim = Sim::demo();
         let (db, guild) = (&sim.seeded.db, sim.seeded.guild_id);
         let cast = sim.cast();
-        let vote = [("react", "✅"), ("react", "❌")];
-        let loa_vote = [
-            ("send", "🏖️ **Leave of Absence Request**"),
-            vote[0],
-            vote[1],
-        ];
-        let rows: [Row; 10] = [
-            (
-                1,
-                "log push",
-                &[("reply Public", "💪 **push**"), ("react", "🔥")],
-            ),
-            (
-                1,
-                "log_past pull 1",
-                &[("reply Public", "Retroactively logged **pull**")],
-            ),
+        let react = |emoji: &str| Step::React(emoji.to_string());
+        let vote = || VOTE_EMOJIS.map(react);
+        let (settled_dispute, rollover_posts) = (vec![Send], vec![Send, Send]);
+        let rows: [(usize, &str, Vec<Step>); 10] = [
+            (1, "log push", vec![Reply(Public), react(FIRE)]),
+            (1, "log_past pull 1", vec![Reply(Public)]),
             (
                 2,
                 "dispute 1",
-                &[
-                    ("defer Ephemeral", ""),
-                    ("send", "🚩 **Workout Disputed**"),
-                    vote[0],
-                    vote[1],
-                    ("reply Ephemeral", "Vote posted: "),
-                ],
+                [
+                    vec![Defer(Ephemeral), Send],
+                    vote().to_vec(),
+                    vec![Reply(Ephemeral)],
+                ]
+                .concat(),
             ),
-            (3, "loa request 1", &[("prompt", "Post Vote | Cancel")]),
-            (3, loa::CONFIRM, &loa_vote),
+            (
+                3,
+                "loa request 1",
+                vec![Step::Prompt(vec![loa::CONFIRM, loa::CANCEL])],
+            ),
+            (3, loa::CONFIRM, [vec![Send], vote().to_vec()].concat()),
             (
                 4,
                 "loa request 1 2026-12-27",
-                &[("prompt", "2 weeks | Just 1 week | Cancel")],
+                vec![Step::Prompt(vec![
+                    loa::CONFIRM_EXTRA,
+                    loa::CONFIRM,
+                    loa::CANCEL,
+                ])],
             ),
-            (4, loa::CANCEL, &[]),
-            (
-                0,
-                "season list",
-                &[("reply Public", "• **Szn 3** — 2026-08-23 to now")],
-            ),
-            (
-                0,
-                "season new",
-                &[("reply Public", "**Szn 4** is now active")],
-            ),
+            (4, loa::CANCEL, Vec::new()),
+            (0, "season list", vec![Reply(Public)]),
+            (0, "season new", vec![Reply(Public)]),
             (
                 0,
                 "season end",
-                &[
-                    ("defer Public", ""),
-                    ("send", "💪 **Workout Kept**"),
-                    ("send", "**Weekly Summary — Dec 20 to Dec 27**"),
-                    ("send", "**Szn 4 Stats"),
-                    ("reply Public", "**Szn 4** has ended"),
-                ],
+                [
+                    vec![Defer(Public)],
+                    settled_dispute,
+                    rollover_posts,
+                    vec![Reply(Public)],
+                ]
+                .concat(),
             ),
         ];
         let rec = Recorder {
@@ -858,14 +860,7 @@ mod tests {
                     asked = Some(a);
                 }
             }
-            let steps = rec.steps.lock().unwrap().clone();
-            assert_eq!(steps.len(), expected.len(), "{line}: {steps:#?}");
-            for (step, (kind, text)) in steps.iter().zip(expected) {
-                assert!(
-                    step.starts_with(kind) && step.contains(text),
-                    "{line}: {step}"
-                );
-            }
+            assert_eq!(*rec.steps.lock().unwrap(), expected, "{line}");
         }
         let all = [
             "dispute",

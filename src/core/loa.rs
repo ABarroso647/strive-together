@@ -23,6 +23,8 @@ pub struct Request {
 pub const CONFIRM: &str = "loa_confirm";
 pub const CONFIRM_EXTRA: &str = "loa_confirm_extra";
 pub const CANCEL: &str = "loa_cancel";
+pub const POST_VOTE_LABEL: &str = "Post Vote";
+pub const CANCEL_LABEL: &str = "Cancel";
 pub const PROMPT_TIMEOUT_SECS: u64 = 60;
 /// What an unanswered prompt turns into once it times out.
 pub const TIMED_OUT: &str = "LOA request timed out.";
@@ -140,7 +142,7 @@ pub fn request(
 
 impl Request {
     pub fn prompt(&self, weeks: i32) -> Prompt {
-        let cancel = button(CANCEL, "Cancel", ButtonStyle::Secondary);
+        let cancel = button(CANCEL, CANCEL_LABEL, ButtonStyle::Secondary);
         match self.rollover_day {
             None => Prompt {
                 content: format!(
@@ -149,7 +151,10 @@ impl Request {
                     preview(self.loa_start, weeks).join("\n"),
                     self.channel_id,
                 ),
-                buttons: vec![button(CONFIRM, "Post Vote", ButtonStyle::Success), cancel],
+                buttons: vec![
+                    button(CONFIRM, POST_VOTE_LABEL, ButtonStyle::Success),
+                    cancel,
+                ],
             },
             Some(_) => {
                 let mut lines = preview(self.loa_start, weeks + 1);

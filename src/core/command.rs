@@ -152,7 +152,7 @@ pub(crate) async fn run(
             );
             let link = message_link(guild_id, sent);
             reply
-                .reply(format!("Vote posted: {link}"), Visibility::Ephemeral)
+                .reply(dispute::vote_posted(&link), Visibility::Ephemeral)
                 .await?;
             Ok(Ran::Done)
         }
