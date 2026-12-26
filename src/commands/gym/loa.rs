@@ -1,4 +1,5 @@
 use crate::core::command::{self, Command, Ran};
+use crate::core::loa;
 use crate::core::respond::{Respond, Visibility};
 use crate::db::gym::queries;
 use crate::tasks::gym::votes::close_vote;
@@ -32,8 +33,9 @@ struct LoaModal {
 #[poise::command(slash_command, guild_only, rename = "request")]
 pub async fn loa_request(ctx: poise::ApplicationContext<'_, Data, Error>) -> Result<(), Error> {
     let io = Interaction::new(poise::Context::Application(ctx));
-    let Some(modal_data) = poise::execute_modal(ctx, None::<LoaModal>, None).await? else {
-        let cancelled = "LOA request cancelled.".to_string();
+    let timeout = std::time::Duration::from_secs(loa::MODAL_TIMEOUT_SECS);
+    let Some(modal_data) = poise::execute_modal(ctx, None::<LoaModal>, Some(timeout)).await? else {
+        let cancelled = loa::MODAL_CANCELLED.to_string();
         return io.reply(cancelled, Visibility::Ephemeral).await;
     };
     let command = Command::LoaRequest {

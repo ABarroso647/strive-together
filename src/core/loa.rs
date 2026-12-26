@@ -28,6 +28,11 @@ pub const CANCEL_LABEL: &str = "Cancel";
 pub const PROMPT_TIMEOUT_SECS: u64 = 60;
 /// What an unanswered prompt turns into once it times out.
 pub const TIMED_OUT: &str = "LOA request timed out.";
+/// How long the request form stays open; under the interaction token's 15 minutes, so the
+/// cancellation notice can still be sent.
+pub const MODAL_TIMEOUT_SECS: u64 = 10 * 60;
+/// The notice once the request form closes without being submitted.
+pub const MODAL_CANCELLED: &str = "LOA request cancelled.";
 
 /// A request waiting on the requester's click on its prompt.
 pub struct Asked {

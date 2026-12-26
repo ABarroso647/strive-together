@@ -316,6 +316,25 @@ async fn cancel_posts_nothing() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_abandoned_request_form_is_cancelled_while_the_token_lives() {
+    let bot = demo(Loops::default()).await;
+    let requester = bot.users[1];
+    let token = bot
+        .gym(requester, gym_options(&["loa", "request"], json!([])))
+        .await;
+    assert!(bot.discord.state().modal(&token).is_some());
+    bot.pass_every(Duration::from_secs(3600), Duration::from_secs(10))
+        .await;
+    bot.assert_accepted();
+    let state = bot.discord.state();
+    let [notice] = state.responses(&token)[..] else {
+        panic!("one cancellation notice");
+    };
+    assert_eq!(notice.visible_to, Some(requester));
+    assert!(state.channel_messages().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_unanswered_prompt_loses_its_buttons() {
     let bot = demo(Loops::default()).await;
     let requester = bot.users[1];
