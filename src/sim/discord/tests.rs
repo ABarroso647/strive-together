@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use poise::serenity_prelude::{
-    self as serenity, ChannelId, CreateAttachment, CreateMessage, InteractionId, MessageId,
-    ReactionType, UserId,
+    self as serenity, ChannelId, CreateAttachment, CreateMessage, GuildId, InteractionId,
+    MessageId, ReactionType, UserId,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -682,4 +682,62 @@ async fn fake_payloads_parse_as_serenity_models() {
         "MESSAGE_REACTION_REMOVE",
     ];
     assert_eq!(kinds, expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn application_commands_must_fit_discord_limits() {
+    let option = |name: &str| json!({ "type": 3, "name": name, "description": "Pick one" });
+    let command = |name: &str, description: &str, options: Value| json!({ "type": 1, "name": name, "description": description, "options": options });
+    let too_many_options: Vec<Value> = (0..26).map(|i| option(&format!("o{i}"))).collect();
+    let choices = |count: usize, name_len: usize| -> Value {
+        let choices: Vec<Value> = (0..count)
+            .map(|i| json!({ "name": "x".repeat(name_len), "value": format!("v{i}") }))
+            .collect();
+        json!([{ "type": 3, "name": "pick", "description": "Pick one", "choices": choices }])
+    };
+    let long_name = "a".repeat(33);
+    let long_description = "d".repeat(101);
+    // (payload, accepted)
+    let cases = [
+        (
+            vec![command("gym", "Gym tracker", json!([option("log")]))],
+            true,
+        ),
+        (vec![command("gym", &long_description, json!([]))], false),
+        (vec![command("gym", "", json!([]))], false),
+        (vec![command("GYM", "Gym tracker", json!([]))], false),
+        (vec![command(&long_name, "Gym tracker", json!([]))], false),
+        (
+            vec![command(
+                "gym",
+                "Gym tracker",
+                Value::Array(too_many_options),
+            )],
+            false,
+        ),
+        (vec![command("gym", "Gym tracker", choices(26, 1))], false),
+        (vec![command("gym", "Gym tracker", choices(1, 101))], false),
+        (vec![command("gym", "Gym tracker", choices(25, 1))], true),
+    ];
+    for (payload, accepted) in cases {
+        let (fake, http) = fake(permissions::BOT).await;
+        let result = http
+            .create_guild_commands(GuildId::new(GUILD), &payload)
+            .await;
+        if accepted {
+            result.unwrap();
+            assert_eq!(
+                fake.state().guild_commands.get(&GUILD).map(Vec::len),
+                Some(payload.len())
+            );
+            assert!(fake.violations().is_empty());
+        } else {
+            rejected(&fake, result, "400 Invalid Form Body");
+            assert!(!fake.state().guild_commands.contains_key(&GUILD));
+        }
+    }
+    let (fake, http) = fake(permissions::BOT).await;
+    let payload = vec![command("gym", "Gym tracker", json!([]))];
+    http.create_global_commands(&payload).await.unwrap();
+    assert_eq!(fake.state().global_commands.len(), 1);
 }

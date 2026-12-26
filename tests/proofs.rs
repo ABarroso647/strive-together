@@ -161,9 +161,10 @@ async fn a_dispute_open_at_rollover_is_settled_by_the_rollover() {
     assert!(!logged(&bot, log_id));
     let after = bot.channel_posts();
     let rollover = &after[posts..];
-    assert!(rollover.len() >= 2, "{rollover:?}");
+    assert_eq!(rollover.len(), 3, "{rollover:?}");
+    assert!(rollover[0].attachments.is_empty(), "{rollover:?}");
     assert!(rollover[0].content.contains(&mention(author)));
-    assert!(rollover[1..].iter().any(|p| !p.attachments.is_empty()));
+    assert!(rollover[1..].iter().all(|p| !p.attachments.is_empty()));
     bot.assert_accepted();
 }
 
@@ -243,10 +244,16 @@ async fn leave_votes_post_after_post_vote_and_settle_by_majority() {
             ("pending", Some(as_sql(vote_post.id)))
         );
         let eligible = voters(&bot, requester);
+        let before = bot.channel_posts().len();
         vote(&bot, &eligible[..yes], YES, vote_post.id).await;
         vote(&bot, &eligible[yes..yes + no], NO, vote_post.id).await;
         let posts = bot.channel_posts();
-        let result = posts.last().unwrap();
+        let [result] = &posts[before..] else {
+            panic!(
+                "{yes}✅ {no}❌: one result post, got {:?}",
+                &posts[before..]
+            );
+        };
         assert!(result.content.contains(&mention(requester)));
         assert_eq!(leave(&bot, requester).unwrap().0, outcome, "{yes}✅ {no}❌");
         bot.assert_accepted();
@@ -438,10 +445,36 @@ async fn a_user_error_is_answered_only_to_that_user() {
         panic!("one error reply");
     };
     assert_eq!(reply.visible_to, Some(by));
+    assert_ne!(reply.content, gym_tracker_bot::core::INTERNAL_ERROR_MESSAGE);
     assert!(state.channel_messages().is_empty());
     drop(state);
     assert_eq!(
         bot.one::<i64>("SELECT COUNT(*) FROM gym_logs", &[]),
         Some(logs)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn commands_register_within_discord_limits() {
+    let bot = demo(Loops::default()).await;
+    bot.assert_accepted();
+    let state = bot.discord.state();
+    let guild = state.guild.id;
+    assert!(state.global_commands.is_empty());
+    let registered = state
+        .guild_commands
+        .get(&guild)
+        .expect("the bot's commands are registered in the guild");
+    let gym = registered
+        .iter()
+        .find(|c| c["name"] == "gym")
+        .expect("the gym command is registered");
+    let subcommands: Vec<&str> = gym["options"]
+        .as_array()
+        .map(|options| options.iter().filter_map(|o| o["name"].as_str()).collect())
+        .unwrap_or_default();
+    assert!(
+        subcommands.contains(&"log") && subcommands.contains(&"season"),
+        "{subcommands:?}"
     );
 }

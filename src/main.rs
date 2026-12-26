@@ -1,4 +1,4 @@
-use gym_tracker_bot::{Data, Error, commands, db, tasks};
+use gym_tracker_bot::{Data, commands, db, tasks};
 use poise::serenity_prelude as serenity;
 use std::sync::Arc;
 
@@ -50,31 +50,7 @@ async fn main() {
             let http = ctx.http.clone();
             Box::pin(async move {
                 tracing::info!("Bot is ready! Registering commands...");
-
-                // Clear any previously registered global commands
-                if let Err(e) =
-                    poise::builtins::register_globally(ctx, &[] as &[poise::Command<Data, Error>])
-                        .await
-                {
-                    tracing::warn!("Failed to clear global commands: {}", e);
-                }
-
-                // Register commands to every guild for instant propagation.
-                // Fine for small deployments — at 100+ guilds, switch to
-                // register_globally() to avoid startup API call volume.
-                let guilds = ctx.cache.guilds();
-                for guild_id in &guilds {
-                    if let Err(e) = poise::builtins::register_in_guild(
-                        ctx,
-                        &framework.options().commands,
-                        *guild_id,
-                    )
-                    .await
-                    {
-                        tracing::warn!("Failed to register commands to guild {}: {}", guild_id, e);
-                    }
-                }
-                tracing::info!("Commands registered to {} guild(s)", guilds.len());
+                commands::register(ctx, &framework.options().commands, ctx.cache.guilds()).await;
 
                 // Set bot presence
                 ctx.set_activity(Some(serenity::ActivityData::playing("No painZ No gainZ")));
@@ -94,10 +70,7 @@ async fn main() {
         .build();
 
     // Create client
-    let intents =
-        serenity::GatewayIntents::non_privileged() | serenity::GatewayIntents::GUILD_MEMBERS;
-
-    let mut client = serenity::ClientBuilder::new(token, intents)
+    let mut client = serenity::ClientBuilder::new(token, commands::INTENTS)
         .framework(framework)
         .await
         .expect("Failed to create client");

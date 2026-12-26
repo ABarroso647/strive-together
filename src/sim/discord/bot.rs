@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use poise::serenity_prelude::{ClientBuilder, GatewayIntents};
+use poise::serenity_prelude::{ClientBuilder, GuildId};
 use serde_json::{Value, json};
 
 use super::{FakeDiscord, Guild, Member, Message};
@@ -155,12 +155,17 @@ impl ProofBot {
         };
         let discord = FakeDiscord::start(guild).await;
         let data = open();
+        let guild = GuildId::new(seeded.guild_id);
         let framework = poise::Framework::builder()
             .options(commands::options())
-            .setup(move |_, _, _| Box::pin(async move { Ok(data) }))
+            .setup(move |ctx, _, framework| {
+                Box::pin(async move {
+                    commands::register(ctx, &framework.options().commands, [guild]).await;
+                    Ok(data)
+                })
+            })
             .build();
-        let intents = GatewayIntents::non_privileged() | GatewayIntents::GUILD_MEMBERS;
-        let mut client = ClientBuilder::new_with_http(discord.http(), intents)
+        let mut client = ClientBuilder::new_with_http(discord.http(), commands::INTENTS)
             .framework(framework)
             .await
             .unwrap();

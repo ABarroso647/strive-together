@@ -189,6 +189,23 @@ enum Kind {
     ModalSubmit = 5,
 }
 
+/// How far an interaction got, as Discord tracks its lifecycle.
+#[derive(Debug, Clone)]
+enum Stage {
+    /// No initial response has been sent.
+    Pending,
+    /// Answered; `original` is the message created (types 4 and 5), or `None` when the answer only
+    /// acknowledged or edited the clicked message (types 6 and 7).
+    Replied { original: Option<u64> },
+    /// Deferred; `original` is the placeholder message, filled by the first followup or a
+    /// PATCH @original.
+    Deferred { original: u64, filled: bool },
+    /// Opened a modal with this custom id.
+    Modal { custom_id: String },
+    /// Answered an autocomplete with these choices.
+    Choices(Vec<Value>),
+}
+
 struct Interaction {
     id: u64,
     user: u64,
@@ -197,12 +214,7 @@ struct Interaction {
     created: Instant,
     /// Network time the bot spent while this interaction waited for its answer.
     spent: Duration,
-    acked: bool,
-    deferred: Option<bool>,
-    original: Option<u64>,
-    filled: bool,
-    modal: Option<String>,
-    choices: Option<Vec<Value>>,
+    stage: Stage,
     message: Option<u64>,
 }
 
@@ -309,6 +321,10 @@ pub struct State {
     pub requests: Vec<Request>,
     pub violations: Vec<String>,
     pub ready: bool,
+    /// Global application commands as last registered.
+    pub global_commands: Vec<Value>,
+    /// Guild application commands as last registered, by guild.
+    pub guild_commands: BTreeMap<u64, Vec<Value>>,
     /// Connections accepted, request heads read and gateway frames sent or received.
     activity: usize,
     interactions: HashMap<String, Interaction>,
@@ -343,12 +359,18 @@ impl State {
     }
 
     pub fn modal(&self, token: &str) -> Option<&str> {
-        self.interactions.get(token)?.modal.as_deref()
+        match &self.interactions.get(token)?.stage {
+            Stage::Modal { custom_id } => Some(custom_id),
+            _ => None,
+        }
     }
 
     /// The autocomplete choices the bot answered `token` with.
     pub fn choices(&self, token: &str) -> Option<&[Value]> {
-        self.interactions.get(token)?.choices.as_deref()
+        match &self.interactions.get(token)?.stage {
+            Stage::Choices(choices) => Some(choices),
+            _ => None,
+        }
     }
 
     /// The bot's channel, then the other text channels.
@@ -367,7 +389,11 @@ impl State {
     /// Charges a call that moved `bytes` to every interaction still waiting for its answer.
     pub(crate) fn charge(&mut self, bytes: usize) {
         let cost = self.guild.latency.cost(bytes);
-        for waiting in self.interactions.values_mut().filter(|i| !i.acked) {
+        for waiting in self
+            .interactions
+            .values_mut()
+            .filter(|i| matches!(i.stage, Stage::Pending))
+        {
             waiting.spent += cost;
         }
     }
@@ -391,12 +417,21 @@ impl State {
     /// Interactions the bot has not acknowledged (yet): once it waits, Discord shows the user "The
     /// application did not respond".
     pub fn unanswered(&self) -> Vec<u64> {
-        self.interaction_ids(|i| !i.acked)
+        self.interaction_ids(|i| matches!(i.stage, Stage::Pending))
     }
 
     /// Deferred interactions whose "thinking…" placeholder the bot never replaced.
     pub fn unfilled(&self) -> Vec<u64> {
-        self.interaction_ids(|i| i.deferred.is_some() && !i.filled)
+        self.interaction_ids(|i| matches!(i.stage, Stage::Deferred { filled: false, .. }))
+    }
+
+    /// Marks the deferred placeholder of interaction `token` as filled.
+    fn fill_deferred(&mut self, token: &str) {
+        if let Some(interaction) = self.interactions.get_mut(token)
+            && let Stage::Deferred { filled, .. } = &mut interaction.stage
+        {
+            *filled = true;
+        }
     }
 
     fn admin_role(&self) -> u64 {
@@ -910,6 +945,14 @@ impl State {
                 let channel = self.known_channel(channel)?;
                 Ok((200, Some(self.channel(channel))))
             }
+            ("PUT", ["applications", app, "commands"]) if *app == APPLICATION_ID.to_string() => {
+                self.put_commands(None, body.json)
+            }
+            ("PUT", ["applications", app, "guilds", guild, "commands"])
+                if *app == APPLICATION_ID.to_string() && *guild == self.guild.id.to_string() =>
+            {
+                self.put_commands(Some(self.guild.id), body.json)
+            }
             ("POST", ["interactions", id, token, "callback"]) => self.callback(id, token, body),
             ("POST", ["attachments", "refresh-urls"]) => self.refresh_urls(&body.json),
             (_, ["webhooks", app, token, rest @ ..]) => {
@@ -1010,6 +1053,30 @@ impl State {
         }
     }
 
+    /// PUT of application commands: validates the payload against Discord's limits and stores it.
+    /// Returns the registered commands, each with an id.
+    fn put_commands(&mut self, guild: Option<u64>, payload: Value) -> Reply {
+        let commands = payload.as_array().cloned().ok_or(INVALID_BODY)?;
+        let (_, problems) = crate::commands::registration_problems(&commands);
+        if !problems.is_empty() {
+            return Err(INVALID_BODY);
+        }
+        let mut registered = Vec::with_capacity(commands.len());
+        for mut command in commands {
+            command["id"] = json!(self.id().to_string());
+            command["application_id"] = json!(APPLICATION_ID.to_string());
+            command["version"] = json!("1");
+            registered.push(command);
+        }
+        match guild {
+            Some(guild) => {
+                self.guild_commands.insert(guild, registered.clone());
+            }
+            None => self.global_commands = registered.clone(),
+        }
+        Ok((200, Some(Value::Array(registered))))
+    }
+
     fn callback(&mut self, id: &str, token: &str, body: Body) -> Reply {
         let Some(interaction) = self.interactions.get(token) else {
             return Err((404, "Unknown interaction"));
@@ -1017,7 +1084,7 @@ impl State {
         if interaction.id.to_string() != id {
             return Err((404, "Unknown interaction"));
         }
-        if interaction.acked {
+        if !matches!(interaction.stage, Stage::Pending) {
             return Err((400, "Interaction has already been acknowledged"));
         }
         if interaction.created.elapsed() + interaction.spent > ACK_DEADLINE {
@@ -1045,25 +1112,27 @@ impl State {
         }
         let data = body.json["data"].clone();
         let visible_to = (data["flags"].as_u64().unwrap_or(0) & EPHEMERAL != 0).then_some(user);
-        let mut original = None;
-        let mut deferred = None;
-        let mut modal = None;
-        let mut choices = None;
-        match response {
+        let stage = match response {
             4 => {
                 let body = Body {
                     json: data,
                     files: body.files,
                 };
-                original = Some(self.create(channel, body, visible_to, Some(token))?);
+                let original = self.create(channel, body, visible_to, Some(token))?;
+                Stage::Replied {
+                    original: Some(original),
+                }
             }
             5 => {
                 let placeholder = Body {
                     json: json!({ "content": "" }),
                     files: Vec::new(),
                 };
-                original = Some(self.insert(channel, placeholder, visible_to, Some(token)));
-                deferred = Some(visible_to.is_some());
+                let original = self.insert(channel, placeholder, visible_to, Some(token));
+                Stage::Deferred {
+                    original,
+                    filled: false,
+                }
             }
             7 => {
                 if let Some(message) = message {
@@ -1073,13 +1142,14 @@ impl State {
                     };
                     self.edit(message, body)?;
                 }
+                Stage::Replied { original: None }
             }
             8 => {
                 let offered = data["choices"].as_array().cloned().unwrap_or_default();
                 if offered.len() > MAX_CHOICES {
                     return Err(TOO_MANY_CHOICES);
                 }
-                choices = Some(offered);
+                Stage::Choices(offered)
             }
             9 => {
                 let row = json!([{ "type": 1, "components": data["components"]
@@ -1092,17 +1162,13 @@ impl State {
                 if !titled || !within(&data["custom_id"], 1..=100) || !components_fit(&row) {
                     return Err(COMPONENT_LIMITS);
                 }
-                modal = data["custom_id"].as_str().map(str::to_string);
+                Stage::Modal {
+                    custom_id: data["custom_id"].as_str().unwrap_or_default().to_string(),
+                }
             }
-            _ => {}
-        }
-        let interaction = self.interactions.get_mut(token).unwrap();
-        interaction.acked = true;
-        interaction.original = original;
-        interaction.filled = response == 4;
-        interaction.deferred = deferred;
-        interaction.modal = modal;
-        interaction.choices = choices;
+            _ => Stage::Replied { original: None },
+        };
+        self.interactions.get_mut(token).unwrap().stage = stage;
         Ok((204, None))
     }
 
@@ -1114,30 +1180,33 @@ impl State {
         if interaction.created.elapsed() > TOKEN_LIFE {
             return Err((401, "Invalid Webhook Token"));
         }
-        if !interaction.acked {
+        if matches!(interaction.stage, Stage::Pending) {
             return Err((404, "Unknown Webhook"));
         }
-        let (original, deferred, filled, user, channel) = (
-            interaction.original,
-            interaction.deferred,
-            interaction.filled,
-            interaction.user,
-            interaction.channel,
-        );
+        let stage = interaction.stage.clone();
+        let (user, channel, message) = (interaction.user, interaction.channel, interaction.message);
         let target = match rest {
-            ["messages", "@original"] => {
-                Some(original.or(interaction.message).ok_or(UNKNOWN_MESSAGE)?)
-            }
+            ["messages", "@original"] => Some(match stage {
+                Stage::Replied { original: Some(id) } => id,
+                Stage::Replied { original: None } => message.ok_or(UNKNOWN_MESSAGE)?,
+                Stage::Deferred { original, .. } => original,
+                Stage::Modal { .. } | Stage::Choices(_) | Stage::Pending => {
+                    return Err(UNKNOWN_MESSAGE);
+                }
+            }),
             ["messages", id] => Some(id.parse().unwrap_or(0)),
             [] => None,
             _ => return Err((404, "Unhandled route")),
         };
         match (method, target) {
             ("POST", None) => {
-                let id = match (deferred, filled, original) {
-                    (Some(_), false, Some(original)) => {
+                let id = match stage {
+                    Stage::Deferred {
+                        original,
+                        filled: false,
+                    } => {
                         self.edit(original, body)?;
-                        self.interactions.get_mut(token).unwrap().filled = true;
+                        self.fill_deferred(token);
                         original
                     }
                     _ => {
@@ -1157,8 +1226,8 @@ impl State {
             ("PATCH", Some(id)) => {
                 let id = self.webhook_message(id, token)?;
                 let edited = self.edit(id, body)?;
-                if Some(id) == original {
-                    self.interactions.get_mut(token).unwrap().filled = true;
+                if matches!(stage, Stage::Deferred { original, .. } if id == original) {
+                    self.fill_deferred(token);
                 }
                 Ok((200, Some(edited)))
             }
@@ -1194,6 +1263,8 @@ impl FakeDiscord {
             requests: Vec::new(),
             violations: Vec::new(),
             ready: false,
+            global_commands: Vec::new(),
+            guild_commands: BTreeMap::new(),
             activity: 0,
             interactions: HashMap::new(),
             next_id: 800_000_000_000_000_000,
@@ -1300,12 +1371,7 @@ impl FakeDiscord {
                 kind,
                 created: Instant::now(),
                 spent: Duration::ZERO,
-                acked: false,
-                deferred: None,
-                original: None,
-                filled: false,
-                modal: None,
-                choices: None,
+                stage: Stage::Pending,
                 message,
             },
         );
