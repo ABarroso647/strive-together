@@ -2,7 +2,7 @@ use crate::Error;
 use crate::core::dispute;
 use crate::core::loa::{self, Asked};
 use crate::core::log::{self, Logged, WeeksAgo};
-use crate::core::respond::{Channel, Respond, Visibility};
+use crate::core::respond::{Channel, Respond, Visibility, message_link};
 use crate::core::season::{self, FinalWeek};
 use crate::core::vote::{self, VOTE_EMOJIS};
 use crate::db::Database;
@@ -139,15 +139,10 @@ pub(crate) async fn run(
             };
             {
                 let conn = db.conn();
-                vote::record_message(
-                    &conn,
-                    VoteTable::Dispute,
-                    opened.id,
-                    sent.message.message_id,
-                )?;
+                vote::record_message(&conn, VoteTable::Dispute, opened.id, sent.message_id)?;
             }
             for emoji in VOTE_EMOJIS {
-                channel.react(sent.message, emoji).await?;
+                channel.react(sent, emoji).await?;
             }
             tracing::info!(
                 "guild={guild_id} user={user_id} cmd=dispute dispute_id={} log_id={log_id} type={} users={:?}",
@@ -155,8 +150,9 @@ pub(crate) async fn run(
                 opened.activity_type,
                 opened.users
             );
+            let link = message_link(guild_id, sent);
             reply
-                .reply(format!("Vote posted: {}", sent.link), Visibility::Ephemeral)
+                .reply(format!("Vote posted: {link}"), Visibility::Ephemeral)
                 .await?;
             Ok(Ran::Done)
         }
@@ -212,10 +208,10 @@ pub async fn answer(
     let sent = channel.send(request.channel_id, draft.post.clone()).await?;
     let loa_id = {
         let conn = db.conn();
-        loa::open(&conn, request, &draft, sent.message.message_id)?
+        loa::open(&conn, request, &draft, sent.message_id)?
     };
     for emoji in VOTE_EMOJIS {
-        channel.react(sent.message, emoji).await?;
+        channel.react(sent, emoji).await?;
     }
     let (start, end) = (
         format_datetime(&draft.loa_start),

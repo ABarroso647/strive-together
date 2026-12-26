@@ -32,11 +32,12 @@ pub struct Prompt {
     pub buttons: Vec<Button>,
 }
 
-/// A plain channel message the bot sent, and the link Discord gives for it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Sent {
-    pub message: MessageRef,
-    pub link: String,
+/// The jump link to a message in a guild channel.
+pub fn message_link(guild_id: u64, message: MessageRef) -> String {
+    format!(
+        "https://discord.com/channels/{guild_id}/{}/{}",
+        message.channel_id, message.message_id
+    )
 }
 
 /// What the bot can do in a channel, inside or outside a command.
@@ -44,8 +45,11 @@ pub trait Channel: Sync {
     fn now(&self) -> DateTime<Utc>;
     fn people(&self, guild_id: u64, user_ids: &[u64]) -> impl Future<Output = People> + Send;
     /// Posts the text and files of `post` without a command line; reactions are added with `react`.
-    fn send(&self, channel_id: u64, post: Post)
-    -> impl Future<Output = Result<Sent, Error>> + Send;
+    fn send(
+        &self,
+        channel_id: u64,
+        post: Post,
+    ) -> impl Future<Output = Result<MessageRef, Error>> + Send;
     fn react(
         &self,
         message: MessageRef,

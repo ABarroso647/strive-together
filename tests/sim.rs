@@ -174,8 +174,9 @@ fn dispute_reply_is_ephemeral_and_the_vote_is_a_plain_channel_post() {
         (user, shown, to, *id),
         (&names[2], &line, &names[2], vote_id)
     );
-    assert!(text.starts_with("Vote posted: https://discord.com/channels/"));
-    assert!(text.ends_with(&format!("/{vote_message}")), "{text}");
+    let (guild, channel) = (sim.seeded().guild_id, sim.seeded().channel_id);
+    let link = format!("https://discord.com/channels/{guild}/{channel}/{vote_message}");
+    assert_eq!(text, &format!("Vote posted: {link}"));
 }
 
 #[test]

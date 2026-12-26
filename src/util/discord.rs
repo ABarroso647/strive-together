@@ -8,7 +8,7 @@ use poise::serenity_prelude::{
 };
 
 use crate::core::command::{self, Command, Ran};
-use crate::core::respond::{ButtonStyle, Channel, Prompt, Respond, Sent, Visibility};
+use crate::core::respond::{ButtonStyle, Channel, Prompt, Respond, Visibility};
 use crate::core::{People, Person, Post};
 use crate::db::gym::models::MessageRef;
 use crate::{Data, Error};
@@ -43,7 +43,7 @@ impl Channel for HttpIo<'_> {
         fetch_people(self.0, guild_id, user_ids).await
     }
 
-    async fn send(&self, channel_id: u64, post: Post) -> Result<Sent, Error> {
+    async fn send(&self, channel_id: u64, post: Post) -> Result<MessageRef, Error> {
         let mut message = CreateMessage::new().content(post.content);
         for file in post.files {
             message = message.add_file(CreateAttachment::bytes(file.bytes, file.name));
@@ -51,12 +51,9 @@ impl Channel for HttpIo<'_> {
         let sent = ChannelId::new(channel_id)
             .send_message(self.0, message)
             .await?;
-        Ok(Sent {
-            message: MessageRef {
-                channel_id,
-                message_id: sent.id.get(),
-            },
-            link: sent.link(),
+        Ok(MessageRef {
+            channel_id,
+            message_id: sent.id.get(),
         })
     }
 

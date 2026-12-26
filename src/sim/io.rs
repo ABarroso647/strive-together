@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 
 use super::{Author, Event, MESSAGE_ID_BASE, Reaction, Sim};
 use crate::Error;
-use crate::core::respond::{Channel, Prompt, Respond, Sent, Visibility};
+use crate::core::respond::{Channel, Prompt, Respond, Visibility};
 use crate::core::vote::VOTE_EMOJIS;
 use crate::core::{People, Post};
 use crate::db::gym::models::{MessageRef, VoteRecord};
@@ -23,7 +23,6 @@ pub(super) struct SimIo<'a> {
 
 pub(super) struct Out {
     pub events: Vec<Event>,
-    guild_id: u64,
     channel_id: u64,
     pub posts: usize,
     pub prompts: usize,
@@ -142,7 +141,6 @@ impl<'a> SimIo<'a> {
             reactions: &sim.reactions,
             out: Mutex::new(Out {
                 events: Vec::new(),
-                guild_id: sim.seeded.guild_id,
                 channel_id: sim.seeded.channel_id,
                 posts: sim.post_count,
                 prompts: sim.prompt_count,
@@ -208,19 +206,11 @@ impl Channel for SimIo<'_> {
         self.people.clone()
     }
 
-    async fn send(&self, channel_id: u64, mut post: Post) -> Result<Sent, Error> {
+    async fn send(&self, channel_id: u64, mut post: Post) -> Result<MessageRef, Error> {
         post.react_with.clear();
-        let mut out = self.out();
-        let message_id = message_id(out.post(post));
-        Ok(Sent {
-            message: MessageRef {
-                channel_id,
-                message_id,
-            },
-            link: format!(
-                "https://discord.com/channels/{}/{channel_id}/{message_id}",
-                out.guild_id
-            ),
+        Ok(MessageRef {
+            channel_id,
+            message_id: message_id(self.out().post(post)),
         })
     }
 

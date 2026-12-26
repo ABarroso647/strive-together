@@ -173,7 +173,7 @@ pub(crate) async fn post_rollover(
         let reactions = std::mem::take(&mut post.react_with);
         let sent = channel.send(guild_config.channel_id, post).await?;
         for emoji in &reactions {
-            let _ = channel.react(sent.message, emoji).await;
+            let _ = channel.react(sent, emoji).await;
         }
     }
 

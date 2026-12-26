@@ -665,7 +665,7 @@ mod tests {
 
     use super::*;
     use crate::core::People;
-    use crate::core::respond::{Channel, Prompt, Sent};
+    use crate::core::respond::{Channel, Prompt};
     use crate::db::gym::models::{MessageRef, VoteRecord};
     use crate::tasks::gym::votes::{Tally, VoteIo};
 
@@ -721,12 +721,9 @@ mod tests {
             People::default()
         }
 
-        async fn send(&self, _channel_id: u64, post: Post) -> Result<Sent, Error> {
+        async fn send(&self, _channel_id: u64, post: Post) -> Result<MessageRef, Error> {
             self.record(format!("send {}", post.content));
-            Ok(Sent {
-                message: self.message(),
-                link: String::new(),
-            })
+            Ok(self.message())
         }
 
         async fn react(&self, _message: MessageRef, emoji: &str) -> Result<(), Error> {
