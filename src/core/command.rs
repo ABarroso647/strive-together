@@ -233,9 +233,9 @@ async fn close_season(
         after,
         season::CurrentWeek::from(include_current_week),
     )?;
+    reply.defer(Visibility::Public).await?;
     let now = channel.now();
     if closing.needs_rollover(now) {
-        reply.defer(Visibility::Public).await?;
         post_rollover(channel, votes, db, &closing.config, |people, now| {
             season::final_week(db, &closing, people, now)
         })

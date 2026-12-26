@@ -855,12 +855,12 @@ mod tests {
             (
                 0,
                 "season new include_current_week:false",
-                [vec![Reply(Public)], vec![Send; 9]].concat(),
+                [vec![Defer(Public), Reply(Public)], vec![Send; 9]].concat(),
             ),
             (
                 0,
                 "season end include_current_week:false",
-                vec![Reply(Public)],
+                vec![Defer(Public), Reply(Public)],
             ),
         ];
         let rec = Recorder {
