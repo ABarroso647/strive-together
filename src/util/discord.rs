@@ -65,8 +65,12 @@ async fn refreshed_download(
     url: &str,
 ) -> Result<Vec<u8>, Error> {
     let body = serde_json::json!({ "attachment_urls": [url] }).to_string();
+    let endpoint = match &http.proxy {
+        Some(proxy) => REFRESH_URLS.replace("https://discord.com", proxy.trim_end_matches('/')),
+        None => REFRESH_URLS.to_string(),
+    };
     let response = client
-        .post(REFRESH_URLS)
+        .post(endpoint)
         .header("Authorization", http.token())
         .header("Content-Type", "application/json")
         .body(body)
