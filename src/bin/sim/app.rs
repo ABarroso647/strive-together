@@ -520,7 +520,7 @@ impl App {
                         let size = Size::new(*cols, *rows);
                         if let Some(slice) = place_image(size, position, area) {
                             if let Some(placed) = shots.as_deref_mut() {
-                                if let Some(image) = self.images.attachment_image(*key) {
+                                if let Some(image) = self.images.still_image(*key, now) {
                                     placed.images.push(ShotImage {
                                         col: slice.col,
                                         row: i32::from(slice.row),

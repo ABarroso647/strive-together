@@ -78,8 +78,16 @@ impl Images {
         Some((media.width(), media.frames[0].height()))
     }
 
-    pub fn attachment_image(&self, key: MediaKey) -> Option<&image::DynamicImage> {
-        self.slots.get(&key)?.media.as_ref()?.frames.first()
+    /// The frame a screenshot shows: the one on screen at `now` once the player has started the
+    /// animation (Ctrl-S), otherwise where it settles, its last frame (headless shots).
+    pub fn still_image(&self, key: MediaKey, now: Instant) -> Option<&image::DynamicImage> {
+        let slot = self.slots.get(&key)?;
+        let media = slot.media.as_ref()?;
+        let index = match slot.started {
+            Some(started) => media.frame_at(now.saturating_duration_since(started)),
+            None => media.frames.len() - 1,
+        };
+        media.frames.get(index)
     }
 
     pub fn avatar_image(&self, key: &AvatarKey) -> Option<&image::DynamicImage> {
@@ -186,5 +194,20 @@ mod tests {
             kitty.frame((1, 0), size, t0).unwrap().1,
             Some(t0 + Duration::from_millis(41))
         );
+    }
+
+    #[test]
+    fn stills_show_the_settled_frame_until_played_then_the_frame_on_screen() {
+        let shade = |image: &image::DynamicImage| image.to_rgba8().get_pixel(10, 10).0[0];
+        let post = file("race.gif", gif(20, 20, &[(0, 20), (200, 20)]));
+        let feed = feed_with(&[bot_post(1, "", vec![post])]);
+        let (t0, size) = (Instant::now(), Size::new(2, 1));
+        let mut images = Images::new(Picker::halfblocks());
+        images.load(&feed);
+        assert_eq!(shade(images.still_image((1, 0), t0).unwrap()), 200);
+        images.frame((1, 0), size, t0).unwrap();
+        assert_eq!(shade(images.still_image((1, 0), t0).unwrap()), 0);
+        let later = t0 + Duration::from_millis(25);
+        assert_eq!(shade(images.still_image((1, 0), later).unwrap()), 200);
     }
 }
