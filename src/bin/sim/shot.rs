@@ -1,16 +1,17 @@
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use image::codecs::gif::{GifEncoder, Repeat};
 use image::{Delay, DynamicImage, Frame, ImageFormat, RgbImage, RgbaImage};
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier};
 use resvg::tiny_skia::{Pixmap, Transform};
-use resvg::usvg::{Options, Tree, fontdb::Source};
+use resvg::usvg::{Options, Tree, fontdb};
 use twemoji_assets::svg::SvgTwemojiAsset;
 use unicode_width::UnicodeWidthStr;
 
+use crate::app::ImageSlice;
 use crate::media;
 use crate::palette;
 
@@ -35,6 +36,24 @@ const MONO_BOLD: &[u8] = include_bytes!("fonts/DejaVuSansMono-Bold.ttf");
 const MONO_OBLIQUE: &[u8] = include_bytes!("fonts/DejaVuSansMono-Oblique.ttf");
 const MONO_BOLD_OBLIQUE: &[u8] = include_bytes!("fonts/DejaVuSansMono-BoldOblique.ttf");
 
+/// The bundled DejaVu Sans Mono faces, loaded once for every render.
+static FONTS: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
+    let mut fonts = fontdb::Database::new();
+    for face in [MONO, MONO_BOLD, MONO_OBLIQUE, MONO_BOLD_OBLIQUE] {
+        fonts.load_font_source(fontdb::Source::Binary(Arc::new(face)));
+    }
+    fonts.set_sans_serif_family("DejaVu Sans Mono");
+    Arc::new(fonts)
+});
+
+/// Text modifiers the image taker draws; others (dim, blink, …) are ignored.
+const DRAWN: Modifier = Modifier::BOLD
+    .union(Modifier::ITALIC)
+    .union(Modifier::UNDERLINED)
+    .union(Modifier::CROSSED_OUT);
+/// Encoder speed for NeuQuant palette quantization (1 = best, 30 = fastest).
+const GIF_SPEED: i32 = 10;
+
 pub const CELL_W: u32 = 10;
 pub const CELL_H: u32 = 20;
 const FONT_SIZE: f64 = CELL_W as f64 * 2048.0 / 1233.0;
@@ -50,30 +69,15 @@ pub struct ShotCell {
     pub symbol: String,
     pub fg: [u8; 3],
     pub bg: [u8; 3],
-    pub bold: bool,
-    pub italic: bool,
-    pub underline: bool,
-    pub strike: bool,
+    /// Only the [`DRAWN`] modifiers.
+    pub modifier: Modifier,
     pub wide: bool,
 }
 
-impl ShotCell {
-    /// Everything a text run must share to be drawn as one `<text>`.
-    fn look(&self) -> ([u8; 3], bool, bool, bool, bool) {
-        (self.fg, self.bold, self.italic, self.underline, self.strike)
-    }
-}
-
-/// A placement already clipped to the feed viewport by `app::place_image`.
+/// An image placed by `app::place_image`, already clipped to the feed viewport.
 #[derive(Clone)]
 pub struct ShotImage {
-    pub col: u16,
-    pub row: i32,
-    pub cols: u16,
-    pub rows: u16,
-    pub full_cols: u16,
-    pub full_rows: u16,
-    pub skip_rows: u16,
+    pub slice: ImageSlice,
     pub image: DynamicImage,
 }
 
@@ -94,19 +98,24 @@ pub struct Placed {
     pub buttons: Vec<ShotButton>,
 }
 
+impl Placed {
+    /// Records `image` in `slice` (images that failed to decode have nothing to draw).
+    pub fn image(&mut self, slice: ImageSlice, image: Option<&DynamicImage>) {
+        if let Some(image) = image {
+            self.images.push(ShotImage {
+                slice,
+                image: image.clone(),
+            });
+        }
+    }
+}
+
 pub struct Capture {
     pub cols: u16,
     pub rows: u16,
     pub cells: Vec<ShotCell>,
     pub images: Vec<ShotImage>,
     pub buttons: Vec<ShotButton>,
-}
-
-fn rgb(color: Color, default: [u8; 3]) -> [u8; 3] {
-    match color {
-        Color::Rgb(r, g, b) => [r, g, b],
-        _ => default,
-    }
 }
 
 impl Capture {
@@ -122,7 +131,7 @@ impl Capture {
                 let style = cell.style();
                 let symbol = cell.symbol().to_string();
                 let width = symbol.width();
-                let mut bg = rgb(style.bg.unwrap_or(Color::Reset), palette::BG_RGB);
+                let mut bg = palette::rgb_or(style.bg.unwrap_or(Color::Reset), palette::BG_RGB);
                 if covered.0 > 0 {
                     covered.0 -= 1;
                     bg = covered.1;
@@ -133,12 +142,9 @@ impl Capture {
                 cells.push(ShotCell {
                     wide: width > 1,
                     symbol,
-                    fg: rgb(style.fg.unwrap_or(Color::Reset), palette::TEXT_RGB),
+                    fg: palette::rgb_or(style.fg.unwrap_or(Color::Reset), palette::TEXT_RGB),
                     bg,
-                    bold: style.add_modifier.contains(Modifier::BOLD),
-                    italic: style.add_modifier.contains(Modifier::ITALIC),
-                    underline: style.add_modifier.contains(Modifier::UNDERLINED),
-                    strike: style.add_modifier.contains(Modifier::CROSSED_OUT),
+                    modifier: style.add_modifier & DRAWN,
                 });
             }
         }
@@ -251,13 +257,15 @@ pub fn render(capture: &Capture) -> RgbImage {
                 x += 1;
                 continue;
             }
-            let look = cell.look();
-            let (fg, bold, italic, underline, strike) = look;
+            let (fg, modifier) = (cell.fg, cell.modifier);
             let start = x;
             let mut text = String::new();
             while x < capture.cols {
                 let next = capture.cell(x, y);
-                if skip(next, x, y) || block_rect(&next.symbol).is_some() || next.look() != look {
+                if skip(next, x, y)
+                    || block_rect(&next.symbol).is_some()
+                    || (next.fg, next.modifier) != (fg, modifier)
+                {
                     break;
                 }
                 text.push_str(&next.symbol);
@@ -265,15 +273,27 @@ pub fn render(capture: &Capture) -> RgbImage {
             }
             let px = u32::from(start) * CELL_W;
             let py = u32::from(y) * CELL_H + BASELINE;
-            let weight = if bold { "bold" } else { "normal" };
-            let slant = if italic { "italic" } else { "normal" };
+            let has = |m: Modifier| modifier.contains(m);
+            let weight = if has(Modifier::BOLD) {
+                "bold"
+            } else {
+                "normal"
+            };
+            let slant = if has(Modifier::ITALIC) {
+                "italic"
+            } else {
+                "normal"
+            };
             svg.push_str(&format!(
                 r##"<text x="{px}" y="{py}" font-family="DejaVu Sans Mono" font-size="{FONT_SIZE:.2}" font-weight="{weight}" font-style="{slant}" fill="{}" xml:space="preserve">{}</text>"##,
                 hex(fg),
                 gym_tracker_bot::images::escape_svg(&text)
             ));
             let run_w = u32::from(x - start) * CELL_W;
-            for (on, line_y) in [(underline, py + 2), (strike, py - STRIKE_ABOVE_BASELINE)] {
+            for (on, line_y) in [
+                (has(Modifier::UNDERLINED), py + 2),
+                (has(Modifier::CROSSED_OUT), py - STRIKE_ABOVE_BASELINE),
+            ] {
                 if on {
                     svg.push_str(&format!(
                         r##"<rect x="{px}" y="{line_y}" width="{run_w}" height="1" fill="{}"/>"##,
@@ -335,43 +355,39 @@ fn draw_emoji(canvas: &mut RgbImage, capture: &Capture) {
 }
 
 fn rasterize(svg: &str, width: u32, height: u32) -> RgbImage {
-    let mut options = Options::default();
-    let fontdb = options.fontdb_mut();
-    fontdb.load_font_source(Source::Binary(Arc::new(MONO)));
-    fontdb.load_font_source(Source::Binary(Arc::new(MONO_BOLD)));
-    fontdb.load_font_source(Source::Binary(Arc::new(MONO_OBLIQUE)));
-    fontdb.load_font_source(Source::Binary(Arc::new(MONO_BOLD_OBLIQUE)));
-    fontdb.set_sans_serif_family("DejaVu Sans Mono");
+    let options = Options {
+        fontdb: Arc::clone(&FONTS),
+        ..Options::default()
+    };
     let tree = Tree::from_str(svg, &options).expect("shot SVG should parse");
     let mut pixmap = Pixmap::new(width, height).expect("shot pixmap allocates");
-    pixmap.fill(resvg::tiny_skia::Color::from_rgba8(
-        palette::BG_RGB[0],
-        palette::BG_RGB[1],
-        palette::BG_RGB[2],
-        255,
-    ));
+    let [r, g, b] = palette::BG_RGB;
+    pixmap.fill(resvg::tiny_skia::Color::from_rgba8(r, g, b, 255));
     resvg::render(&tree, Transform::default(), &mut pixmap.as_mut());
-    let png = pixmap.encode_png().expect("shot pixmap encodes");
-    image::load_from_memory(&png)
-        .expect("shot pixmap decodes")
-        .to_rgb8()
+    // The background is opaque, so premultiplied RGBA is plain RGB plus a 255 alpha.
+    let rgb = pixmap
+        .data()
+        .chunks_exact(4)
+        .flat_map(|px| [px[0], px[1], px[2]])
+        .collect();
+    RgbImage::from_raw(width, height, rgb).expect("pixmap size matches")
 }
 
 fn composite(canvas: &mut RgbImage, placed: &ShotImage) {
+    let slice = placed.slice;
     let (fw, fh) = (
-        u32::from(placed.full_cols) * CELL_W,
-        u32::from(placed.full_rows) * CELL_H,
+        u32::from(slice.full_cols) * CELL_W,
+        u32::from(slice.full_rows) * CELL_H,
     );
     let layer = media::fit_in_box(&placed.image, fw, fh);
-    let source_y = u32::from(placed.skip_rows) * CELL_H;
     media::blend_over(
         canvas,
         &layer,
-        i32::from(placed.col) * CELL_W as i32,
-        placed.row * CELL_H as i32,
-        source_y,
-        u32::from(placed.cols) * CELL_W,
-        u32::from(placed.rows) * CELL_H,
+        i32::from(slice.col) * CELL_W as i32,
+        i32::from(slice.row) * CELL_H as i32,
+        u32::from(slice.skip_rows) * CELL_H,
+        u32::from(slice.cols) * CELL_W,
+        u32::from(slice.rows) * CELL_H,
     );
 }
 
@@ -410,56 +426,14 @@ pub fn write_png(capture: &Capture, path: &std::path::Path) -> std::io::Result<(
     std::fs::write(path, png(capture))
 }
 
-const GIF_PALETTE: [[u8; 3]; 16] = [
-    palette::BG_RGB,
-    palette::TEXT_RGB,
-    [0x94, 0x9b, 0xa4],
-    [0xf2, 0xf3, 0xf5],
-    [0x58, 0x65, 0xf2],
-    [0x54, 0x6c, 0xeb],
-    [0x3d, 0x42, 0x70],
-    [0xc9, 0xcd, 0xfb],
-    [0x00, 0xa8, 0xfc],
-    [0x2b, 0x2d, 0x31],
-    [0x3f, 0x41, 0x47],
-    [0x6d, 0x6f, 0x78],
-    [0x38, 0x3a, 0x40],
-    [0x37, 0x3a, 0x5c],
-    [0x00, 0x00, 0x00],
-    [0xff, 0xff, 0xff],
-];
-
+/// An animated scroll-through; each frame gets its own 256-colour palette from the encoder.
 pub fn gif(captures: &[Capture]) -> Vec<u8> {
-    let mut lut = vec![0usize; 4096];
-    for r in 0..16usize {
-        for g in 0..16usize {
-            for b in 0..16usize {
-                let px = [r as i32 * 17, g as i32 * 17, b as i32 * 17];
-                let mut best = (usize::MAX, 0usize);
-                for (i, color) in GIF_PALETTE.iter().enumerate() {
-                    let d: i32 = (0..3).map(|c| (px[c] - i32::from(color[c])).pow(2)).sum();
-                    if (d as usize) < best.0 {
-                        best = (d as usize, i);
-                    }
-                }
-                lut[(r << 8) | (g << 4) | b] = best.1;
-            }
-        }
-    }
     let mut bytes = Vec::new();
     {
-        let mut encoder = GifEncoder::new(&mut bytes);
+        let mut encoder = GifEncoder::new_with_speed(&mut bytes, GIF_SPEED);
         encoder.set_repeat(Repeat::Infinite).unwrap();
         for capture in captures {
-            let image = render(capture);
-            let mut rgba = RgbaImage::new(image.width(), image.height());
-            for (x, y, px) in image.enumerate_pixels() {
-                let idx = lut[((usize::from(px[0]) >> 4) << 8)
-                    | ((usize::from(px[1]) >> 4) << 4)
-                    | (usize::from(px[2]) >> 4)];
-                let c = GIF_PALETTE[idx];
-                rgba.put_pixel(x, y, image::Rgba([c[0], c[1], c[2], 255]));
-            }
+            let rgba = DynamicImage::ImageRgb8(render(capture)).to_rgba8();
             let frame = Frame::from_parts(rgba, 0, 0, Delay::from_numer_denom_ms(120, 1));
             encoder.encode_frame(frame).unwrap();
         }
@@ -525,13 +499,15 @@ mod tests {
             &buffer,
             Placed {
                 images: vec![ShotImage {
-                    col: 4,
-                    row: 2,
-                    cols: 4,
-                    rows: 2,
-                    full_cols: 4,
-                    full_rows: 2,
-                    skip_rows: 0,
+                    slice: ImageSlice {
+                        col: 4,
+                        row: 2,
+                        cols: 4,
+                        rows: 2,
+                        full_cols: 4,
+                        full_rows: 2,
+                        skip_rows: 0,
+                    },
                     image: solid,
                 }],
                 buttons: Vec::new(),
@@ -563,7 +539,12 @@ mod tests {
             Bot::default(),
         );
         let capture = app.capture(80, 40, t);
-        assert!(capture.images.iter().any(|i| i.col == 8 && i.cols > 10));
+        assert!(
+            capture
+                .images
+                .iter()
+                .any(|i| i.slice.col == 8 && i.slice.cols > 10)
+        );
     }
 
     #[test]
@@ -1124,19 +1105,18 @@ mod tests {
         let pages = app.capture_pages(w, h, t);
         let body_bottom = 2 + (h - 6);
         assert!(
-            pages
-                .iter()
-                .any(|capture| capture.images.iter().any(|img| {
-                    img.cols > 10 && (img.skip_rows > 0 || img.rows < img.full_rows)
-                })),
+            pages.iter().any(|capture| capture.images.iter().any(|img| {
+                img.slice.cols > 10
+                    && (img.slice.skip_rows > 0 || img.slice.rows < img.slice.full_rows)
+            })),
             "expected a photo crossing the viewport edge"
         );
         for capture in &pages {
             assert!(
                 capture.images.iter().all(|img| {
-                    img.row >= 2
-                        && img.row + i32::from(img.rows) <= i32::from(body_bottom)
-                        && u16::from(img.col) + img.cols <= w
+                    img.slice.row >= 2
+                        && img.slice.row + img.slice.rows <= body_bottom
+                        && img.slice.col + img.slice.cols <= w
                 }),
                 "every image slice stays inside the feed viewport"
             );

@@ -5,11 +5,17 @@ pub const BG: Color = Color::Rgb(0x08, 0x08, 0x0b);
 pub const BG_RGB: [u8; 3] = [0x08, 0x08, 0x0b];
 pub const TEXT_RGB: [u8; 3] = [0xf1, 0xf1, 0xf3];
 
-pub fn rgb(color: Color) -> [u8; 3] {
+/// The RGB of a `Color::Rgb`; `default` for terminal-defined colours (`Reset`, indexed).
+pub fn rgb_or(color: Color, default: [u8; 3]) -> [u8; 3] {
     match color {
         Color::Rgb(r, g, b) => [r, g, b],
-        _ => [0x58, 0x65, 0xf2],
+        _ => default,
     }
+}
+
+/// The RGB of a palette colour (every palette constant is `Color::Rgb`).
+pub fn rgb(color: Color) -> [u8; 3] {
+    rgb_or(color, BG_RGB)
 }
 pub const TEXT: Color = Color::Rgb(0xf1, 0xf1, 0xf3);
 pub const MUTED: Color = Color::Rgb(0x9b, 0x9c, 0xa2);

@@ -155,7 +155,7 @@ struct Message<'a> {
     invoked: Option<&'a Invocation>,
     actor: Actor<'a>,
     at: Option<DateTime<Utc>>,
-    content: Vec<Line<'static>>,
+    content: Vec<markdown::TextLine>,
     files: Vec<(MediaKey, &'a File)>,
     kind: Kind<'a>,
     highlight: bool,
@@ -249,7 +249,7 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Layout {
                     ),
                     Reply::Ephemeral { text, .. } if text == NO_RESPONSE => (
                         Actor::Bot,
-                        vec![Line::from(palette::span(text.clone(), palette::muted()))],
+                        vec![Line::from(palette::span(text.clone(), palette::muted())).into()],
                         Vec::new(),
                         Kind::Notice,
                         true,
@@ -293,10 +293,13 @@ pub fn layout(feed: &Feed, ctx: &Ctx) -> Layout {
             invoked: Some(invoked),
             actor: Actor::Bot,
             at: None,
-            content: vec![Line::from(palette::span(
-                format!("{dots:<3} {} {THINKING}", feed.bot.name),
-                palette::fg(palette::MUTED).add_modifier(Modifier::ITALIC),
-            ))],
+            content: vec![
+                Line::from(palette::span(
+                    format!("{dots:<3} {} {THINKING}", feed.bot.name),
+                    palette::fg(palette::MUTED).add_modifier(Modifier::ITALIC),
+                ))
+                .into(),
+            ],
             files: Vec::new(),
             kind: Kind::Thinking(audience.clone()),
             highlight: false,
@@ -406,7 +409,7 @@ impl Out<'_> {
             .width
             .saturating_sub(GUTTER + 1)
             .min(self.ctx.max_content) as usize;
-        if message.content.iter().any(|line| line.width() > 0) {
+        if message.content.iter().any(|text| text.line.width() > 0) {
             for line in &message.content {
                 rows.extend(markdown::wrap_line(line, content_width));
             }

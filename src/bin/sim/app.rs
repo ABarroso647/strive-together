@@ -19,7 +19,7 @@ use crate::images::Images;
 use crate::layout::{self, AvatarPlacement, Block, ButtonPlacement, Ctx, GUTTER};
 use crate::palette;
 use crate::player::Player;
-use crate::shot::{self, Capture, Placed, ShotButton, ShotImage};
+use crate::shot::{self, Capture, Placed, ShotButton};
 use crate::tz::Zone;
 
 /// Destination cells and visible source slice after clipping to the feed viewport.
@@ -33,6 +33,18 @@ pub struct ImageSlice {
     pub skip_rows: u16,
     pub full_cols: u16,
     pub full_rows: u16,
+}
+
+/// Header, header rule, feed, typing line and composer, top to bottom.
+fn screen_areas(area: Rect) -> [Rect; 5] {
+    Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(3),
+    ])
+    .areas(area)
 }
 
 pub fn place_image(size: Size, position: SignedPosition, area: Rect) -> Option<ImageSlice> {
@@ -374,25 +386,18 @@ impl App {
         Capture::from_buffer(terminal.backend().buffer(), placed)
     }
 
+    /// One capture per screen, from the top of the feed down to the latest message.
     pub fn capture_pages(&mut self, width: u16, height: u16, now: Instant) -> Vec<Capture> {
-        let _ = self.capture(width, height, now);
-        let total = self.total_height();
-        let body = height.saturating_sub(6).max(1);
-        let max_scroll = total.saturating_sub(body);
-        let mut captures = Vec::new();
-        let mut scroll = max_scroll;
-        loop {
-            self.scroll = scroll;
-            captures.push(self.capture(width, height, now));
-            if scroll == 0 {
-                break;
+        self.captures_at(width, height, now, |max_scroll, body| {
+            let mut scrolls: Vec<u16> = (0..=max_scroll).rev().step_by(body.into()).collect();
+            if scrolls.last() != Some(&0) {
+                scrolls.push(0);
             }
-            scroll = scroll.saturating_sub(body);
-        }
-        self.scroll = 0;
-        captures
+            scrolls
+        })
     }
 
+    /// At most `max_frames` evenly spaced captures from the top of the feed to the bottom.
     pub fn capture_gif_frames(
         &mut self,
         width: u16,
@@ -400,30 +405,35 @@ impl App {
         now: Instant,
         max_frames: u16,
     ) -> Vec<Capture> {
-        let _ = self.capture(width, height, now);
-        let total = self.total_height();
-        let body = height.saturating_sub(6).max(1);
-        let max_scroll = total.saturating_sub(body);
-        let max_frames = max_frames.max(1);
-        let step = if max_frames <= 1 {
-            max_scroll.max(1)
-        } else {
-            (max_scroll / (max_frames - 1)).max(1)
-        };
-        let mut scrolls = Vec::new();
-        let mut scroll = max_scroll;
-        loop {
-            scrolls.push(scroll);
-            if scroll == 0 {
-                break;
-            }
-            scroll = scroll.saturating_sub(step);
-        }
-        let mut captures = Vec::new();
-        for scroll in scrolls {
-            self.scroll = scroll;
-            captures.push(self.capture(width, height, now));
-        }
+        self.captures_at(width, height, now, |max_scroll, _| {
+            let gaps = u32::from(max_frames.max(1) - 1);
+            let mut scrolls: Vec<u16> = (0..=gaps)
+                .rev()
+                .map(|i| (u32::from(max_scroll) * i / gaps.max(1)) as u16)
+                .collect();
+            scrolls.dedup();
+            scrolls
+        })
+    }
+
+    /// Captures at each scroll offset `scrolls(max_scroll, feed_height)` picks.
+    fn captures_at(
+        &mut self,
+        width: u16,
+        height: u16,
+        now: Instant,
+        scrolls: impl FnOnce(u16, u16) -> Vec<u16>,
+    ) -> Vec<Capture> {
+        let feed = screen_areas(Rect::new(0, 0, width, height))[2];
+        self.relayout(feed.width);
+        let max_scroll = self.total_height().saturating_sub(feed.height);
+        let captures = scrolls(max_scroll, feed.height.max(1))
+            .into_iter()
+            .map(|scroll| {
+                self.scroll = scroll;
+                self.capture(width, height, now)
+            })
+            .collect();
         self.scroll = 0;
         captures
     }
@@ -434,14 +444,7 @@ impl App {
         Fill::default()
             .style(palette::fg(palette::TEXT).bg(palette::BG))
             .render(area, frame.buffer_mut());
-        let [header, rule, body, typing, input] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(1),
-            Constraint::Length(3),
-        ])
-        .areas(area);
+        let [header, rule, body, typing, input] = screen_areas(area);
         self.draw_header(frame, header);
         frame.buffer_mut().set_string(
             rule.x,
@@ -537,18 +540,7 @@ impl App {
                         let size = Size::new(*cols, *rows);
                         if let Some(slice) = place_image(size, position, area) {
                             if let Some(placed) = shots.as_deref_mut() {
-                                if let Some(image) = self.images.still_image(*key, now) {
-                                    placed.images.push(ShotImage {
-                                        col: slice.col,
-                                        row: i32::from(slice.row),
-                                        cols: slice.cols,
-                                        rows: slice.rows,
-                                        full_cols: slice.full_cols,
-                                        full_rows: slice.full_rows,
-                                        skip_rows: slice.skip_rows,
-                                        image: image.clone(),
-                                    });
-                                }
+                                placed.image(slice, self.images.still_image(*key, now));
                             } else if let Some((protocol, next)) =
                                 self.images.frame(*key, size, now)
                             {
@@ -571,18 +563,7 @@ impl App {
                 continue;
             };
             if let Some(placed) = shots.as_deref_mut() {
-                if let Some(image) = self.images.avatar_image(&placement.key) {
-                    placed.images.push(ShotImage {
-                        col: slice.col,
-                        row: i32::from(slice.row),
-                        cols: slice.cols,
-                        rows: slice.rows,
-                        full_cols: slice.full_cols,
-                        full_rows: slice.full_rows,
-                        skip_rows: slice.skip_rows,
-                        image: image.clone(),
-                    });
-                }
+                placed.image(slice, self.images.avatar_image(&placement.key));
                 continue;
             }
             if let Some(protocol) = self.images.frame_avatar(&placement.key, size) {
@@ -1264,7 +1245,12 @@ mod tests {
         app.name = "test".into();
         let _ = screen_at(&mut app, 60, 20, t);
         app.input = "hello".into();
-        app.handle(ctrl_key('s'));
+        // Through the tty decoder: raw mode delivers Ctrl-S as byte 0x13.
+        let ctrl_s = crate::fixture::decode_parts(&[b"\x13"]);
+        assert_eq!(ctrl_s, [ctrl_key('s')]);
+        for event in ctrl_s {
+            app.handle(event);
+        }
         app.update(t);
         assert_eq!(app.input, "hello");
         let first = std::fs::read(dir.join("test-1.png")).unwrap();

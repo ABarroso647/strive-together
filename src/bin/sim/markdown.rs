@@ -11,6 +11,22 @@ pub type Resolve<'a> = &'a dyn Fn(u64) -> Option<String>;
 /// Discord's block-quote bar: a thin left bar and a gap before the quoted text.
 pub const QUOTE_BAR: &str = "▎ ";
 
+/// One line of message text; quoted lines get the quote bar on every wrapped row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextLine {
+    pub line: Line<'static>,
+    pub quoted: bool,
+}
+
+impl From<Line<'static>> for TextLine {
+    fn from(line: Line<'static>) -> Self {
+        Self {
+            line,
+            quoted: false,
+        }
+    }
+}
+
 /// Renders Discord markdown: `> `/`>>> ` quotes, `-# ` subtext and `#`/`##`/`###` headers per
 /// line, then `**bold**`, `*italic*`/`_italic_`, `__underline__`, `~~strike~~`, `` `code` ``,
 /// links, mentions and timestamps inline.
@@ -20,7 +36,7 @@ pub fn render(
     resolve: Resolve,
     now: DateTime<Utc>,
     zone: Zone,
-) -> Vec<Line<'static>> {
+) -> Vec<TextLine> {
     let mut quote_rest = false;
     text.split('\n')
         .map(|line| {
@@ -37,11 +53,10 @@ pub fn render(
                 (false, line)
             };
             let (style, line) = block(line, base);
-            let mut spans = inline(line, style, resolve, now, zone);
-            if quoted {
-                spans.insert(0, palette::span(QUOTE_BAR, palette::fg(palette::QUOTE)));
+            TextLine {
+                line: Line::from(inline(line, style, resolve, now, zone)),
+                quoted,
             }
-            Line::from(spans)
         })
         .collect()
 }
@@ -59,13 +74,13 @@ fn block(line: &str, base: Style) -> (Style, &str) {
     }
 }
 
-/// Wraps a rendered line; quoted lines keep their bar on every wrapped row.
-pub fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
-    let Some(bar) = line.spans.first().filter(|span| span.content == QUOTE_BAR) else {
-        return wrap(line, width);
-    };
-    let body = Line::from(line.spans[1..].to_vec()).style(line.style);
-    wrap(&body, width.saturating_sub(bar.width()))
+/// Wraps a line to `width`; quoted lines keep their bar on every wrapped row.
+pub fn wrap_line(text: &TextLine, width: usize) -> Vec<Line<'static>> {
+    if !text.quoted {
+        return wrap(&text.line, width);
+    }
+    let bar = palette::span(QUOTE_BAR, palette::fg(palette::QUOTE));
+    wrap(&text.line, width.saturating_sub(bar.width()))
         .into_iter()
         .map(|row| {
             let mut spans = vec![bar.clone()];
@@ -75,27 +90,55 @@ pub fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// Open inline styles; `*` and `_` italics close only with their own marker.
-#[derive(Clone, Copy, Default)]
-struct Marks {
-    bold: bool,
-    star: bool,
-    under: bool,
-    underline: bool,
-    strike: bool,
+/// An inline style marker; `*` and `_` italics close only with their own marker.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    Bold,
+    Underline,
+    Strike,
+    StarItalic,
+    UnderscoreItalic,
 }
 
+impl Mark {
+    const PAIRS: [(&str, Mark); 3] = [
+        ("**", Mark::Bold),
+        ("__", Mark::Underline),
+        ("~~", Mark::Strike),
+    ];
+
+    fn modifier(self) -> Modifier {
+        match self {
+            Mark::Bold => Modifier::BOLD,
+            Mark::Underline => Modifier::UNDERLINED,
+            Mark::Strike => Modifier::CROSSED_OUT,
+            Mark::StarItalic | Mark::UnderscoreItalic => Modifier::ITALIC,
+        }
+    }
+}
+
+/// The markers currently open.
+#[derive(Default)]
+struct Marks(Vec<Mark>);
+
 impl Marks {
-    fn style(self, base: Style) -> Style {
-        [
-            (self.bold, Modifier::BOLD),
-            (self.star || self.under, Modifier::ITALIC),
-            (self.underline, Modifier::UNDERLINED),
-            (self.strike, Modifier::CROSSED_OUT),
-        ]
-        .into_iter()
-        .filter(|(on, _)| *on)
-        .fold(base, |style, (_, modifier)| style.add_modifier(modifier))
+    fn is_open(&self, mark: Mark) -> bool {
+        self.0.contains(&mark)
+    }
+
+    fn toggle(&mut self, mark: Mark) {
+        match self.0.iter().position(|open| *open == mark) {
+            Some(at) => {
+                self.0.remove(at);
+            }
+            None => self.0.push(mark),
+        }
+    }
+
+    fn style(&self, base: Style) -> Style {
+        self.0
+            .iter()
+            .fold(base, |style, mark| style.add_modifier(mark.modifier()))
     }
 }
 
@@ -117,45 +160,32 @@ fn inline(
     while i < text.len() {
         let rest = &text[i..];
         let before = text[..i].chars().next_back();
-        let mut toggled = None;
-        for (marker, flag) in [("**", 0), ("__", 1), ("~~", 2)] {
-            let open = [marks.bold, marks.underline, marks.strike][flag];
-            if rest.starts_with(marker) && (open || rest[2..].contains(marker)) {
-                toggled = Some((2, flag));
-                break;
-            }
-        }
+        let mut toggled = Mark::PAIRS.into_iter().find_map(|(marker, mark)| {
+            (rest.starts_with(marker) && (marks.is_open(mark) || rest[2..].contains(marker)))
+                .then_some((marker.len(), mark))
+        });
         // A single `*`/`_` here is never half of a pair: pairs were consumed above.
         let single = |m: char| rest.starts_with(m) && !rest[1..].starts_with(m);
         if toggled.is_none() && single('*') {
             let opens = rest[1..].chars().next().is_some_and(|c| !c.is_whitespace());
-            if marks.star || (opens && rest[1..].contains('*')) {
-                toggled = Some((1, 3));
+            if marks.is_open(Mark::StarItalic) || (opens && rest[1..].contains('*')) {
+                toggled = Some((1, Mark::StarItalic));
             }
         } else if toggled.is_none() && single('_') {
             let next = rest[1..].chars().next();
             let opens = next.is_some_and(|c| !c.is_whitespace());
             // `_` italics need word boundaries, so `log_past` stays literal.
             let closes = |(at, _): (usize, &str)| !word(rest[at + 2..].chars().next());
-            if (marks.under && !word(next))
-                || (!marks.under
-                    && !word(before)
-                    && opens
-                    && rest[1..].match_indices('_').any(closes))
+            let open = marks.is_open(Mark::UnderscoreItalic);
+            if (open && !word(next))
+                || (!open && !word(before) && opens && rest[1..].match_indices('_').any(closes))
             {
-                toggled = Some((1, 4));
+                toggled = Some((1, Mark::UnderscoreItalic));
             }
         }
-        if let Some((len, flag)) = toggled {
+        if let Some((len, mark)) = toggled {
             flush(&mut spans, &mut plain, marks.style(base));
-            let mark = match flag {
-                0 => &mut marks.bold,
-                1 => &mut marks.underline,
-                2 => &mut marks.strike,
-                3 => &mut marks.star,
-                _ => &mut marks.under,
-            };
-            *mark = !*mark;
+            marks.toggle(mark);
             i += len;
             continue;
         }
@@ -310,7 +340,7 @@ mod tests {
     fn spans(text: &str) -> Vec<(String, Style)> {
         render(text, palette::fg(palette::TEXT), &names, now(), Zone::Utc)
             .into_iter()
-            .flat_map(|line| line.spans)
+            .flat_map(|text| text.line.spans)
             .map(|span| (span.content.to_string(), span.style))
             .collect()
     }
@@ -354,7 +384,7 @@ mod tests {
             now(),
             zone,
         );
-        assert_eq!(line[0].to_string(), "December 20, 2026 7:05 AM");
+        assert_eq!(line[0].line.to_string(), "December 20, 2026 7:05 AM");
         let relative = |offset: i64| {
             let at = now() + chrono::Duration::seconds(offset);
             spans(&format!("<t:{}:R>", at.timestamp()))[0].0.clone()
@@ -430,11 +460,7 @@ mod tests {
             ("`a_b_c`", vec![("a_b_c", base.bg(palette::CODE_BG))]),
             (
                 "> quoted **bold**",
-                vec![
-                    (QUOTE_BAR, quote),
-                    ("quoted ", base),
-                    ("bold", with(Modifier::BOLD)),
-                ],
+                vec![("quoted ", base), ("bold", with(Modifier::BOLD))],
             ),
             (
                 "-# small print",
@@ -450,10 +476,31 @@ mod tests {
             let got: Vec<(&str, Style)> = got.iter().map(|(s, st)| (s.as_str(), *st)).collect();
             assert_eq!(got, want, "{text}");
         }
-        let lines = render(">>> one\ntwo", base, &names, now(), Zone::Utc);
-        assert!(lines.iter().all(|line| line.spans[0].content == QUOTE_BAR));
-        let plain = render("> x\nnot quoted", base, &names, now(), Zone::Utc);
-        assert_ne!(plain[1].spans[0].content, QUOTE_BAR);
+        let quoted = |text: &str| -> Vec<bool> {
+            render(text, base, &names, now(), Zone::Utc)
+                .iter()
+                .map(|line| line.quoted)
+                .collect()
+        };
+        assert_eq!(quoted("> x\nnot quoted"), [true, false]);
+        assert_eq!(quoted(">>> one\ntwo"), [true, true]);
+        assert_eq!(quoted("x\n>\n>no space"), [false, true, false]);
+        // Text that merely starts with the bar glyph is not a quote.
+        let fake = &render(
+            &format!("{QUOTE_BAR}**x** {}", "word ".repeat(8)),
+            base,
+            &names,
+            now(),
+            Zone::Utc,
+        )[0];
+        assert!(!fake.quoted);
+        assert_eq!(
+            wrap_line(fake, 20)
+                .iter()
+                .filter(|row| row.spans[0].content == QUOTE_BAR)
+                .count(),
+            1
+        );
         let long = &render(
             &format!("> {}", "word ".repeat(12)),
             base,
@@ -464,7 +511,11 @@ mod tests {
         let rows = wrap_line(long, 20);
         assert!(rows.len() > 2);
         for row in &rows {
-            assert_eq!(row.spans[0].content, QUOTE_BAR, "bar on every wrapped row");
+            assert_eq!(
+                (row.spans[0].content.as_ref(), row.spans[0].style),
+                (QUOTE_BAR, quote),
+                "bar on every wrapped row"
+            );
             assert!(row.width() <= 20);
         }
     }

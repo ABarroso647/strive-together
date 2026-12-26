@@ -236,13 +236,14 @@ fn string_end(bytes: &[u8], allow_bel: bool) -> Option<usize> {
 
 fn ground(byte: u8, rest: &[u8], out: &mut Vec<Event>) -> usize {
     match byte {
-        0x03 => out.push(Event::Key(KeyEvent::new(
-            KeyCode::Char('c'),
-            KeyModifiers::CONTROL,
-        ))),
         b'\r' | b'\n' => out.push(key(KeyCode::Enter)),
         b'\t' => out.push(key(KeyCode::Tab)),
         0x7f | 0x08 => out.push(key(KeyCode::Backspace)),
+        // Raw mode clears ISIG and IXON, so Ctrl-letter arrives as its C0 byte (Ctrl-S = 0x13).
+        0x01..=0x1a => out.push(Event::Key(KeyEvent::new(
+            KeyCode::Char(char::from(b'a' + byte - 1)),
+            KeyModifiers::CONTROL,
+        ))),
         0x20..=0x7e => out.push(key(KeyCode::Char(char::from(byte)))),
         0xc2..=0xf4 => {
             let len = match byte {
