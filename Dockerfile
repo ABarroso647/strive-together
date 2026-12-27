@@ -1,25 +1,25 @@
-# Build stage
-FROM rust:slim-bookworm AS builder
+# Build stage (cargo-chef: dependency layer cached unless Cargo.toml/Cargo.lock change)
+FROM rust:slim-bookworm AS chef
 
 WORKDIR /app
 
 # Install build dependencies (pkg-config needed for some crates; no openssl needed — rusqlite is bundled)
 RUN apt-get update && apt-get install -y \
     pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && cargo install cargo-chef --locked
 
-# Copy manifests first for dependency layer caching
-COPY Cargo.toml Cargo.lock ./
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
 
-# Build dependencies only with a stub binary — cached unless Cargo.toml/Cargo.lock change
-RUN mkdir src && echo "fn main() {}" > src/main.rs
-RUN cargo build --release
-# Remove stub artifacts so cargo rebuilds the real binary on next step
-RUN rm -f target/release/gym-tracker-bot target/release/deps/gym_tracker_bot*
-
+FROM chef AS builder
+COPY --from=planner /app/recipe.json recipe.json
+# Build dependencies only
+RUN cargo chef cook --release --locked --recipe-path recipe.json
 # Copy real source and build
-COPY src ./src
-RUN cargo build --release
+COPY . .
+RUN cargo build --release --locked --bin gym-tracker-bot
 
 # Runtime stage — slim image with only what's needed to run
 FROM debian:bookworm-slim
