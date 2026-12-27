@@ -44,9 +44,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # A squash merge keeps the tree, so the image built for a PR is the
-      # image main needs: tag every build by tree and only rebuild when the
-      # tree has no image yet.
       - name: Image identity
         id: id
         run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
