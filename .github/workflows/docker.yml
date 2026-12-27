@@ -26,11 +26,9 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      # sim-tui includes sim, and every test target is either unconditional or gated on sim.
       - name: Test
         run: cargo test --locked --features sim-tui
 
-  # Runs in parallel with `test`; the image is built hermetically from Dockerfile.
   image:
     runs-on: ubuntu-latest
     permissions:
@@ -66,7 +64,7 @@ jobs:
             echo "found=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # Same-repo pull requests and main: build (and push by tree, so the merge to main only retags).
+      # Pull requests: build (and push by tree, so the merge to main only retags).
       - name: Build and push by tree
         if: steps.existing.outputs.found != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: docker/build-push-action@v6
