@@ -11,6 +11,17 @@ pub mod util;
 pub struct Data {
     /// SQLite database connection handle.
     pub db: db::Database,
+    pub clock: util::clock::Clock,
+}
+
+impl Data {
+    /// Bot state reading the system clock.
+    pub fn new(db: db::Database) -> Self {
+        Self {
+            db,
+            clock: util::clock::Clock::System,
+        }
+    }
 }
 
 impl std::fmt::Debug for Data {

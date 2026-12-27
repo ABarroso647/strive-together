@@ -14,6 +14,9 @@ sim = [
   "dep:dicebear-styles",
   "dep:noise",
   "dep:imageproc",
+  "dep:tokio-tungstenite",
+  "dep:futures-util",
+  "tokio/test-util",
 ]
 # Cheap demo seed and no avatar rendering for cargo-fuzz runs.
 sim-fuzz = ["sim"]
@@ -72,6 +75,8 @@ dicebear-core = { version = "11.2.1", optional = true }
 dicebear-styles = { version = "11.2.1", features = ["notionists"], optional = true }
 noise = { version = "0.9", optional = true }
 imageproc = { version = "0.27", default-features = false, optional = true }
+tokio-tungstenite = { version = "0.21", default-features = false, features = ["handshake"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink"], optional = true }
 
 # Sim terminal player
 ratatui = { version = "0.30", optional = true }

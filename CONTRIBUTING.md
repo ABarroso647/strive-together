@@ -118,7 +118,7 @@ let framework = poise::Framework::builder()
         // Start background tasks
         tasks::start_gym_weekly_check(http, data);
         
-        Ok(Data { db: database })
+        Ok(Data::new(database))
     })
     .build();
 

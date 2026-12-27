@@ -2,7 +2,6 @@ use super::Context;
 use crate::Error;
 use crate::db::gym::queries;
 use crate::util::time::format_datetime;
-use chrono::Utc;
 
 /// Set your weekly goal
 #[poise::command(
@@ -50,7 +49,7 @@ pub async fn goal_total(
 
         // Update goal
         queries::update_user_total_goal(&conn, guild_id, user_id, count)?;
-        let now = format_datetime(&Utc::now());
+        let now = format_datetime(&ctx.data().clock.now());
         let _ = queries::record_goal_change(
             &conn,
             guild_id,
@@ -111,7 +110,7 @@ pub async fn goal_by_type(
         }
 
         queries::set_user_type_goal(&conn, guild_id, user_id, &activity_type, count)?;
-        let now = format_datetime(&Utc::now());
+        let now = format_datetime(&ctx.data().clock.now());
         let _ = queries::record_goal_change(
             &conn,
             guild_id,
@@ -294,7 +293,7 @@ pub async fn goal_by_group(
         }
 
         queries::set_user_group_goal(&conn, guild_id, user_id, &group, count)?;
-        let now = format_datetime(&Utc::now());
+        let now = format_datetime(&ctx.data().clock.now());
         let _ = queries::record_goal_change(
             &conn,
             guild_id,
@@ -344,7 +343,7 @@ pub async fn goal_reset(ctx: Context<'_>) -> Result<(), Error> {
             "DELETE FROM gym_user_group_goals WHERE guild_id = ? AND user_id = ?",
             rusqlite::params![guild_id, user_id],
         )?;
-        let now = format_datetime(&Utc::now());
+        let now = format_datetime(&ctx.data().clock.now());
         let _ = queries::record_goal_change(
             &conn,
             guild_id,

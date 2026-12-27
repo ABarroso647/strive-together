@@ -21,6 +21,24 @@ use tracing::Level;
 /// Reply shown when an internal database error occurs.
 pub const INTERNAL_ERROR_MESSAGE: &str = "Something went wrong on our end. Please try again, or let an admin know if it keeps happening.";
 
+/// Reply shown when a user runs a command they lack the permissions for.
+pub const MISSING_PERMISSIONS_MESSAGE: &str = "You're lacking permissions for this command.";
+
+/// The error for a user running a command they lack the permissions for; its [`Display`] is
+/// [`MISSING_PERMISSIONS_MESSAGE`], so [`failure`] answers it like any user error.
+///
+/// [`Display`]: std::fmt::Display
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingPermissions;
+
+impl std::fmt::Display for MissingPermissions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(MISSING_PERMISSIONS_MESSAGE)
+    }
+}
+
+impl std::error::Error for MissingPermissions {}
+
 /// Database failures are internal; every other error is a message meant for the user.
 pub fn is_internal(error: &Error) -> bool {
     error.downcast_ref::<rusqlite::Error>().is_some()
@@ -62,9 +80,15 @@ mod tests {
     fn failures_answer_privately_and_log_internal_errors_loudly() {
         let user: Error = "That workout isn't from this week.".into();
         let internal: Error = rusqlite::Error::InvalidQuery.into();
+        let missing: Error = MissingPermissions.into();
         let cases = [
             (&user, user.to_string(), Level::DEBUG),
             (&internal, INTERNAL_ERROR_MESSAGE.to_string(), Level::ERROR),
+            (
+                &missing,
+                MISSING_PERMISSIONS_MESSAGE.to_string(),
+                Level::DEBUG,
+            ),
         ];
         for (error, reply, level) in cases {
             let failure = failure(error);
