@@ -740,4 +740,13 @@ async fn application_commands_must_fit_discord_limits() {
     let payload = vec![command("gym", "Gym tracker", json!([]))];
     http.create_global_commands(&payload).await.unwrap();
     assert_eq!(fake.state().global_commands.len(), 1);
+    let no_type = vec![json!({ "name": "gym", "description": "Gym tracker" })];
+    let registered = http
+        .create_guild_commands(GuildId::new(GUILD), &no_type)
+        .await
+        .unwrap();
+    assert_eq!(
+        (registered[0].name.as_str(), registered[0].kind),
+        ("gym", serenity::CommandType::ChatInput)
+    );
 }

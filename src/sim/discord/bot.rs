@@ -214,6 +214,13 @@ impl ProofBot {
         token
     }
 
+    /// `user` runs `/gym …` in a direct message with the bot, outside any guild.
+    pub async fn gym_dm(&self, user: u64, options: Value) -> String {
+        let token = self.discord.gym_dm(user, options);
+        self.settle().await;
+        token
+    }
+
     pub async fn submit_modal(&self, user: u64, token: &str, fields: &[(&str, &str)]) -> String {
         let token = self.discord.submit_modal(user, token, fields);
         self.settle().await;

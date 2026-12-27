@@ -478,3 +478,20 @@ async fn commands_register_within_discord_limits() {
         "{subcommands:?}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_command_outside_a_guild_gets_the_framework_refusal() {
+    let bot = demo(Loops::default()).await;
+    let member = bot.users[1];
+    let token = bot
+        .gym_dm(member, gym_options(&["season", "list"], json!([])))
+        .await;
+    bot.assert_accepted();
+    let state = bot.discord.state();
+    let [reply] = state.responses(&token)[..] else {
+        panic!("one refusal reply");
+    };
+    assert_eq!(reply.visible_to, Some(member));
+    assert!(!reply.content.is_empty());
+    assert!(state.channel_messages().is_empty());
+}

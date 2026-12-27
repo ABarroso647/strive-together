@@ -31,6 +31,8 @@ pub const ACK_DEADLINE: Duration = Duration::from_secs(3);
 pub const TOKEN_LIFE: Duration = Duration::from_secs(15 * 60);
 const EPHEMERAL: u64 = 1 << 6;
 const LINK_PREFIX: &str = "https://discord.com/channels/";
+/// DM channel ids are derived from the user's id.
+const DM_CHANNEL_BASE: u64 = 700_000_000_000_000_000;
 const CDN_PREFIXES: [&str; 2] = [
     "https://cdn.discordapp.com/",
     "https://media.discordapp.net/",
@@ -1066,6 +1068,9 @@ impl State {
             command["id"] = json!(self.id().to_string());
             command["application_id"] = json!(APPLICATION_ID.to_string());
             command["version"] = json!("1");
+            if command.get("type").is_none() {
+                command["type"] = json!(1);
+            }
             registered.push(command);
         }
         match guild {
@@ -1324,6 +1329,20 @@ impl FakeDiscord {
         kind: Kind,
         user: u64,
         channel: u64,
+        data: Value,
+        message: Option<u64>,
+    ) -> String {
+        self.dispatch_in(true, kind, user, channel, data, message)
+    }
+
+    /// Like `dispatch`; `in_guild` false sends a DM interaction, with no guild, member or guild
+    /// channel.
+    fn dispatch_in(
+        &self,
+        in_guild: bool,
+        kind: Kind,
+        user: u64,
+        channel: u64,
         mut data: Value,
         message: Option<u64>,
     ) -> String {
@@ -1331,34 +1350,53 @@ impl FakeDiscord {
         let id = state.id();
         let token = format!("token-{id}");
         let guild = state.guild.id;
-        let mut member = state.member(user);
-        let user_permissions = state.member_permissions(user).to_string();
-        member["permissions"] = json!(user_permissions);
-        if matches!(kind, Kind::Command | Kind::Autocomplete) {
-            data["guild_id"] = json!(guild.to_string());
-        }
-        let mut partial_channel = state.channel(channel);
-        partial_channel["permissions"] = json!(user_permissions);
-        let mut event = json!({
-            "id": id.to_string(),
-            "application_id": APPLICATION_ID.to_string(),
-            "type": kind as u8,
-            "token": token,
-            "version": 1,
-            "guild_id": guild.to_string(),
-            "channel_id": channel.to_string(),
-            "member": member,
-            "data": data,
-            "locale": "en-US",
-            "guild_locale": "en-US",
-            "channel": partial_channel,
-            "guild": { "id": guild.to_string(), "locale": "en-US", "features": [] },
-            "app_permissions": state.guild.bot_permissions.to_string(),
-            "entitlements": [],
-            "authorizing_integration_owners": { "0": guild.to_string() },
-            "context": 0,
-            "attachment_size_limit": state.guild.uploads.per_file,
-        });
+        let mut event = if in_guild {
+            let mut member = state.member(user);
+            let user_permissions = state.member_permissions(user).to_string();
+            member["permissions"] = json!(user_permissions);
+            if matches!(kind, Kind::Command | Kind::Autocomplete) {
+                data["guild_id"] = json!(guild.to_string());
+            }
+            let mut partial_channel = state.channel(channel);
+            partial_channel["permissions"] = json!(user_permissions);
+            json!({
+                "id": id.to_string(),
+                "application_id": APPLICATION_ID.to_string(),
+                "type": kind as u8,
+                "token": token,
+                "version": 1,
+                "guild_id": guild.to_string(),
+                "channel_id": channel.to_string(),
+                "member": member,
+                "data": data,
+                "locale": "en-US",
+                "guild_locale": "en-US",
+                "channel": partial_channel,
+                "guild": { "id": guild.to_string(), "locale": "en-US", "features": [] },
+                "app_permissions": state.guild.bot_permissions.to_string(),
+                "entitlements": [],
+                "authorizing_integration_owners": { "0": guild.to_string() },
+                "context": 0,
+                "attachment_size_limit": state.guild.uploads.per_file,
+            })
+        } else {
+            json!({
+                "id": id.to_string(),
+                "application_id": APPLICATION_ID.to_string(),
+                "type": kind as u8,
+                "token": token,
+                "version": 1,
+                "channel_id": channel.to_string(),
+                "user": state.user(user),
+                "data": data,
+                "locale": "en-US",
+                "channel": { "id": channel.to_string(), "type": 1 },
+                "entitlements": [],
+                "authorizing_integration_owners": { "1": user.to_string() },
+                "context": 1,
+                "attachment_size_limit": state.guild.uploads.per_file,
+            })
+        };
         if let Some(message) = message.and_then(|id| state.message(id)) {
             event["message"] = state.message_json(message);
         }
@@ -1386,14 +1424,31 @@ impl FakeDiscord {
         self.gym_in(user, channel, options)
     }
 
-    /// `user` runs `/gym …` in `channel`.
-    pub fn gym_in(&self, user: u64, channel: u64, mut options: Value) -> String {
+    fn gym_data(&self, mut options: Value) -> Value {
         let mut resolved = json!({ "users": {}, "members": {}, "roles": {}, "attachments": {} });
         self.state().resolve(&mut options, &mut resolved);
-        let data = json!({
+        json!({
             "id": "1", "name": "gym", "type": 1, "options": options, "resolved": resolved,
-        });
+        })
+    }
+
+    /// `user` runs `/gym …` in `channel`.
+    pub fn gym_in(&self, user: u64, channel: u64, options: Value) -> String {
+        let data = self.gym_data(options);
         self.dispatch(Kind::Command, user, channel, data, None)
+    }
+
+    /// `user` runs `/gym …` in a direct message with the bot, outside any guild.
+    pub fn gym_dm(&self, user: u64, options: Value) -> String {
+        let data = self.gym_data(options);
+        self.dispatch_in(
+            false,
+            Kind::Command,
+            user,
+            DM_CHANNEL_BASE + user,
+            data,
+            None,
+        )
     }
 
     /// `user` types into a `/gym …` option marked `"focused": true`; the bot's choices are in
