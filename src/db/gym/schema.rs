@@ -71,7 +71,9 @@ CREATE TABLE IF NOT EXISTS gym_logs (
     user_id INTEGER NOT NULL,
     period_id INTEGER NOT NULL,
     activity_type TEXT NOT NULL,
-    logged_at TEXT NOT NULL
+    logged_at TEXT NOT NULL,
+    channel_id INTEGER,
+    message_id INTEGER
 );
 
 -- Period results (archived after period ends)
@@ -184,10 +186,20 @@ CREATE TABLE IF NOT EXISTS gym_loa_requests (
     vote_ends_at TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending',
     loa_start TEXT,
-    loa_end TEXT,
-    mention_role_id INTEGER
+    loa_end TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_gym_loa_requests_status ON gym_loa_requests(status, vote_ends_at);
+
+CREATE TABLE IF NOT EXISTS gym_log_disputes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL, period_id INTEGER NOT NULL,
+    activity_type TEXT NOT NULL, logged_at TEXT NOT NULL,
+    opened_by INTEGER NOT NULL, opened_at TEXT NOT NULL,
+    vote_message_id INTEGER, vote_channel_id INTEGER NOT NULL,
+    vote_ends_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+    UNIQUE (guild_id, period_id, activity_type, logged_at)
+);
+CREATE INDEX IF NOT EXISTS idx_gym_log_disputes_status ON gym_log_disputes(status, vote_ends_at);
 
 -- Indexes for common queries
 CREATE INDEX IF NOT EXISTS idx_gym_logs_period_user ON gym_logs(period_id, user_id);
@@ -203,7 +215,8 @@ pub const MIGRATIONS: &[&str] = &[
     "ALTER TABLE gym_guild_config ADD COLUMN rollover_hour INTEGER NOT NULL DEFAULT 12",
     "ALTER TABLE gym_period_results ADD COLUMN loa_exempt INTEGER NOT NULL DEFAULT 0",
     "CREATE TABLE IF NOT EXISTS gym_loa_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, requested_at TEXT NOT NULL, weeks INTEGER NOT NULL, vote_message_id INTEGER, vote_channel_id INTEGER NOT NULL, vote_ends_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', loa_start TEXT, loa_end TEXT)",
-    "ALTER TABLE gym_loa_requests ADD COLUMN mention_role_id INTEGER",
+    "ALTER TABLE gym_logs ADD COLUMN channel_id INTEGER",
+    "ALTER TABLE gym_logs ADD COLUMN message_id INTEGER",
     // Seed default groups for existing guilds
     "INSERT OR IGNORE INTO gym_activity_groups (guild_id, group_name) SELECT guild_id, 'lift' FROM gym_guild_config",
     "INSERT OR IGNORE INTO gym_activity_groups (guild_id, group_name) SELECT guild_id, 'cardio' FROM gym_guild_config",

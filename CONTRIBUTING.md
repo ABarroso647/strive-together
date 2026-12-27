@@ -60,6 +60,7 @@ src/
 │       ├── users.rs        # /gym add_user, remove_user, list_users, etc.
 │       ├── types.rs        # /gym add_type, remove_type, list_types
 │       ├── log.rs          # /gym log
+│       ├── dispute.rs      # /gym dispute
 │       ├── goals.rs        # /gym goal total/by_type/view
 │       └── stats.rs        # /gym status, summary, totals, history
 │
@@ -80,7 +81,8 @@ src/
 ├── tasks/                  # Background jobs
 │   ├── mod.rs              # Task registration
 │   └── gym/
-│       └── weekly_check.rs # Hourly check for week rollover
+│       ├── weekly_check.rs # Hourly check for week rollover
+│       └── votes.rs        # Community votes (LOA requests, disputes)
 │
 └── util/
     ├── mod.rs

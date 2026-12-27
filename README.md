@@ -20,6 +20,7 @@ A Discord bot for tracking fitness goals with weekly accountability. Currently s
 - **Seasons**: Named seasons (Szn 1, Szn 2, …); history is scoped per season
 - **Reaction Tracking**: 🔥 reactions on log posts are recorded for end-of-season highlights
 - **Image Storage**: Workout image URLs stored for end-of-season recap
+- **Disputes**: Vote to remove a logged workout that shouldn't count
 - **Leave of Absence**: Community-voted LOA requests pause goal tracking while still counting logs
 
 ## Commands
@@ -70,7 +71,8 @@ All gym tracker commands are under the `/gym` parent:
 | `/gym goal by_group <group> <n>` | Add a group requirement (additive) |
 | `/gym goal view` | View all your active goal constraints |
 | `/gym goal reset` | Reset to server default, clear extra requirements |
-| `/gym loa request <weeks> [start_date] [mention_role]` | Request a leave of absence (community vote) |
+| `/gym dispute <workout>` | Start a vote to remove a workout that shouldn't count |
+| `/gym loa request` | Request a leave of absence (community vote) |
 
 ## Goal System
 
@@ -105,7 +107,7 @@ src/
 │   └── history.rs             # Heatmap overview + per-user history table
 ├── tasks/gym/
 │   ├── weekly_check.rs        # Smart-sleep rollover task, posts summary + season images
-│   └── loa_check.rs           # Smart-sleep LOA vote resolution task
+│   └── votes.rs               # Community votes: LOA requests, disputed workouts
 └── util/
     └── time.rs                # format_datetime, parse_datetime, get_weekly_period_bounds_with_hour
 ```

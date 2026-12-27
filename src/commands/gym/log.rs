@@ -40,6 +40,7 @@ pub async fn log(
     struct LogData {
         response: String,
         period_id: i64,
+        logged_at: String,
         valid_users: Vec<u64>,
     }
 
@@ -111,6 +112,7 @@ pub async fn log(
         LogData {
             response,
             period_id: period.id,
+            logged_at,
             valid_users,
         }
     };
@@ -145,6 +147,15 @@ pub async fn log(
             guild_id,
             channel_id,
             log_data.period_id,
+        );
+        let _ = queries::set_log_message(
+            &conn,
+            guild_id,
+            log_data.period_id,
+            &activity_type,
+            &log_data.logged_at,
+            channel_id,
+            message_id,
         );
 
         // Store original image attachment URL from the interaction (not the sent message,
