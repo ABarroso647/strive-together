@@ -7,7 +7,8 @@ pub fn get_period_end_time(rollover_hour: u32) -> DateTime<Utc> {
     period_end_after(Utc::now(), rollover_hour)
 }
 
-fn period_end_after(now: DateTime<Utc>, rollover_hour: u32) -> DateTime<Utc> {
+/// The first Sunday at `rollover_hour` UTC strictly after `now`.
+pub fn period_end_after(now: DateTime<Utc>, rollover_hour: u32) -> DateTime<Utc> {
     let days_from_sunday = now.weekday().num_days_from_sunday() as i64;
     let days_offset = if days_from_sunday == 0 {
         0

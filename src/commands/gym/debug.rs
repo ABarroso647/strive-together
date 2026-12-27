@@ -1,7 +1,7 @@
 use super::Context;
 use crate::Error;
 use crate::db::gym::queries;
-use crate::tasks::gym::weekly_check::rollover_period;
+use crate::tasks::gym::weekly_check::post_period_rollover;
 use poise::serenity_prelude as serenity;
 
 /// Force re-registration of slash commands to this guild (dev only)
@@ -51,8 +51,13 @@ pub async fn force_rollover(ctx: Context<'_>) -> Result<(), Error> {
         (config, period)
     };
 
-    let http = ctx.serenity_context().http.clone();
-    rollover_period(&http, ctx.data(), &guild_config, &period, None, None).await?;
+    post_period_rollover(
+        &ctx.serenity_context().http,
+        ctx.data(),
+        &guild_config,
+        &period,
+    )
+    .await?;
 
     tracing::info!(
         "guild={} user={} cmd=force_rollover period_id={}",

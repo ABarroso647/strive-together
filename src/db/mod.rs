@@ -10,16 +10,23 @@ pub struct Database {
 }
 
 impl Database {
-    /// Open or create the database at the given path
-    pub fn new<P: AsRef<Path>>(path: P) -> Result<Self, rusqlite::Error> {
-        let conn = Connection::open(path)?;
-
-        // Enable foreign keys
+    fn from_connection(conn: Connection) -> Result<Self, rusqlite::Error> {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    /// Open or create the database at the given path
+    pub fn new<P: AsRef<Path>>(path: P) -> Result<Self, rusqlite::Error> {
+        Self::from_connection(Connection::open(path)?)
+    }
+
+    /// Open an in-memory database with the schema applied
+    pub fn open_in_memory() -> Result<Self, rusqlite::Error> {
+        let db = Self::from_connection(Connection::open_in_memory()?)?;
+        db.init_schema()?;
+        Ok(db)
     }
 
     /// Initialize all tracker schemas and run migrations

@@ -2,7 +2,11 @@
 pub mod gym;
 
 use resvg::tiny_skia::{Pixmap, Transform};
-use resvg::usvg::{Options, Tree};
+use resvg::usvg::{Options, Tree, fontdb::Source};
+use std::sync::Arc;
+
+const FONT_SANS: &[u8] = include_bytes!("fonts/DejaVuSans.ttf");
+const FONT_SANS_BOLD: &[u8] = include_bytes!("fonts/DejaVuSans-Bold.ttf");
 
 /// Render an SVG string to PNG bytes (shared utility)
 pub fn render_svg_to_png(
@@ -11,7 +15,11 @@ pub fn render_svg_to_png(
     height: u32,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     let mut options = Options::default();
-    options.fontdb_mut().load_system_fonts();
+    let fontdb = options.fontdb_mut();
+    fontdb.load_font_source(Source::Binary(Arc::new(FONT_SANS)));
+    fontdb.load_font_source(Source::Binary(Arc::new(FONT_SANS_BOLD)));
+    fontdb.set_sans_serif_family("DejaVu Sans");
+
     let tree = Tree::from_str(svg, &options)?;
 
     // Create pixmap
@@ -35,4 +43,23 @@ pub fn escape_svg(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_text_with_bundled_fonts_deterministically() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="220" height="64"><text x="10" y="42" font-family="DejaVu Sans" font-size="28" font-weight="bold" fill="#ffffff">Gym Wrapped</text></svg>"##;
+        let png = render_svg_to_png(svg, 220, 64).unwrap();
+        assert_eq!(png, render_svg_to_png(svg, 220, 64).unwrap());
+        let drawn = Pixmap::decode_png(&png)
+            .unwrap()
+            .pixels()
+            .iter()
+            .filter(|p| (p.red(), p.green(), p.blue()) != (47, 49, 54))
+            .count();
+        assert!(drawn > 100);
+    }
 }
