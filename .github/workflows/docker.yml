@@ -12,8 +12,10 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+
     env:
       RUSTFLAGS: -Dwarnings
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -24,17 +26,12 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      # sim-tui includes sim, and every test target is either unconditional or gated on sim.
       - name: Test
-        run: cargo test --locked
-
-      - name: Test (sim)
-        run: cargo test --locked --features sim
-
-      - name: Test sim player
         run: cargo test --locked --features sim-tui
 
+  # Runs in parallel with `test`; the image is built hermetically from Dockerfile.
   image:
-    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -49,6 +46,7 @@ jobs:
         run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -60,6 +58,7 @@ jobs:
 
       - name: Check whether this tree already has an image
         id: existing
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         run: |
           if docker buildx imagetools inspect "$IMAGE:tree-${{ steps.id.outputs.tree }}" >/dev/null 2>&1; then
             echo "found=true" >> "$GITHUB_OUTPUT"
@@ -67,7 +66,7 @@ jobs:
             echo "found=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # Pull requests: build (and push by tree, so the merge to main only retags).
+      # Same-repo pull requests and main: build (and push by tree, so the merge to main only retags).
       - name: Build and push by tree
         if: steps.existing.outputs.found != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: docker/build-push-action@v6
