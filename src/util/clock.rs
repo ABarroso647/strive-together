@@ -1,4 +1,6 @@
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
+#[cfg(feature = "sim")]
+use chrono::TimeDelta;
 
 /// Where the bot reads the current time.
 #[derive(Debug, Clone, Copy, Default)]
