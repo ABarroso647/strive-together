@@ -37,6 +37,13 @@ pub struct Prompt {
     pub timed_out: &'static str,
 }
 
+/// Whether [`Channel::people`] also downloads each member's avatar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Avatars {
+    Skip,
+    Download,
+}
+
 /// The jump link to a message in a guild channel.
 pub fn message_link(guild_id: u64, message: MessageRef) -> String {
     format!(
@@ -48,7 +55,12 @@ pub fn message_link(guild_id: u64, message: MessageRef) -> String {
 /// What the bot can do in a channel, inside or outside a command.
 pub trait Channel: Sync {
     fn now(&self) -> DateTime<Utc>;
-    fn people(&self, guild_id: u64, user_ids: &[u64]) -> impl Future<Output = People> + Send;
+    fn people(
+        &self,
+        guild_id: u64,
+        user_ids: &[u64],
+        avatars: Avatars,
+    ) -> impl Future<Output = People> + Send;
     /// Posts the text and files of `post` without a command line; reactions are added with `react`.
     fn send(
         &self,
@@ -60,6 +72,13 @@ pub trait Channel: Sync {
         message: MessageRef,
         emoji: &str,
     ) -> impl Future<Output = Result<(), Error>> + Send;
+    /// Downloads the most hyped workout photo when the closed season follows it with a wrapped.
+    fn hyped_photo(
+        &self,
+        _hyped: &crate::core::wrapped::Hyped,
+    ) -> impl Future<Output = Option<Vec<u8>>> + Send {
+        std::future::ready(None)
+    }
 }
 
 /// The responses to one command interaction, shown under the "used /command" line.

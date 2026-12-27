@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 
 use super::{Author, Event, MESSAGE_ID_BASE, Reaction, Sim};
 use crate::Error;
-use crate::core::respond::{Channel, Prompt, Respond, Visibility};
+use crate::core::respond::{Avatars, Channel, Prompt, Respond, Visibility};
 use crate::core::vote::VOTE_EMOJIS;
 use crate::core::{People, Post};
 use crate::db::gym::models::{MessageRef, VoteRecord};
@@ -17,6 +17,7 @@ pub(super) struct SimIo<'a> {
     user: &'a str,
     now: DateTime<Utc>,
     people: &'a People,
+    photos: &'a super::Photos,
     reactions: &'a Mutex<HashSet<Reaction>>,
     out: Mutex<Out>,
 }
@@ -139,6 +140,7 @@ impl<'a> SimIo<'a> {
             user,
             now: sim.seeded.now,
             people: &sim.seeded.people,
+            photos: &sim.seeded.photos,
             reactions: &sim.reactions,
             out: Mutex::new(Out {
                 events: Vec::new(),
@@ -211,7 +213,7 @@ impl Channel for SimIo<'_> {
         self.now
     }
 
-    async fn people(&self, _guild_id: u64, _user_ids: &[u64]) -> People {
+    async fn people(&self, _guild_id: u64, _user_ids: &[u64], _avatars: Avatars) -> People {
         self.people.clone()
     }
 
@@ -228,6 +230,10 @@ impl Channel for SimIo<'_> {
         let post = out.post_mut(message).ok_or("Unknown message")?;
         post.react_with.push(emoji.to_string());
         Ok(())
+    }
+
+    async fn hyped_photo(&self, hyped: &crate::core::wrapped::Hyped) -> Option<Vec<u8>> {
+        self.photos.get(&hyped.log_id)
     }
 }
 

@@ -31,8 +31,16 @@ fn invalid_inputs_emit_expected_events_and_keep_the_clock() {
         ("/time +3ä", reply(&usage), false),
         ("/time +99999999999d", reply(&usage), false),
         ("/time +100000000d", reply(&usage), false),
-        ("/gym season end", unanswered.clone(), true),
-        ("/gym season new", unanswered, true),
+        (
+            "/gym season end include_current_week:true",
+            unanswered.clone(),
+            true,
+        ),
+        (
+            "/gym season new include_current_week:false",
+            unanswered,
+            true,
+        ),
         ("/gym log", reply("Missing activity_type."), true),
         (
             "/gym log push user2:Nobody",

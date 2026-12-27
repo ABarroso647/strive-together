@@ -5,7 +5,7 @@ use rusqlite::Connection;
 use std::sync::Arc;
 use tokio::time::Duration;
 
-use crate::core::respond::Channel;
+use crate::core::respond::{Avatars, Channel};
 use crate::core::rollover::{self, NextPeriod};
 use crate::core::{People, Post};
 use crate::db::Database;
@@ -165,7 +165,7 @@ pub(crate) async fn post_rollover(
         let conn = db.conn();
         queries::get_known_users(&conn, guild_id)?
     };
-    let people = channel.people(guild_id, &user_ids).await;
+    let people = channel.people(guild_id, &user_ids, Avatars::Skip).await;
 
     let posts = rollover(&people, channel.now())?;
 

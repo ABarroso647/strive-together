@@ -394,19 +394,44 @@ Submit an LOA request for a community vote. Opens a form:
 
 Seasons group periods together for scoped stats and history.
 
-#### `/gym season new`
+#### `/gym season new <include_current_week>`
 End the current season and start the next one.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `include_current_week` | boolean | Yes | `True`: close the current week now and count it in the ending season. `False`: the ending season stops at its last completed week and the current week counts toward the new season |
 
 - **Permissions**: Administrator
 - **What it does**:
   - Closes the current season
   - Creates a new season (auto-increments: Szn 1 → Szn 2 → …)
-  - Links future periods to the new season
+  - Links the current week (or, with `True`, the next one) and future periods to the new season
+  - Posts the closed season's wrapped (see below)
 
-#### `/gym season end`
+#### `/gym season end <include_current_week>`
 End the current season without starting a new one.
 
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `include_current_week` | boolean | Yes | `True`: close the current week now (its summary posts) and count it in the ending season. `False`: the ending season stops at its last completed week and the current week becomes off-season |
+
 - **Permissions**: Administrator
+- **What it does**: Closes the current season, leaves the server off-season until `/gym season new`, and posts the season's wrapped
+
+#### Season Wrapped
+When `/gym season end` or `/gym season new` closes an active season that has at least one completed week, the reply is followed by a recap:
+
+1. Lead-in message mentioning every participant (<@id> pings, split across messages if a large season would exceed Discord's 2000-character limit) announcing the season has ended and the final results follow
+2. Headline stats: workouts, share of weekly goals hit, most popular type, busiest week, 🔥 given, photos posted
+3. Most hyped workout: the log post with the most 🔥, with its photo (skipped if no post got a 🔥)
+4. Most consistent: share of weekly goals hit and longest run of goals in a row
+5. Everyone's season: a card per person with weekly bars, best week, top type and longest streak
+6. Last place
+7. Who led, week by week: a dot-bar animation of cumulative goals met (hollow dots are LOA weeks) with a confetti finish
+8. Animated champion podium GIF (top 3) with confetti
+9. Final standings table
+
+Ranking: most goals met; ties go to the fewest LOA weeks, then the most workouts logged, then name. LOA weeks don't count toward or against the share of goals hit, and people who joined mid-season count only the weeks they were registered.
 
 #### `/gym season list`
 List all seasons with start dates and status.
@@ -448,7 +473,7 @@ On startup (and after each rollover), the bot calculates exactly when the next p
 - The bot stores the exact end time in the DB — restarts recalculate sleep from the stored end time, so missed rollovers fire immediately on next startup
 
 ### Reaction Tracking
-🔥 reactions on log posts are stored in `gym_log_reactions` for use in end-of-season recap features.
+🔥 reactions on log posts are stored in `gym_log_reactions` and used by the season wrapped.
 
 ---
 

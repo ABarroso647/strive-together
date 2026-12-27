@@ -2,8 +2,8 @@ use crate::Error;
 use crate::core::dispute;
 use crate::core::loa::{self, Asked};
 use crate::core::log::{self, Logged, WeeksAgo};
-use crate::core::respond::{Channel, Respond, Visibility, message_link};
-use crate::core::season::{self, FinalWeek};
+use crate::core::respond::{Avatars, Channel, Respond, Visibility, message_link};
+use crate::core::season;
 use crate::core::vote::{self, VOTE_EMOJIS};
 use crate::db::Database;
 use crate::db::gym::models::{MessageRef, VoteTable};
@@ -37,8 +37,12 @@ pub enum Command {
         weeks: String,
         start_date: Option<String>,
     },
-    SeasonNew,
-    SeasonEnd,
+    SeasonNew {
+        include_current_week: bool,
+    },
+    SeasonEnd {
+        include_current_week: bool,
+    },
     SeasonList,
 }
 
@@ -57,6 +61,7 @@ pub(crate) async fn run(
     votes: &impl VoteIo,
     db: &Database,
     guild_id: u64,
+    command_channel_id: u64,
     user_id: u64,
     command: Command,
 ) -> Result<Ran, Error> {
@@ -170,23 +175,37 @@ pub(crate) async fn run(
                 prompt,
             }))
         }
-        Command::SeasonNew => {
-            let response = season::new(&db.conn(), guild_id, user_id, channel.now())?;
-            reply.reply(response, Visibility::Public).await?;
-            Ok(Ran::Done)
+        Command::SeasonNew {
+            include_current_week,
+        } => {
+            close_season(
+                reply,
+                channel,
+                votes,
+                db,
+                guild_id,
+                user_id,
+                command_channel_id,
+                season::After::NextSeason,
+                include_current_week,
+            )
+            .await
         }
-        Command::SeasonEnd => {
-            let ending = season::prepare_end(&db.conn(), guild_id)?;
-            if matches!(ending.week, FinalWeek::Active(_)) {
-                reply.defer(Visibility::Public).await?;
-                post_rollover(channel, votes, db, &ending.config, |people, now| {
-                    season::final_week(db, &ending, people, now)
-                })
-                .await?;
-            }
-            let response = season::close(&db.conn(), user_id, &ending, channel.now())?;
-            reply.reply(response, Visibility::Public).await?;
-            Ok(Ran::Done)
+        Command::SeasonEnd {
+            include_current_week,
+        } => {
+            close_season(
+                reply,
+                channel,
+                votes,
+                db,
+                guild_id,
+                user_id,
+                command_channel_id,
+                season::After::OffSeason,
+                include_current_week,
+            )
+            .await
         }
         Command::SeasonList => {
             let response = season::list(&db.conn(), guild_id)?;
@@ -194,6 +213,60 @@ pub(crate) async fn run(
             Ok(Ran::Done)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn close_season(
+    reply: &impl Respond,
+    channel: &impl Channel,
+    votes: &impl VoteIo,
+    db: &Database,
+    guild_id: u64,
+    user_id: u64,
+    command_channel_id: u64,
+    after: season::After,
+    include_current_week: bool,
+) -> Result<Ran, Error> {
+    let closing = season::prepare(
+        &db.conn(),
+        guild_id,
+        after,
+        season::CurrentWeek::from(include_current_week),
+    )?;
+    reply.defer(Visibility::Public).await?;
+    let now = channel.now();
+    if closing.needs_rollover(now) {
+        post_rollover(channel, votes, db, &closing.config, |people, now| {
+            season::final_week(db, &closing, people, now)
+        })
+        .await?;
+    }
+    let (closed, members) = {
+        let conn = db.conn();
+        let closed = season::close(&conn, user_id, &closing, command_channel_id, now)?;
+        let members = match closed.season_id() {
+            Some(season_id) => {
+                crate::core::wrapped::stats::participants(&conn, guild_id, season_id)?
+            }
+            None => Vec::new(),
+        };
+        (closed, members)
+    };
+    let people = channel.people(guild_id, &members, Avatars::Download).await;
+    let recap = season::recap(&db.conn(), closed, &people)?;
+    let photo = match recap.hyped() {
+        Some(hyped) => channel.hyped_photo(hyped).await,
+        None => None,
+    };
+    let (reply_text, wrapped) = recap.into_parts();
+    reply.reply(reply_text, Visibility::Public).await?;
+    if let Some(wrapped) = wrapped {
+        let posts = crate::core::wrapped::wrapped_posts(&wrapped, &people, photo.as_deref())?;
+        for post in posts {
+            channel.send(closing.config.channel_id, post).await?;
+        }
+    }
+    Ok(Ran::Done)
 }
 
 /// Continues an LOA request after the requester clicked `button` on its prompt.

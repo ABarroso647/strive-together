@@ -8,19 +8,23 @@ use std::sync::Arc;
 const FONT_SANS: &[u8] = include_bytes!("fonts/DejaVuSans.ttf");
 const FONT_SANS_BOLD: &[u8] = include_bytes!("fonts/DejaVuSans-Bold.ttf");
 
+/// SVG parse options with the bundled DejaVu Sans fonts every generated image uses.
+pub fn svg_options() -> Options<'static> {
+    let mut options = Options::default();
+    let fontdb = options.fontdb_mut();
+    fontdb.load_font_source(Source::Binary(Arc::new(FONT_SANS)));
+    fontdb.load_font_source(Source::Binary(Arc::new(FONT_SANS_BOLD)));
+    fontdb.set_sans_serif_family("DejaVu Sans");
+    options
+}
+
 /// Render an SVG string to PNG bytes (shared utility)
 pub fn render_svg_to_png(
     svg: &str,
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-    let mut options = Options::default();
-    let fontdb = options.fontdb_mut();
-    fontdb.load_font_source(Source::Binary(Arc::new(FONT_SANS)));
-    fontdb.load_font_source(Source::Binary(Arc::new(FONT_SANS_BOLD)));
-    fontdb.set_sans_serif_family("DejaVu Sans");
-
-    let tree = Tree::from_str(svg, &options)?;
+    let tree = Tree::from_str(svg, &svg_options())?;
 
     // Create pixmap
     let mut pixmap = Pixmap::new(width, height).ok_or("Failed to create pixmap")?;

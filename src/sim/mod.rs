@@ -531,12 +531,35 @@ impl Sim {
                 }
             }
             ["season", sub, rest @ ..] => {
-                only(&parse_args(rest).1, &[])?;
+                let (_, opts) = parse_args(rest);
                 match *sub {
-                    "new" | "end" if !self.admins.contains(&user_id) => return Ok(None),
-                    "new" => Command::SeasonNew,
-                    "end" => Command::SeasonEnd,
-                    "list" => Command::SeasonList,
+                    "new" | "end" => {
+                        only(&opts, &["include_current_week"])?;
+                        let include_current_week = match opt(&opts, "include_current_week") {
+                            Some(v) if v.eq_ignore_ascii_case("true") => true,
+                            Some(v) if v.eq_ignore_ascii_case("false") => false,
+                            Some(_) => {
+                                return Err("include_current_week must be true or false.".into());
+                            }
+                            None => return Err("Missing include_current_week.".into()),
+                        };
+                        if !self.admins.contains(&user_id) {
+                            return Ok(None);
+                        }
+                        if *sub == "new" {
+                            Command::SeasonNew {
+                                include_current_week,
+                            }
+                        } else {
+                            Command::SeasonEnd {
+                                include_current_week,
+                            }
+                        }
+                    }
+                    "list" => {
+                        only(&opts, &[])?;
+                        Command::SeasonList
+                    }
                     _ => return Err(format!("Unknown command /gym season {sub}.").into()),
                 }
             }
@@ -553,11 +576,12 @@ impl Sim {
             })) => Some(image.filename.clone()),
             _ => None,
         };
+        let channel_id = self.seeded.channel_id;
         let io = SimIo::new(self, user, Some(line));
         let ran = match parsed {
             Ok(Some(command)) => {
                 let (db, guild_id) = (&self.seeded.db, self.seeded.guild_id);
-                let run = command::run(&io, &io, &io, db, guild_id, user_id, command);
+                let run = command::run(&io, &io, &io, db, guild_id, channel_id, user_id, command);
                 block_on(run).map(Some)
             }
             Ok(None) => Ok(None),
@@ -673,7 +697,7 @@ mod tests {
 
     use super::*;
     use crate::core::reactions::FIRE;
-    use crate::core::respond::{Channel, Prompt};
+    use crate::core::respond::{Avatars, Channel, Prompt};
     use crate::core::{People, loa};
     use crate::db::gym::models::{MessageRef, VoteRecord};
     use crate::tasks::gym::votes::{Tally, VoteIo};
@@ -691,9 +715,19 @@ mod tests {
         now: DateTime<Utc>,
         messages: Mutex<usize>,
         steps: Mutex<Vec<Step>>,
+        avatars: Mutex<Vec<Avatars>>,
     }
 
     impl Recorder {
+        fn new(now: DateTime<Utc>) -> Self {
+            Self {
+                now,
+                messages: Mutex::default(),
+                steps: Mutex::default(),
+                avatars: Mutex::default(),
+            }
+        }
+
         fn record(&self, step: Step) {
             self.steps.lock().unwrap().push(step);
         }
@@ -734,7 +768,8 @@ mod tests {
             self.now
         }
 
-        async fn people(&self, _guild_id: u64, _user_ids: &[u64]) -> People {
+        async fn people(&self, _guild_id: u64, _user_ids: &[u64], avatars: Avatars) -> People {
+            self.avatars.lock().unwrap().push(avatars);
             People::default()
         }
 
@@ -783,8 +818,8 @@ mod tests {
             Command::LogPast { .. } => "log_past",
             Command::Dispute { .. } => "dispute",
             Command::LoaRequest { .. } => "loa request",
-            Command::SeasonNew => "season new",
-            Command::SeasonEnd => "season end",
+            Command::SeasonNew { .. } => "season new",
+            Command::SeasonEnd { .. } => "season end",
             Command::SeasonList => "season list",
         }
     }
@@ -798,7 +833,6 @@ mod tests {
         let cast = sim.cast();
         let react = |emoji: &str| Step::React(emoji.to_string());
         let vote = || VOTE_EMOJIS.map(react);
-        let (settled_dispute, rollover_posts) = (vec![Send], vec![Send, Send]);
         let rows: [(usize, &str, Vec<Step>); 10] = [
             (1, "log push", vec![Reply(Public), react(FIRE)]),
             (1, "log_past pull 1", vec![Reply(Public)]),
@@ -829,24 +863,18 @@ mod tests {
             ),
             (4, loa::CANCEL, Vec::new()),
             (0, "season list", vec![Reply(Public)]),
-            (0, "season new", vec![Reply(Public)]),
             (
                 0,
-                "season end",
-                [
-                    vec![Defer(Public)],
-                    settled_dispute,
-                    rollover_posts,
-                    vec![Reply(Public)],
-                ]
-                .concat(),
+                "season new include_current_week:false",
+                [vec![Defer(Public), Reply(Public)], vec![Send; 9]].concat(),
+            ),
+            (
+                0,
+                "season end include_current_week:false",
+                vec![Defer(Public), Reply(Public)],
             ),
         ];
-        let rec = Recorder {
-            now: sim.seeded.now,
-            messages: Mutex::default(),
-            steps: Mutex::default(),
-        };
+        let rec = Recorder::new(sim.seeded.now);
         let (mut asked, mut covered) = (None, BTreeSet::new());
         for (who, line, expected) in rows {
             let user_id = cast[who].user_id();
@@ -858,7 +886,16 @@ mod tests {
                 let args: Vec<_> = line.split_whitespace().collect();
                 let parsed = sim.parse(user_id, &args).unwrap().unwrap();
                 covered.insert(variant(&parsed));
-                let ran = command::run(&rec, &rec, &rec, db, guild, user_id, parsed);
+                let ran = command::run(
+                    &rec,
+                    &rec,
+                    &rec,
+                    db,
+                    guild,
+                    sim.seeded.channel_id,
+                    user_id,
+                    parsed,
+                );
                 if let Ran::Asked(a) = block_on(ran).unwrap() {
                     asked = Some(a);
                 }
@@ -875,5 +912,32 @@ mod tests {
             "season new",
         ];
         assert_eq!(covered, BTreeSet::from(all));
+    }
+
+    #[test]
+    fn only_the_season_close_downloads_avatars() {
+        let sim = Sim::demo();
+        let (db, guild) = (&sim.seeded.db, sim.seeded.guild_id);
+        let rec = Recorder::new(sim.seeded.now);
+        let config = crate::db::gym::queries::get_guild_config(&db.conn(), guild)
+            .unwrap()
+            .unwrap();
+        let weekly =
+            crate::tasks::gym::weekly_check::post_rollover(&rec, &rec, db, &config, |_, _| {
+                Ok(Vec::new())
+            });
+        block_on(weekly).unwrap();
+        let admin = sim.cast()[0].user_id();
+        let args = ["season", "end", "include_current_week:true"];
+        let close = sim.parse(admin, &args).unwrap().unwrap();
+        let channel = sim.seeded.channel_id;
+        block_on(command::run(
+            &rec, &rec, &rec, db, guild, channel, admin, close,
+        ))
+        .unwrap();
+        assert_eq!(
+            *rec.avatars.lock().unwrap(),
+            [Avatars::Skip, Avatars::Skip, Avatars::Download]
+        );
     }
 }
